@@ -1,0 +1,26 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  margin: 0;
+  font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
+  background:
+    radial-gradient(circle at 20% 10%, rgba(24, 72, 118, 0.35), transparent 35%),
+    radial-gradient(circle at 80% 0%, rgba(16, 185, 129, 0.2), transparent 30%),
+    #020617;
+  color: #dbeafe;
+  min-height: 100vh;
+}
+
+.panel {
+  @apply rounded-2xl border border-slate-800/80 bg-slate-900/75 p-4 shadow-lg shadow-black/30 backdrop-blur;
+}
+
+.badge {
+  @apply rounded-full px-3 py-1 text-xs font-semibold tracking-wide;
+}

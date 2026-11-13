@@ -1,0 +1,25 @@
+import 'dotenv/config';
+import { z } from 'zod';
+const envSchema = z.object({
+    NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+    PORT: z.coerce.number().default(8080),
+    FRONTEND_ORIGIN: z.string().url(),
+    DASHBOARD_PASSWORD: z.string().min(8),
+    COOKIE_SECRET: z.string().min(16),
+    ANGELONE_API_KEY: z.string().min(1),
+    ANGELONE_CLIENT_CODE: z.string().min(1),
+    ANGELONE_PIN: z.string().min(1),
+    ANGELONE_TOTP_SECRET: z.string().min(1),
+    ENABLE_TRADING: z.string().default('true'),
+    MAX_ORDER_QTY: z.coerce.number().int().positive().default(50),
+    MAX_ORDER_VALUE: z.coerce.number().positive().default(500000),
+    INSTRUMENT_MASTER_URL: z.string().url().default('https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json')
+});
+const parsed = envSchema.safeParse(process.env);
+if (!parsed.success) {
+    throw new Error(`Invalid environment variables: ${parsed.error.issues.map((i) => i.path.join('.') + ':' + i.message).join(', ')}`);
+}
+export const env = {
+    ...parsed.data,
+    ENABLE_TRADING: parsed.data.ENABLE_TRADING === 'true'
+};
