@@ -11,5 +11,8 @@
     "dev:frontend": "npm run dev -w frontend",
     "build": "npm run build -w backend && npm run build -w frontend",
     "test": "npm run test -w backend"
+  },
+  "devDependencies": {
+    "rollup": "npm:@rollup/wasm-node@^4.68.3"
   }
 }
