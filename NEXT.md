@@ -1,6 +1,19 @@
 # Next Steps & In-Depth Technical Guide
 
-This document explains the core technical questions regarding data synchronization, live IPO integration, chart capabilities, and authentication architecture for the Angel One Live Trading Workstation.
+Updated against the current source. The sections below mix facts that are already true with proposals that are not in the running code.
+
+## Status
+
+| Item | State |
+| --- | --- |
+| Live terminal candles | Done. `chart:subscribe`, tick bucket, `series.update`. |
+| Live option candles | Done. The selected contract joins the same room. |
+| Chart types and indicators | Done in `CandleChart.jsx` and `indicators.js`. |
+| `logWarn` export | Done. Server can start. |
+| Chart `hover` crash | Done. Status text uses `statusRef`. |
+| Live IPO feed | Not done. `ipoService.js` is still static 2024 sample data. The `ipos.markets` code below is a proposal only. |
+| IPO bidding | Not done. |
+| Stop-loss, GTT, cancel, modify | Not done. |
 
 ---
 

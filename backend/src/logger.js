@@ -42,3 +42,10 @@ export function logError(message, meta) {
     }
     console.error(message, redactObject(meta));
 }
+export function logWarn(message, meta) {
+    if (meta === undefined) {
+        console.warn(message);
+        return;
+    }
+    console.warn(message, redactObject(meta));
+}

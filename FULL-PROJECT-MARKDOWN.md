@@ -1,5 +1,7 @@
 # Angel One SmartAPI Live Trading Workstation — Complete Breakdown
 
+Current behavior is in `FILE-GUIDE.md` and `TRADE-WEBSITE-GUIDE.md`. This inventory is updated for live candles, the option chart room, and `logWarn`. `postman/skills` is not application runtime code.
+
 ---
 
 ## Part 1: What This Project Does (Step by Step)
@@ -65,7 +67,7 @@ flowchart TD
 
 ---
 
-## Part 2: Complete Folder & File Breakdown
+## Part 2: File Inventory
 
 ### Folder Tree (38 Source Files)
 
@@ -76,9 +78,11 @@ project001/
 ├── package-lock.json                   ← Dependency lock file
 ├── architecture.md                     ← System architecture doc
 ├── readme.md                           ← Project documentation
-├── techstackandupdated.md              ← Tech stack & changelog
-├── NEXT.md                             ← Polling vs WS, IPOs, Charts & Auth guide
-├── FULL-PROJECT-MARKDOWN.md            ← Complete project reference
+├── techstackandupdated.md              ← Tech stack and recent changes
+├── FILE-GUIDE.md                       ← Current file-by-file map
+├── TRADE-WEBSITE-GUIDE.md              ← What the site shows and how the chart is viewed
+├── NEXT.md                             ← Remaining work. IPO sample code is not implemented
+├── FULL-PROJECT-MARKDOWN.md            ← This inventory
 │
 ├── backend/                            ← Node.js Fastify API server
 │   ├── .env.example                    ← Environment variable template
@@ -86,22 +90,27 @@ project001/
 │   ├── vitest.config.js                ← Test runner config
 │   ├── src/
 │   │   ├── config.js                   ← Env validation (Zod schemas)
-│   │   ├── logger.js                   ← Logging with credential redaction
-│   │   ├── server.js                   ← Main server entrypoint
+│   │   ├── logger.js                   ← logInfo, logWarn, logError, with redaction
+│   │   ├── server.js                   ← Main server entrypoint and chart rooms
 │   │   ├── auth/
 │   │   │   ├── smartApiSdk.js          ← SmartAPI SDK wrapper
 │   │   │   └── sessionManager.js       ← TOTP login & token lifecycle
 │   │   ├── stream/
 │   │   │   ├── parser.js               ← Binary market data decoder
-│   │   │   └── smartStreamClient.js    ← WebSocket stream manager
+│   │   │   ├── smartStreamClient.js    ← WebSocket stream manager
+│   │   │   ├── candleAggregator.js     ← Live OHLCV buckets, 09:15 IST hour/day
+│   │   │   └── feedHealthManager.js    ← LIVE / STALE / RECONNECTING
 │   │   ├── services/
 │   │   │   ├── instrumentMasterService.js  ← Scrip master cache
 │   │   │   ├── accountPollingService.js    ← Positions/Holdings/RMS poller
-│   │   │   └── ipoService.js              ← IPO data provider
+│   │   │   ├── historicalCandleService.js  ← Broker candle history and cache
+│   │   │   ├── ipoService.js              ← Static IPO sample data
+│   │   │   └── optionChainService.js      ← Option Chain, Greeks & PCR engine
 │   │   └── routes/
 │   │       └── apiRoutes.js            ← All REST API endpoints
 │   └── test/
-│       └── parser.test.js              ← Binary parser unit tests
+│       ├── parser.test.js              ← Binary parser unit tests
+│       └── candleBucket.test.js        ← Timestamp and 09:15 bucket tests
 │
 └── frontend/                           ← React + Vite SPA
     ├── .env.example                    ← Backend URL config
@@ -112,19 +121,21 @@ project001/
     ├── postcss.config.js               ← PostCSS pipeline
     └── src/
         ├── main.jsx                    ← React DOM mount
-        ├── App.jsx                     ← Root component + navigation
+        ├── App.jsx                     ← Root component, live chart subscribe
         ├── index.css                   ← Global styles + Tailwind
         ├── lib/
-        │   └── api.js                  ← HTTP fetch wrappers
+        │   ├── api.js                  ← HTTP fetch wrappers
+        │   └── indicators.js           ← Chart math, no network
         ├── hooks/
-        │   └── useBackendSocket.js     ← WebSocket React hook
+        │   └── useBackendSocket.js     ← WebSocket, reconnect, chart replay
         └── components/
             ├── Watchlist.jsx           ← Symbol search + live quotes
             ├── SymbolDetail.jsx        ← OHLC + 5-level depth
-            ├── CandleChart.jsx         ← TradingView chart + timeframes
+            ├── CandleChart.jsx         ← Chart studio, statusRef, live last bar
             ├── TradingPanel.jsx        ← Buy/Sell + Order Book
             ├── AccountPanel.jsx        ← Wallet + Positions + Holdings
-            └── IpoPanel.jsx            ← IPO tracker hub
+            ├── IpoPanel.jsx            ← IPO tracker hub
+            └── OptionChain.jsx         ← Chain, OI, and live option chart
 ```
 
 ---
@@ -141,13 +152,13 @@ project001/
 * **Key contents:** Declares `backend` and `frontend` as workspaces so `npm install` at the root installs dependencies for both. Defines 4 convenience scripts: `dev:backend`, `dev:frontend`, `build`, `test`.
 
 #### [architecture.md](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/architecture.md)
-* **What it does:** Documents the system design — trust boundaries, module responsibilities, real-time data flow, reliability measures, security decisions, and binary parser design.
+* **What it does:** Current runtime design: cookie boundary, SmartStream, candle rooms, 09:15 buckets, and what is still not live.
 
 #### [readme.md](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/readme.md)
-* **What it does:** Full project documentation — setup instructions, environment variables, run commands, feature list, and folder structure.
+* **What it does:** How to install, run, and test from this folder, plus links to the current guides.
 
 #### [techstackandupdated.md](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/techstackandupdated.md)
-* **What it does:** Records the tech stack (Node 20+, Fastify, React, Vite, Tailwind, Lightweight Charts) and a step-by-step changelog.
+* **What it does:** Stack list and the chart, logger, and docs changes already in the code.
 
 ---
 
@@ -224,6 +235,9 @@ Background poller querying `sdk.getPosition()`, `sdk.getHolding()`, and `sdk.get
 * Extracts Available Cash, Net Margin, Collateral, and Utilised Margin.
 * Sums the `pnl` across active intraday positions to calculate Day P&L.
 
+#### [backend/src/services/historicalCandleService.js](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/backend/src/services/historicalCandleService.js)
+Fetches Angel candle history, normalizes rows to `{ time, open, high, low, close, volume }`, caches them for about 60 seconds, and can attach the forming candle. `getCandles` is the method the route calls.
+
 #### [backend/src/services/ipoService.js](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/backend/src/services/ipoService.js)
 Provides Indian IPO intelligence (Mainboard & SME issues) including price bands, lot sizes, min investment, issue dates, subscription multiples, and GMP.
 
@@ -236,6 +250,9 @@ Exposes all REST endpoints:
 #### [backend/test/parser.test.js](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/backend/test/parser.test.js)
 Unit tests verifying packet length validation, 64-bit paise-to-rupee conversion, truncated/oversized error handling, and non-throwing error handling.
 
+#### [backend/test/candleBucket.test.js](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/backend/test/candleBucket.test.js)
+Tests `toEpochMs` for second and millisecond timestamps, and checks that 09:20 and 10:20 IST fall into the 09:15 and 10:15 hour buckets.
+
 ---
 
 ### Frontend Files — Detailed
@@ -247,8 +264,8 @@ React DOM entrypoint rendering `<App />` within `React.StrictMode`.
 Top-level application container:
 * Renders login gate or authenticated workstation.
 * Top header with live cash balance, day P&L counter, connection state, and market hours indicator.
-* Navigation tabs: `Live Terminal & Trading`, `Wallet & Portfolio`, `IPO Hub`, `Order History`.
-* Handles historical candlestick interval requests and account polling.
+* Navigation tabs include Live Terminal, Wallet, IPO Hub, and Option Chain.
+* Subscribes the selected symbol to live candles and passes `liveCandle` into the chart.
 
 #### [frontend/src/components/Watchlist.jsx](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/frontend/src/components/Watchlist.jsx)
 Interactive watchlist with debounced search autocomplete. Displays live LTP, price change, percentage change, and stale (>10s) warning indicators.
@@ -257,7 +274,7 @@ Interactive watchlist with debounced search autocomplete. Displays live LTP, pri
 Displays OHLC, volume, buy/sell quantities, and full 5-level market depth order book for the selected symbol.
 
 #### [frontend/src/components/CandleChart.jsx](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/frontend/src/components/CandleChart.jsx)
-TradingView Lightweight Charts candlestick component with 1m, 5m, 15m, and 1D timeframe selectors.
+Chart studio on Lightweight Charts 4. Types: candle, OHLC, Heikin, line, area, baseline. Indicators are calculated in `indicators.js`. Intervals include 1m, 5m, 15m, 1h, and 1D. The last bar is patched with `series.update`. Crosshair text uses `statusRef`.
 
 #### [frontend/src/components/TradingPanel.jsx](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/frontend/src/components/TradingPanel.jsx)
 Live order desk with BUY/SELL toggle, Product (MIS/CNC), Order Type (Market/Limit), quantity input, estimated value calculation, 2-step confirmation modal, and live Order Book view.
@@ -268,22 +285,24 @@ Portfolio and wallet view showing Available Cash, Collateral, Margin Utilized, R
 #### [frontend/src/components/IpoPanel.jsx](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/frontend/src/components/IpoPanel.jsx)
 IPO dashboard with category filters (All, Open, Upcoming, Closed) displaying price bands, lot sizes, timelines, subscription multiples, and GMP.
 
+#### [frontend/src/components/OptionChain.jsx](file:///c:/Users/pp/OneDrive/Desktop/project001/project001/frontend/src/components/OptionChain.jsx)
+Option hub. The selected call or put loads history from `POST /api/candles` and joins `chart:subscribe`, so its chart can move with the market. It is not historical-only.
+
 ---
 
 ## Part 3: What Is Left Behind / Incomplete
 
 | # | Item | Current State | Impact |
 | :--- | :--- | :--- | :--- |
-| 1 | **Live IPO Data Feed** | Uses static sample data in `ipoService.js` | IPO details do not auto-refresh. Can be connected to `https://api.ipos.markets/v1/ipos`. |
+| 1 | **Live IPO Data Feed** | Still static sample data in `ipoService.js` | IPO details do not auto-refresh. `NEXT.md` shows a proposed `ipos.markets` client. That code is not in the service. |
 | 2 | **IPO Applications (Bidding)** | Not implemented | Angel One SmartAPI does not expose an IPO bidding endpoint; applications must be submitted via Angel One app/UPI. |
 | 3 | **Stop-Loss & GTT Orders** | Only `MARKET` and `LIMIT` enabled | `STOPLOSS_MARKET`, `STOPLOSS_LIMIT`, and GTT trigger rules are not yet added to the schema. |
 | 4 | **Order Modification & Cancellation** | Order Book is read-only | Orders can be viewed but must be cancelled or modified in the official Angel One mobile app. |
 | 5 | **Session Refresh Token Path** | Relogins via TOTP on session expiry | Fully functional, but using `generateToken(refreshToken)` would be slightly faster. |
-| 6 | **Options Greeks & Chain** | Endpoints exist in SDK but not rendered in UI | F&O option chain metrics (IV, Delta, Theta, Gamma) are not shown. |
-| 7 | **Multi-User Isolation** | Single-trader architecture | Only supports one Angel One account at a time. |
-| 8 | **Frontend WebSocket Auto-Reconnect** | Manual reload on connection drop | Browser WebSocket does not auto-retry with exponential backoff on disconnect. |
-| 9 | **Price Alerts & Fill Notifications** | No desktop or audible alerts | Trader must view the dashboard to observe limit fills. |
-| 10 | **Nested Directory Structure** | Repository is located in `project001/project001/` | Cosmetic path nesting from initial workspace creation. |
+| 6 | **Multi-User Isolation** | Single-trader architecture | Only supports one Angel One account at a time. |
+| 7 | **Frontend WebSocket Auto-Reconnect** | Manual reload on connection drop | Browser WebSocket does not auto-retry with exponential backoff on disconnect. |
+| 8 | **Price Alerts & Fill Notifications** | No desktop or audible alerts | Trader must view the dashboard to observe limit fills. |
+| 9 | **Nested Directory Structure** | Repository is located in `project001/project001/` | Cosmetic path nesting from initial workspace creation. |
 
 ---
 

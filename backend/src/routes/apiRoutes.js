@@ -6,10 +6,11 @@ import { logError, logInfo } from '../logger.js';
 
 const candleSchema = z.object({
     exchange: z.string(),
-    symboltoken: z.string(),
+    symboltoken: z.union([z.string(), z.number()]).transform((value) => String(value).trim()).refine((value) => value.length > 0),
     interval: z.string(),
-    fromdate: z.string(),
-    todate: z.string()
+    fromdate: z.string().optional(),
+    todate: z.string().optional(),
+    symbol: z.string().optional()
 });
 
 const orderSchema = z.object({
@@ -55,6 +56,11 @@ export async function registerApiRoutes(app, deps) {
             path: '/'
         });
         return { ok: true };
+    });
+
+    // Lets the frontend restore an existing httpOnly dashboard session after a refresh.
+    app.get('/api/dashboard/session', async (request) => {
+        return { authenticated: deps.hasDashboardSession(request.cookies.dash_auth) };
     });
 
     app.post('/api/dashboard/logout', async (request, reply) => {
@@ -103,11 +109,31 @@ export async function registerApiRoutes(app, deps) {
         return deps.accountService.getSnapshot();
     });
 
-    app.post('/api/candles', async (request) => {
+    app.post('/api/candles', async (request, reply) => {
         const body = candleSchema.parse(request.body);
-        const sdk = deps.sessionManager.getSdk();
-        const data = await sdk.getCandleData(body);
-        return { data };
+        const result = await deps.historicalCandleService.getCandles({
+            exchange: body.exchange,
+            symboltoken: body.symboltoken,
+            interval: body.interval,
+            fromdate: body.fromdate,
+            todate: body.todate,
+            symbol: body.symbol
+        });
+        if (!result.ok && (!Array.isArray(result.candles) || result.candles.length === 0)) {
+            return reply.status(503).send({
+                error: result.error || result.message || 'Historical candles unavailable',
+                message: result.message || result.error,
+                data: []
+            });
+        }
+        return {
+            ok: true,
+            data: result.candles,
+            count: result.candles.length,
+            fromCache: result.fromCache ?? false,
+            stale: result.stale ?? false,
+            message: result.message || null
+        };
     });
 
     // IPO Listing API
@@ -116,7 +142,55 @@ export async function registerApiRoutes(app, deps) {
         return { ok: true, data };
     });
 
-    // Order Placement (Live Execution)
+    // Option Chain & F&O APIs
+    app.get('/api/options/expiries', async (request) => {
+        const query = z.object({ underlying: z.string().default('NIFTY') }).parse(request.query);
+        const expiries = deps.optionChainService.getExpiries(query.underlying);
+        return { ok: true, underlying: query.underlying, data: expiries };
+    });
+
+    app.get('/api/options/chain', async (request, reply) => {
+        const query = z.object({
+            underlying: z.string().default('NIFTY'),
+            expiry: z.string().optional()
+        }).parse(request.query);
+
+        const result = await deps.optionChainService.getOptionChain(query.underlying, query.expiry);
+        if (!result.ok) {
+            return reply.status(404).send({ error: result.error });
+        }
+        return result;
+    });
+
+    app.get('/api/options/pcr', async () => {
+        try {
+            await deps.sessionManager.getValidSession();
+            const sdk = deps.sessionManager.getSdk();
+            const res = await sdk.putCallRatio();
+            return { ok: true, data: Array.isArray(res?.data) ? res.data : [] };
+        } catch {
+            return { ok: true, data: [] };
+        }
+    });
+
+    app.get('/api/options/buildup', async (request) => {
+        const query = z.object({
+            expirytype: z.enum(['NEAR', 'NEXT', 'FAR']).default('NEAR'),
+            datatype: z.enum(['Long Built Up', 'Short Built Up', 'Long Unwinding', 'Short Covering']).default('Long Built Up')
+        }).parse(request.query);
+        try {
+            await deps.sessionManager.getValidSession();
+            const sdk = deps.sessionManager.getSdk();
+            const res = await sdk.oIBuildup(query);
+            return { ok: true, data: Array.isArray(res?.data) ? res.data : [] };
+        } catch {
+            return { ok: true, data: [] };
+        }
+    });
+
+    const recentOrderFingerprints = new Map();
+
+    // Order Placement (Live Execution) with Safety & Duplicate Protection
     app.post('/api/trade/order', async (request, reply) => {
         const body = orderSchema.parse(request.body);
 
@@ -125,6 +199,17 @@ export async function registerApiRoutes(app, deps) {
                 error: 'Trading is disabled in server configuration (ENABLE_TRADING=false).'
             });
         }
+
+        // Duplicate submission prevention (3-second idempotency window)
+        const fingerprint = `${body.symbol}:${body.side}:${body.quantity}:${body.orderType}:${body.price || 0}`;
+        const lastSubmitted = recentOrderFingerprints.get(fingerprint);
+        const now = Date.now();
+        if (lastSubmitted && now - lastSubmitted < 3000) {
+            return reply.status(409).send({
+                error: 'Duplicate order submission detected. Please wait 3 seconds before submitting identical orders.'
+            });
+        }
+        recentOrderFingerprints.set(fingerprint, now);
 
         if (body.quantity > env.MAX_ORDER_QTY) {
             return reply.status(400).send({
@@ -170,10 +255,14 @@ export async function registerApiRoutes(app, deps) {
         await mkdir(auditDir, { recursive: true });
         const auditEntry = {
             at: new Date().toISOString(),
+            status: 'PENDING_SUBMISSION',
             orderParams,
             estValue: totalValue,
             source: 'trader-dashboard'
         };
+
+        // Persist pre-order intent before communicating with broker
+        await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
         try {
             await deps.sessionManager.getValidSession();
@@ -182,6 +271,9 @@ export async function registerApiRoutes(app, deps) {
             
             const response = await sdk.placeOrder(orderParams);
             auditEntry.response = response;
+            auditEntry.status = (response && (response.status === true || response.status === 'success' || response.data?.orderid))
+                ? 'SUBMITTED'
+                : 'REJECTED';
             await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
             if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
@@ -198,11 +290,34 @@ export async function registerApiRoutes(app, deps) {
                 });
             }
         } catch (error) {
-            logError('SmartAPI order placement failed', error);
+            logError('SmartAPI order placement failed or timed out', error);
+            auditEntry.status = 'AMBIGUOUS_TIMEOUT';
             auditEntry.error = error instanceof Error ? error.message : String(error);
             await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
-            return reply.status(500).send({
-                error: error instanceof Error ? error.message : 'Broker communication failed'
+
+            // Attempt reconciliation via Order Book without blind retry
+            try {
+                const book = await deps.sessionManager.getSdk().getOrderBook();
+                const matched = Array.isArray(book?.data)
+                    ? book.data.find(o => o.tradingsymbol === symbolRef.symbol && o.transactiontype === body.side && String(o.quantity) === String(body.quantity))
+                    : null;
+
+                if (matched) {
+                    logInfo('Order confirmed from order book after network timeout', { orderId: matched.orderid });
+                    return {
+                        ok: true,
+                        orderId: matched.orderid,
+                        reconciled: true,
+                        message: 'Order verified in order book after timeout'
+                    };
+                }
+            } catch {
+                // Ignore secondary order book query failure
+            }
+
+            return reply.status(504).send({
+                error: 'Order request timed out. Please check Order History before retrying to prevent duplicate execution.',
+                ambiguous: true
             });
         }
     });

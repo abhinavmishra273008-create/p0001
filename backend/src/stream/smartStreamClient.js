@@ -55,7 +55,8 @@ export class SmartStreamClient {
         const key = this.makeKey(symbol.exchangeType, symbol.token);
         const existing = this.subscriptions.get(key);
         if (existing && existing.mode !== mode) {
-            throw new Error('One mode per token is allowed. Remove old subscription first.');
+            await this.sendSubscription(0, [{ exchangeType: symbol.exchangeType, tokens: [symbol.token] }], existing.mode);
+            this.subscriptions.delete(key);
         }
         if (!existing && this.subscriptions.size >= MAX_SUBSCRIPTIONS) {
             throw new Error('Subscription limit exceeded (max 1000)');

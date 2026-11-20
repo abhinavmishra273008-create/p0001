@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { apiDelete, apiGet, apiPost } from './lib/api';
+import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle } from './lib/indicators';
 import { useBackendSocket } from './hooks/useBackendSocket';
 import { Watchlist } from './components/Watchlist';
 import { SymbolDetail } from './components/SymbolDetail';
@@ -7,19 +8,54 @@ import { AccountPanel } from './components/AccountPanel';
 import { CandleChart } from './components/CandleChart';
 import { TradingPanel } from './components/TradingPanel';
 import { IpoPanel } from './components/IpoPanel';
+import { OptionChain } from './components/OptionChain';
 
 function App() {
     const [password, setPassword] = useState('');
     const [authenticated, setAuthenticated] = useState(false);
+    const [authResolved, setAuthResolved] = useState(false);
     const [error, setError] = useState(null);
-    const [activeNav, setActiveNav] = useState('terminal'); // 'terminal' | 'portfolio' | 'orders' | 'ipos'
+    const [activeNav, setActiveNav] = useState(() => localStorage.getItem('activeNav') || 'terminal'); // 'terminal' | 'portfolio' | 'orders' | 'ipos'
     const [selectedSymbol, setSelectedSymbol] = useState(null);
     const [accountSnapshot, setAccountSnapshot] = useState(null);
     const [candles, setCandles] = useState([]);
+    const [candleNotice, setCandleNotice] = useState('');
+    const [liveCandle, setLiveCandle] = useState(null);
     const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
     const [marketHours, setMarketHours] = useState(null);
 
-    const { connectionState, watchlist, ticks, send } = useBackendSocket(authenticated);
+    const {
+        connectionState,
+        feedState,
+        watchlist,
+        ticks,
+        send,
+        subscribeChart,
+        unsubscribeChart,
+        addCandleListener
+    } = useBackendSocket(authenticated);
+
+    // The session cookie survives a browser refresh; restore it before rendering login.
+    useEffect(() => {
+        let active = true;
+        void apiGet('/api/dashboard/session')
+            .then((session) => {
+                if (active) setAuthenticated(Boolean(session.authenticated));
+            })
+            .catch(() => {
+                if (active) setAuthenticated(false);
+            })
+            .finally(() => {
+                if (active) setAuthResolved(true);
+            });
+        return () => {
+            active = false;
+        };
+    }, []);
+
+    useEffect(() => {
+        localStorage.setItem('activeNav', activeNav);
+    }, [activeNav]);
 
     // Account snapshot polling every 10 seconds
     const fetchAccount = async () => {
@@ -52,45 +88,118 @@ function App() {
         return () => clearInterval(timer);
     }, [authenticated]);
 
-    // Candlestick historical data fetch
+    const selected = useMemo(
+        () => watchlist.find((item) => item.symbol === selectedSymbol) || null,
+        [watchlist, selectedSymbol]
+    );
+
+    // Subscribe to chart room and receive live updates
     useEffect(() => {
-        if (!selectedSymbol) return;
-        const selected = watchlist.find((s) => s.symbol === selectedSymbol);
-        if (!selected) return;
+        if (!selectedSymbol) {
+            setCandles([]);
+            setCandleNotice('');
+            setLiveCandle(null);
+            return undefined;
+        }
+        if (!selected?.token) return undefined;
 
-        const now = new Date();
-        const pad = (n) => String(n).padStart(2, '0');
-        const todate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-        
-        // Multi-hour lookback based on interval
-        const hoursBack = candleInterval === 'ONE_DAY' ? 24 * 30 : candleInterval === 'FIFTEEN_MINUTE' ? 24 : candleInterval === 'FIVE_MINUTE' ? 8 : 2;
-        const from = new Date(now.getTime() - hoursBack * 60 * 60 * 1000);
-        const fromdate = `${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())} ${pad(from.getHours())}:${pad(from.getMinutes())}`;
+        // Subscribe to live chart feed
+        subscribeChart(selectedSymbol, candleInterval, {
+            exchange: selected.exchange,
+            symboltoken: selected.token
+        });
+        setLiveCandle(null);
+        setCandleNotice('');
 
+        // Fetch normalized historical candles
+        let active = true;
         void apiPost('/api/candles', {
             exchange: selected.exchange,
             symboltoken: selected.token,
             interval: candleInterval,
-            fromdate,
-            todate
+            symbol: selectedSymbol
         })
             .then((res) => {
-                const rows = res.data?.data ?? [];
-                const mapped = rows.map((item) => ({
-                    time: Math.floor(new Date(item[0]).getTime() / 1000),
-                    open: item[1],
-                    high: item[2],
-                    low: item[3],
-                    close: item[4]
-                }));
-                setCandles(mapped);
+                if (!active) return;
+                const rows = Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
+                if (rows.length > 0) {
+                    setCandles(rows);
+                    setCandleNotice(res.stale ? (res.message || 'Saved candles dikha rahe hain') : '');
+                    return;
+                }
+                setCandleNotice(res.message || 'Historical candles nahi aaye');
             })
-            .catch(() => {
-                setCandles([]);
+            .catch((error) => {
+                if (!active) return;
+                const raw = error instanceof Error ? error.message : '';
+                try {
+                    const parsed = JSON.parse(raw);
+                    setCandleNotice(parsed.message || parsed.error || 'Historical candles nahi aaye');
+                } catch {
+                    setCandleNotice(raw || 'Historical candles nahi aaye');
+                }
             });
-    }, [selectedSymbol, watchlist, candleInterval]);
+
+        // Register live candle update listener
+        const pendingCandle = { current: null };
+        let paintFrame = 0;
+        const removeListener = addCandleListener((event) => {
+            if (!sameSymbol(event.symbol, selectedSymbol) || event.interval !== candleInterval) return;
+
+            if (event.type === 'candle:update' || event.type === 'candle:final') {
+                if (event.type === 'candle:final') {
+                    setCandles((prev) => mergeLiveCandle(prev, event.candle, INTERVAL_SECONDS[candleInterval] || 60));
+                }
+                pendingCandle.current = event.candle;
+                if (paintFrame) return;
+                paintFrame = requestAnimationFrame(() => {
+                    paintFrame = 0;
+                    const next = pendingCandle.current;
+                    pendingCandle.current = null;
+                    if (!next) return;
+                    setLiveCandle((prev) => (sameBar(prev, next) ? prev : next));
+                });
+            } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
+                if (!active) return;
+                if (Array.isArray(event.candles) && event.candles.length > 0) {
+                    setCandles(event.candles);
+                    setCandleNotice(event.stale ? (event.message || '') : '');
+                } else if (event.message) {
+                    setCandleNotice(event.message);
+                }
+            }
+        });
+
+        return () => {
+            active = false;
+            if (paintFrame) cancelAnimationFrame(paintFrame);
+            unsubscribeChart(selectedSymbol, candleInterval);
+            removeListener();
+        };
+    }, [selectedSymbol, selected, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
 
     const selectedTick = selectedSymbol ? ticks[selectedSymbol] ?? null : null;
+
+    useEffect(() => {
+        if (!selectedSymbol) return;
+        const tick = selectedTick?.tick || selectedTick;
+        const ltp = Number(tick?.ltp);
+        if (!Number.isFinite(ltp) || ltp <= 0) return;
+        if (selectedTick?.stale) return;
+        if (selectedTick?.updatedAt && Date.now() - selectedTick.updatedAt > 12_000) return;
+        const bucket = bucketTime(tick.exchangeTimestamp || Date.now(), candleInterval);
+        const span = INTERVAL_SECONDS[candleInterval] || 60;
+        setLiveCandle((prev) => {
+            if (prev && bucket > prev.time) {
+                const closed = prev;
+                queueMicrotask(() => {
+                    setCandles((rows) => mergeLiveCandle(rows, closed, span));
+                });
+            }
+            const next = applyTickToBar(prev, ltp, bucket);
+            return sameBar(prev, next) ? prev : next;
+        });
+    }, [selectedTick, selectedSymbol, candleInterval]);
 
     const connectionBadgeClass = useMemo(() => {
         if (connectionState === 'CONNECTED') return 'badge bg-emerald-500/20 text-emerald-400 border border-emerald-500/30';
@@ -103,6 +212,16 @@ function App() {
         setSelectedSymbol(symbol);
         setActiveNav('terminal');
     };
+
+    // Handle Quick Trade from Option Chain
+    const handleTradeOption = (symbol) => {
+        setSelectedSymbol(symbol);
+        setActiveNav('terminal');
+    };
+
+    if (!authResolved) {
+        return null;
+    }
 
     if (!authenticated) {
         return (
@@ -194,6 +313,7 @@ function App() {
             <nav className="flex items-center gap-2 border-b border-slate-800 pb-2">
                 {[
                     { id: 'terminal', label: 'Live Terminal & Trading' },
+                    { id: 'options', label: 'Option Chain & Charts' },
                     { id: 'portfolio', label: 'Wallet & Portfolio' },
                     { id: 'ipos', label: 'IPO Hub' },
                     { id: 'orders', label: 'Order History' }
@@ -250,15 +370,31 @@ function App() {
                         <section className="panel">
                             <CandleChart
                                 candles={candles}
+                                liveCandle={liveCandle}
                                 interval={candleInterval}
                                 onIntervalChange={setCandleInterval}
+                                feedState={feedState}
+                                symbol={selectedSymbol || ''}
+                                notice={candleNotice}
                             />
                         </section>
                     </div>
                 </div>
             )}
 
-            {/* View 2: Portfolio & Wallet */}
+            {/* View 2: Option Chain & Charts */}
+            {activeNav === 'options' && (
+                <OptionChain
+                    onTradeOption={handleTradeOption}
+                    feedState={feedState}
+                    ticks={ticks}
+                    subscribeChart={subscribeChart}
+                    unsubscribeChart={unsubscribeChart}
+                    addCandleListener={addCandleListener}
+                />
+            )}
+
+            {/* View 3: Portfolio & Wallet */}
             {activeNav === 'portfolio' && (
                 <AccountPanel
                     snapshot={accountSnapshot}
@@ -283,6 +419,20 @@ function App() {
             )}
         </main>
     );
+}
+
+function sameSymbol(left, right) {
+    return String(left || '').toUpperCase() === String(right || '').toUpperCase();
+}
+
+function sameBar(prev, next) {
+    if (!prev || !next) return false;
+    return prev.time === next.time
+        && prev.open === next.open
+        && prev.high === next.high
+        && prev.low === next.low
+        && prev.close === next.close
+        && prev.volume === next.volume;
 }
 
 export default App;
