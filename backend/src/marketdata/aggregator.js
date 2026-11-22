@@ -1,0 +1,10 @@
+import EventEmitter from 'node:events';
+export const INTERVAL_SECONDS = { ONE_MINUTE: 60, FIVE_MINUTE: 300, FIFTEEN_MINUTE: 900, ONE_HOUR: 3600, ONE_DAY: 86400 };
+const istOffset = 19800;
+export function bucketFor(epochMs, interval) { const sec = Math.floor(epochMs / 1000); if (interval === 'ONE_DAY') return Math.floor((sec + istOffset) / 86400) * 86400 - istOffset; if (interval === 'ONE_HOUR') { const day = Math.floor((sec + istOffset) / 86400) * 86400; const anchored = day + 9 * 3600 + 15 * 60; return (anchored + Math.floor(Math.max(0, sec + istOffset - anchored) / 3600) * 3600) - istOffset; } return Math.floor(sec / INTERVAL_SECONDS[interval]) * INTERVAL_SECONDS[interval]; }
+export class Aggregator extends EventEmitter {
+  constructor(storage) { super(); this.storage = storage; this.active = new Map(); }
+  onTick(instrument, tick) { if (!Number.isFinite(tick.ltp) || tick.ltp <= 0) return; const time = Number.isFinite(tick.exchangeTimestamp) && tick.exchangeTimestamp > 0 ? tick.exchangeTimestamp : Date.now(); for (const interval of Object.keys(INTERVAL_SECONDS)) this.update(instrument.symbol, interval, tick.ltp, time, Number.isFinite(tick.lastTradedQty) ? tick.lastTradedQty : null); }
+  update(symbol, interval, price, ms, volume) { const time = bucketFor(ms, interval); const key = `${symbol}:${interval}`; let candle = this.active.get(key); if (!candle || time > candle.time) { if (candle) { candle.status = 'finalized'; this.storage.saveCandle(symbol, interval, candle); this.emit('final', { symbol, interval, candle }); } candle = { time, open: price, high: price, low: price, close: price, volume, status: 'provisional' }; this.active.set(key, candle); } else if (time < candle.time) return; else { candle.high = Math.max(candle.high, price); candle.low = Math.min(candle.low, price); candle.close = price; candle.volume = volume ?? candle.volume; } this.emit('update', { symbol, interval, candle: { ...candle } }); }
+  activeCandle(symbol, interval) { const candle = this.active.get(`${symbol}:${interval}`); return candle ? { ...candle } : null; }
+}

@@ -1,0 +1,1 @@
+export class RateLimiter { constructor(minimumIntervalMs = 1000) { this.minimumIntervalMs = minimumIntervalMs; this.next = 0; } async wait() { const now = Date.now(); const delay = Math.max(0, this.next - now); this.next = Math.max(now, this.next) + this.minimumIntervalMs; if (delay) await new Promise((resolve) => setTimeout(resolve, delay)); } }

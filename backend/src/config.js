@@ -14,9 +14,7 @@ const envSchema = z.object({
     ANGELONE_CLIENT_CODE: z.string().min(1),
     ANGELONE_PIN: z.string().min(1),
     ANGELONE_TOTP_SECRET: z.string().min(1),
-    ENABLE_TRADING: z.string().default('true'),
-    MAX_ORDER_QTY: z.coerce.number().int().positive().default(50),
-    MAX_ORDER_VALUE: z.coerce.number().positive().default(500000),
+    ENABLE_TRADING: z.string().default('false'),
     INSTRUMENT_MASTER_URL: z.string().url().default('https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json')
 });
 const parsed = envSchema.safeParse(process.env);
