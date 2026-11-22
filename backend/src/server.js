@@ -15,6 +15,7 @@ import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
 import { HistoricalCandleService } from './services/historicalCandleService.js';
 import { FeedHealthManager } from './stream/feedHealthManager.js';
+import { PositionGuardService } from './services/positionGuardService.js';
 
 const app = Fastify({ logger: false });
 const sessionManager = new SessionManager();
@@ -24,6 +25,7 @@ const ipoService = new IpoService();
 const candleAggregator = new CandleAggregator();
 const historicalCandleService = new HistoricalCandleService(sessionManager, candleAggregator);
 const feedHealthManager = new FeedHealthManager();
+const positionGuardService = new PositionGuardService(sessionManager, instrumentService);
 
 const watchlist = new Map();
 const latestTicks = new Map();
@@ -47,6 +49,7 @@ const streamClient = new SmartStreamClient(sessionManager, {
         });
         feedHealthManager.onTickReceived();
         candleAggregator.processTick(symbol, tick);
+        positionGuardService.onTick(symbol, tick);
     },
     onStatus: (state) => {
         streamState = state;
@@ -136,6 +139,21 @@ feedHealthManager.on('state:change', (event) => {
     }
 });
 
+// Broadcast Cost-to-Cost (C2C) and Stop-Loss auto-exit events
+positionGuardService.on('guard:c2c_activated', (data) => {
+    const payload = JSON.stringify({ type: 'guard:event', event: 'c2c_activated', ...data });
+    for (const client of wsClients) {
+        if (client.readyState === 1) client.send(payload);
+    }
+});
+
+positionGuardService.on('guard:closed', (data) => {
+    const payload = JSON.stringify({ type: 'guard:event', event: 'closed', ...data });
+    for (const client of wsClients) {
+        if (client.readyState === 1) client.send(payload);
+    }
+});
+
 // Gap reconciliation on broker reconnect
 feedHealthManager.on('reconnected', async () => {
     const activeSubKeys = new Set();
@@ -221,6 +239,7 @@ async function bootstrap() {
         historicalCandleService,
         candleAggregator,
         feedHealthManager,
+        positionGuardService,
         verifyDashboardPassword: (password) => password === env.DASHBOARD_PASSWORD,
         createDashboardSession: () => {
             const sessionId = crypto.randomUUID();

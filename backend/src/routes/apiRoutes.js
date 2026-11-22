@@ -21,7 +21,10 @@ const orderSchema = z.object({
     productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
     variety: z.enum(['NORMAL', 'AMO']).optional(),
     quantity: z.number().int().positive(),
-    price: z.number().positive().optional()
+    price: z.number().positive().optional(),
+    maxLoss: z.number().positive().optional(),
+    enableC2C: z.boolean().optional(),
+    c2cTriggerPct: z.number().positive().optional()
 });
 
 export async function registerApiRoutes(app, deps) {
@@ -303,10 +306,29 @@ export async function registerApiRoutes(app, deps) {
             await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
             if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
+                const orderId = response.data?.orderid || response.data?.uniqueorderid || 'ORDER_PLACED';
+
+                // Automatically register Risk Guard (Max Loss Stop Loss & Cost-to-Cost)
+                let guard = null;
+                if (deps.positionGuardService && (body.maxLoss || body.enableC2C)) {
+                    guard = deps.positionGuardService.addGuard({
+                        symbol: symbolRef.symbol,
+                        side: body.side,
+                        quantity: body.quantity,
+                        entryPrice: estPrice,
+                        productType: body.productType,
+                        maxLoss: body.maxLoss,
+                        enableC2C: body.enableC2C,
+                        c2cTriggerPct: body.c2cTriggerPct,
+                        orderId
+                    });
+                }
+
                 return {
                     ok: true,
-                    orderId: response.data?.orderid || response.data?.uniqueorderid || 'ORDER_PLACED',
+                    orderId,
                     data: response.data,
+                    guard,
                     message: response.message || 'Order placed successfully'
                 };
             } else {
@@ -369,6 +391,27 @@ export async function registerApiRoutes(app, deps) {
         } catch (err) {
             return { ok: true, data: [] };
         }
+    });
+
+    // Position Guard & Risk Management APIs (Stop Loss & Cost-to-Cost)
+    app.get('/api/trade/guards', async () => {
+        if (!deps.positionGuardService) return { ok: true, data: { active: [], history: [] } };
+        return { ok: true, data: deps.positionGuardService.getAll() };
+    });
+
+    app.post('/api/trade/guards/:id/c2c', async (request, reply) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Position Guard service unavailable' });
+        const guard = deps.positionGuardService.moveToCostToCost(params.id);
+        if (!guard) return reply.status(404).send({ error: 'Guard not found or already closed' });
+        return { ok: true, data: guard, message: 'Stop Loss moved to Cost-to-Cost (entry price)' };
+    });
+
+    app.delete('/api/trade/guards/:id', async (request, reply) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Position Guard service unavailable' });
+        const ok = deps.positionGuardService.cancelGuard(params.id);
+        return { ok };
     });
 }
 
