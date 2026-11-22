@@ -61,6 +61,16 @@ const wsClients = new Set();
 // Map of WebSocket client -> Set of "SYMBOL:INTERVAL" subscription keys
 const clientChartSubscriptions = new Map();
 
+function broadcastWatchlist() {
+    const payload = JSON.stringify({
+        type: 'watchlist',
+        watchlist: Array.from(watchlist.values())
+    });
+    for (const client of wsClients) {
+        if (client.readyState === 1) client.send(payload);
+    }
+}
+
 function authTokenFromHeader(header) {
     if (!header) return null;
     const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
@@ -223,6 +233,15 @@ async function bootstrap() {
         },
         getConnectionState: () => feedHealthManager.getState().state,
         getWatchlist: () => Array.from(watchlist.values()),
+        addToWatchlist: (symbolRef) => {
+            watchlist.set(symbolRef.symbol, symbolRef);
+            broadcastWatchlist();
+        },
+        removeFromWatchlist: (symbol) => {
+            watchlist.delete(symbol);
+            latestTicks.delete(symbol);
+            broadcastWatchlist();
+        },
         getLatestTicks: getLatestTickRecord
     });
 
@@ -285,6 +304,17 @@ async function bootstrap() {
 
     feedHealthManager.start();
     await instrumentService.init();
+
+    // Pre-populate popular liquid stocks in watchlist so chart immediately opens with data
+    const defaultSymbols = ['SBIN-EQ', 'INFY-EQ', 'RELIANCE-EQ', 'TCS-EQ', 'HDFCBANK-EQ'];
+    for (const sym of defaultSymbols) {
+        const ref = instrumentService.getBySymbol(sym);
+        if (ref) {
+            watchlist.set(ref.symbol, ref);
+            void streamClient.upsertSubscription(ref, 3);
+        }
+    }
+
     await sessionManager.getValidSession();
     streamClient.start();
     accountService.start(10_000);
@@ -362,6 +392,7 @@ async function handleClientMessage(socket, raw) {
             if (!symbolRef) return;
             void streamClient.upsertSubscription(symbolRef, message.mode ?? 3);
             watchlist.set(symbolRef.symbol, symbolRef);
+            broadcastWatchlist();
             return;
         }
 
@@ -372,6 +403,7 @@ async function handleClientMessage(socket, raw) {
             void streamClient.removeSubscription(symbolRef);
             watchlist.delete(symbolRef.symbol);
             latestTicks.delete(symbolRef.symbol);
+            broadcastWatchlist();
         }
     } catch {
         // Ignore malformed client messages

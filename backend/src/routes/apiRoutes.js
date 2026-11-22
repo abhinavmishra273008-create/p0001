@@ -5,9 +5,9 @@ import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
 
 const candleSchema = z.object({
-    exchange: z.string(),
-    symboltoken: z.union([z.string(), z.number()]).transform((value) => String(value).trim()).refine((value) => value.length > 0),
-    interval: z.string(),
+    exchange: z.string().optional(),
+    symboltoken: z.union([z.string(), z.number()]).transform((value) => String(value).trim()).optional(),
+    interval: z.string().default('ONE_MINUTE'),
     fromdate: z.string().optional(),
     todate: z.string().optional(),
     symbol: z.string().optional()
@@ -85,6 +85,9 @@ export async function registerApiRoutes(app, deps) {
             return reply.status(404).send({ error: 'Symbol not found in instrument cache' });
         }
         await deps.streamClient.upsertSubscription(symbolRef, body.mode);
+        if (typeof deps.addToWatchlist === 'function') {
+            deps.addToWatchlist(symbolRef);
+        }
         return { ok: true, data: symbolRef };
     });
 
@@ -95,6 +98,9 @@ export async function registerApiRoutes(app, deps) {
             return reply.status(404).send({ error: 'Symbol not found' });
         }
         await deps.streamClient.removeSubscription(symbolRef);
+        if (typeof deps.removeFromWatchlist === 'function') {
+            deps.removeFromWatchlist(symbolRef.symbol);
+        }
         return { ok: true };
     });
 
@@ -111,13 +117,33 @@ export async function registerApiRoutes(app, deps) {
 
     app.post('/api/candles', async (request, reply) => {
         const body = candleSchema.parse(request.body);
+        let exchange = body.exchange;
+        let symboltoken = body.symboltoken;
+        const symbol = body.symbol;
+
+        if ((!exchange || !symboltoken) && symbol) {
+            const resolved = deps.instrumentService.getBySymbol(symbol);
+            if (resolved) {
+                exchange = resolved.exchange;
+                symboltoken = resolved.token;
+            }
+        }
+
+        if (!exchange || !symboltoken) {
+            return reply.status(400).send({
+                ok: false,
+                error: `Could not resolve exchange and symboltoken for symbol: ${symbol || 'unknown'}`,
+                data: []
+            });
+        }
+
         const result = await deps.historicalCandleService.getCandles({
-            exchange: body.exchange,
-            symboltoken: body.symboltoken,
+            exchange,
+            symboltoken,
             interval: body.interval,
             fromdate: body.fromdate,
             todate: body.todate,
-            symbol: body.symbol
+            symbol: symbol || null
         });
         if (!result.ok && (!Array.isArray(result.candles) || result.candles.length === 0)) {
             return reply.status(503).send({

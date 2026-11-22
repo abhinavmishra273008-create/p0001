@@ -93,6 +93,13 @@ function App() {
         [watchlist, selectedSymbol]
     );
 
+    // Auto-select first symbol from watchlist if none is selected
+    useEffect(() => {
+        if (!selectedSymbol && watchlist.length > 0) {
+            setSelectedSymbol(watchlist[0].symbol);
+        }
+    }, [watchlist, selectedSymbol]);
+
     // Subscribe to chart room and receive live updates
     useEffect(() => {
         if (!selectedSymbol) {
@@ -101,24 +108,27 @@ function App() {
             setLiveCandle(null);
             return undefined;
         }
-        if (!selected?.token) return undefined;
+
+        const reqPayload = {
+            symbol: selectedSymbol,
+            interval: candleInterval
+        };
+        if (selected?.exchange && selected?.token) {
+            reqPayload.exchange = selected.exchange;
+            reqPayload.symboltoken = selected.token;
+        }
 
         // Subscribe to live chart feed
         subscribeChart(selectedSymbol, candleInterval, {
-            exchange: selected.exchange,
-            symboltoken: selected.token
+            exchange: selected?.exchange,
+            symboltoken: selected?.token
         });
         setLiveCandle(null);
         setCandleNotice('');
 
         // Fetch normalized historical candles
         let active = true;
-        void apiPost('/api/candles', {
-            exchange: selected.exchange,
-            symboltoken: selected.token,
-            interval: candleInterval,
-            symbol: selectedSymbol
-        })
+        void apiPost('/api/candles', reqPayload)
             .then((res) => {
                 if (!active) return;
                 const rows = Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
