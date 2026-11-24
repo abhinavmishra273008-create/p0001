@@ -274,6 +274,7 @@ async function bootstrap() {
             || pathname === '/api/dashboard/login'
             || pathname === '/api/dashboard/session'
             || pathname === '/ws'
+            || pathname === '/wss'
         ) {
             return;
         }
@@ -318,7 +319,7 @@ async function bootstrap() {
         getLatestTicks: getLatestTickRecord
     });
 
-    app.get('/ws', { websocket: true }, (socket, req) => {
+    const wsHandler = (socket, req) => {
         const token = extractToken(req) || parseCookieHeader(req.headers?.cookie)?.dash_auth;
 
         if (!token || !dashboardSessions.has(token)) {
@@ -346,7 +347,10 @@ async function bootstrap() {
             watchlist: Array.from(watchlist.values()),
             ticks: getLatestTickRecord()
         }));
-    });
+    };
+
+    app.get('/ws', { websocket: true }, wsHandler);
+    app.get('/wss', { websocket: true }, wsHandler);
 
     // 250ms periodic tick broadcast for live watchlist & status
     setInterval(() => {

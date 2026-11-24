@@ -73,7 +73,10 @@ export async function apiDelete(path) {
 }
 
 export function backendWsUrl() {
-    const base = (import.meta.env.VITE_BACKEND_WS_URL || 'ws://localhost:8080/ws').trim();
+    let base = (import.meta.env.VITE_BACKEND_WS_URL || 'ws://localhost:8080/ws').trim();
+    if (base.endsWith('/wss')) {
+        base = base.replace(/\/wss$/, '/ws');
+    }
     const token = getAuthToken();
     if (token) {
         const separator = base.includes('?') ? '&' : '?';
