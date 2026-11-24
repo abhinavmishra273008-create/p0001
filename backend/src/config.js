@@ -7,7 +7,7 @@ dotenv.config({ path: fileURLToPath(new URL('../.env', import.meta.url)) });
 const envSchema = z.object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     PORT: z.coerce.number().default(8080),
-    FRONTEND_ORIGIN: z.string().url(),
+    FRONTEND_ORIGIN: z.string().default('http://localhost:5173'),
     DASHBOARD_PASSWORD: z.string().min(8),
     COOKIE_SECRET: z.string().min(16),
     ANGELONE_API_KEY: z.string().min(1),
@@ -23,6 +23,10 @@ const parsed = envSchema.safeParse(process.env);
 if (!parsed.success) {
     throw new Error(`Invalid environment variables: ${parsed.error.issues.map((i) => i.path.join('.') + ':' + i.message).join(', ')}`);
 }
+export const allowedOrigins = (parsed.data.FRONTEND_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
 export const env = {
     ...parsed.data,
     ENABLE_TRADING: parsed.data.ENABLE_TRADING === 'true'

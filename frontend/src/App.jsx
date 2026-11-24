@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { apiDelete, apiGet, apiPost } from './lib/api';
+import { apiDelete, apiGet, apiPost, setAuthToken } from './lib/api';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle } from './lib/indicators';
 import { useBackendSocket } from './hooks/useBackendSocket';
 import { Watchlist } from './components/Watchlist';
@@ -35,15 +35,25 @@ function App() {
         addCandleListener
     } = useBackendSocket(authenticated);
 
-    // The session cookie survives a browser refresh; restore it before rendering login.
+    // The session cookie / token survives a browser refresh; restore it before rendering login.
     useEffect(() => {
         let active = true;
         void apiGet('/api/dashboard/session')
             .then((session) => {
-                if (active) setAuthenticated(Boolean(session.authenticated));
+                if (active) {
+                    if (session.authenticated) {
+                        setAuthenticated(true);
+                    } else {
+                        setAuthToken(null);
+                        setAuthenticated(false);
+                    }
+                }
             })
             .catch(() => {
-                if (active) setAuthenticated(false);
+                if (active) {
+                    setAuthToken(null);
+                    setAuthenticated(false);
+                }
             })
             .finally(() => {
                 if (active) setAuthResolved(true);
@@ -250,7 +260,10 @@ function App() {
                             event.preventDefault();
                             setError(null);
                             try {
-                                await apiPost('/api/dashboard/login', { password });
+                                const res = await apiPost('/api/dashboard/login', { password });
+                                if (res?.token) {
+                                    setAuthToken(res.token);
+                                }
                                 setAuthenticated(true);
                             } catch (e) {
                                 setError(e instanceof Error ? e.message : 'Login failed');

@@ -3,7 +3,7 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import cookie from '@fastify/cookie';
 import crypto from 'node:crypto';
-import { env } from './config.js';
+import { env, allowedOrigins } from './config.js';
 import { SessionManager } from './auth/sessionManager.js';
 import { InstrumentMasterService } from './services/instrumentMasterService.js';
 import { AccountPollingService } from './services/accountPollingService.js';
@@ -196,18 +196,41 @@ feedHealthManager.on('reconnected', async () => {
     }
 });
 
+function isOriginAllowed(origin) {
+    if (!origin) return true;
+    const clean = origin.trim().replace(/\/+$/, '');
+    if (allowedOrigins.includes(clean) || allowedOrigins.includes('*')) {
+        return true;
+    }
+    if (/^https?:\/\/localhost(:\d+)?$/i.test(clean)) return true;
+    if (/^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(clean)) return true;
+    if (clean === 'https://p001-78zy.vercel.app' || /^https:\/\/[a-z0-9-]+(\.vercel\.app)$/i.test(clean)) {
+        return true;
+    }
+    return false;
+}
+
 async function bootstrap() {
     await candleAggregator.init();
 
+    // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
+    app.addHook('onRequest', async (request, reply) => {
+        if (request.headers['access-control-request-private-network']) {
+            reply.header('Access-Control-Allow-Private-Network', 'true');
+        }
+    });
+
     await app.register(cors, {
-        credentials: true,
         origin: (origin, cb) => {
-            if (!origin || origin === env.FRONTEND_ORIGIN) {
+            if (isOriginAllowed(origin)) {
                 cb(null, true);
                 return;
             }
-            cb(new Error('CORS blocked'), false);
-        }
+            cb(null, false);
+        },
+        credentials: true,
+        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'access-control-request-private-network']
     });
 
     await app.register(websocket);
@@ -216,14 +239,18 @@ async function bootstrap() {
     });
 
     app.addHook('preHandler', async (request, reply) => {
+        if (request.method === 'OPTIONS') {
+            return;
+        }
+        const pathname = request.url.split('?')[0];
         if (
-            request.url === '/api/health'
-            || request.url === '/api/dashboard/login'
-            || request.url === '/api/dashboard/session'
+            pathname === '/api/health'
+            || pathname === '/api/dashboard/login'
+            || pathname === '/api/dashboard/session'
         ) {
             return;
         }
-        const sessionId = request.cookies.dash_auth;
+        const sessionId = request.cookies.dash_auth || authTokenFromHeader(request.headers.authorization);
         if (!sessionId || !dashboardSessions.has(sessionId)) {
             return reply.status(401).send({ error: 'Unauthorized' });
         }
@@ -266,7 +293,11 @@ async function bootstrap() {
 
     app.get('/ws', { websocket: true }, (socket, req) => {
         const cookies = parseCookieHeader(req.headers.cookie);
-        if (!cookies.dash_auth || !dashboardSessions.has(cookies.dash_auth)) {
+        const urlObj = new URL(req.url, 'http://localhost');
+        const queryToken = urlObj.searchParams.get('token');
+        const token = cookies.dash_auth || queryToken;
+
+        if (!token || !dashboardSessions.has(token)) {
             socket.close(1008, 'Unauthorized');
             return;
         }

@@ -27,6 +27,12 @@ const orderSchema = z.object({
     c2cTriggerPct: z.number().positive().optional()
 });
 
+function authTokenFromHeader(header) {
+    if (!header) return null;
+    const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
+    return token.trim() || null;
+}
+
 export async function registerApiRoutes(app, deps) {
     app.get('/api/health', async () => {
         return {
@@ -58,18 +64,19 @@ export async function registerApiRoutes(app, deps) {
             secure: false,
             path: '/'
         });
-        return { ok: true };
+        return { ok: true, token: sessionId };
     });
 
-    // Lets the frontend restore an existing httpOnly dashboard session after a refresh.
+    // Lets the frontend restore an existing dashboard session after a refresh.
     app.get('/api/dashboard/session', async (request) => {
-        return { authenticated: deps.hasDashboardSession(request.cookies.dash_auth) };
+        const token = request.cookies.dash_auth || authTokenFromHeader(request.headers.authorization);
+        return { authenticated: Boolean(token && deps.hasDashboardSession(token)) };
     });
 
     app.post('/api/dashboard/logout', async (request, reply) => {
-        const cookie = request.cookies.dash_auth;
-        if (cookie) {
-            deps.clearDashboardSession(cookie);
+        const token = request.cookies.dash_auth || authTokenFromHeader(request.headers.authorization);
+        if (token) {
+            deps.clearDashboardSession(token);
         }
         reply.clearCookie('dash_auth', { path: '/' });
         return { ok: true };
