@@ -297,7 +297,7 @@ export async function registerApiRoutes(app, deps) {
             await deps.sessionManager.getValidSession();
             const sdk = deps.sessionManager.getSdk();
             logInfo('Placing live order with SmartAPI', { symbol: symbolRef.symbol, side: body.side, quantity: body.quantity });
-            
+
             const response = await sdk.placeOrder(orderParams);
             auditEntry.response = response;
             auditEntry.status = (response && (response.status === true || response.status === 'success' || response.data?.orderid))
@@ -427,10 +427,10 @@ function computeMarketHoursIst() {
         month: '2-digit',
         day: '2-digit'
     });
-    
+
     const parts = formatter.formatToParts(new Date());
     const partMap = Object.fromEntries(parts.map(p => [p.type, p.value]));
-    
+
     const weekday = partMap.weekday; // 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'
     const hours = parseInt(partMap.hour, 10);
     const minutes = parseInt(partMap.minute, 10);
