@@ -14,7 +14,6 @@
     "test": "npm run test -w backend"
   },
   "devDependencies": {
-    "@rollup/rollup-win32-x64-msvc": "^4.68.8",
     "rollup": "npm:@rollup/wasm-node@^4.68.3"
   }
 }
