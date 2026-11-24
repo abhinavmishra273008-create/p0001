@@ -80,6 +80,32 @@ function authTokenFromHeader(header) {
     return token.trim() || null;
 }
 
+function extractToken(request) {
+    if (!request) return null;
+    if (request.cookies?.dash_auth) return request.cookies.dash_auth;
+    const authHeader = request.headers?.authorization;
+    if (authHeader) {
+        const parsed = authTokenFromHeader(authHeader);
+        if (parsed) return parsed;
+    }
+    if (request.query?.token) return request.query.token;
+    if (request.url && request.url.includes('?')) {
+        try {
+            return new URL(request.url, 'http://localhost').searchParams.get('token');
+        } catch {
+            // ignore malformed URL
+        }
+    }
+    if (request.raw?.url && request.raw.url.includes('?')) {
+        try {
+            return new URL(request.raw.url, 'http://localhost').searchParams.get('token');
+        } catch {
+            // ignore malformed URL
+        }
+    }
+    return null;
+}
+
 function parseCookieHeader(cookieHeader) {
     if (!cookieHeader) return {};
     return Object.fromEntries(cookieHeader
@@ -247,10 +273,11 @@ async function bootstrap() {
             pathname === '/api/health'
             || pathname === '/api/dashboard/login'
             || pathname === '/api/dashboard/session'
+            || pathname === '/ws'
         ) {
             return;
         }
-        const sessionId = request.cookies.dash_auth || authTokenFromHeader(request.headers.authorization);
+        const sessionId = extractToken(request);
         if (!sessionId || !dashboardSessions.has(sessionId)) {
             return reply.status(401).send({ error: 'Unauthorized' });
         }
@@ -292,10 +319,7 @@ async function bootstrap() {
     });
 
     app.get('/ws', { websocket: true }, (socket, req) => {
-        const cookies = parseCookieHeader(req.headers.cookie);
-        const urlObj = new URL(req.url, 'http://localhost');
-        const queryToken = urlObj.searchParams.get('token');
-        const token = cookies.dash_auth || queryToken;
+        const token = extractToken(req) || parseCookieHeader(req.headers?.cookie)?.dash_auth;
 
         if (!token || !dashboardSessions.has(token)) {
             socket.close(1008, 'Unauthorized');

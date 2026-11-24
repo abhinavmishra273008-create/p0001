@@ -9,11 +9,32 @@ function redactValue(value) {
     return `${value.slice(0, 3)}***${value.slice(-3)}`;
 }
 export function redactObject(input) {
+    if (!input) {
+        return input;
+    }
+    if (input instanceof Error) {
+        return {
+            name: input.name,
+            message: input.message,
+            code: input.code,
+            stack: input.stack,
+            cause: input.cause ? redactObject(input.cause) : undefined,
+            ...Object.fromEntries(
+                Object.getOwnPropertyNames(input)
+                    .filter((prop) => !['name', 'message', 'stack', 'cause'].includes(prop))
+                    .map((prop) => [prop, redactObject(input[prop])])
+            )
+        };
+    }
     if (Array.isArray(input)) {
         return input.map((item) => redactObject(item));
     }
-    if (input && typeof input === 'object') {
-        return Object.fromEntries(Object.entries(input).map(([key, value]) => {
+    if (typeof input === 'object') {
+        const entries = Object.entries(input);
+        if (entries.length === 0) {
+            return input;
+        }
+        return Object.fromEntries(entries.map(([key, value]) => {
             const lowered = key.toLowerCase();
             if (SENSITIVE_KEYS.some((s) => lowered.includes(s))) {
                 return [key, '***REDACTED***'];

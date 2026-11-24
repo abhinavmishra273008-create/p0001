@@ -69,12 +69,16 @@ export async function registerApiRoutes(app, deps) {
 
     // Lets the frontend restore an existing dashboard session after a refresh.
     app.get('/api/dashboard/session', async (request) => {
-        const token = request.cookies.dash_auth || authTokenFromHeader(request.headers.authorization);
+        const token = request.cookies.dash_auth
+            || authTokenFromHeader(request.headers.authorization)
+            || request.query?.token;
         return { authenticated: Boolean(token && deps.hasDashboardSession(token)) };
     });
 
     app.post('/api/dashboard/logout', async (request, reply) => {
-        const token = request.cookies.dash_auth || authTokenFromHeader(request.headers.authorization);
+        const token = request.cookies.dash_auth
+            || authTokenFromHeader(request.headers.authorization)
+            || request.query?.token;
         if (token) {
             deps.clearDashboardSession(token);
         }
