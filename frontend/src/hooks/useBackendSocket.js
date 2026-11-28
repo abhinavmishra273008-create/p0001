@@ -26,6 +26,10 @@ export function useBackendSocket(enabled) {
     const [feedState, setFeedState] = useState({ state: 'DISCONNECTED', lastTickTime: 0, isStale: false });
     const [watchlist, setWatchlist] = useState([]);
     const [ticks, setTicks] = useState({});
+    const [accountSnapshot, setAccountSnapshot] = useState(null);
+    const [riskStatus, setRiskStatus] = useState(null);
+    const [riskLogs, setRiskLogs] = useState([]);
+    const [riskAlert, setRiskAlert] = useState(null);
     const wsRef = useRef(null);
     const candleListenersRef = useRef(new Set());
     const chartSubsRef = useRef(new Map());
@@ -82,8 +86,8 @@ export function useBackendSocket(enabled) {
                     if (payload.feedState) {
                         setFeedState((prev) => (
                             prev.state === payload.feedState.state
-                            && prev.lastTickTime === payload.feedState.lastTickTime
-                            && prev.isStale === payload.feedState.isStale
+                                && prev.lastTickTime === payload.feedState.lastTickTime
+                                && prev.isStale === payload.feedState.isStale
                                 ? prev
                                 : payload.feedState
                         ));
@@ -93,6 +97,24 @@ export function useBackendSocket(enabled) {
                     }
                     if (payload.ticks) {
                         setTicks((prev) => (sameTicks(prev, payload.ticks) ? prev : payload.ticks));
+                    }
+                    if (payload.accountSnapshot) {
+                        setAccountSnapshot(payload.accountSnapshot);
+                    }
+                    if (payload.riskStatus) {
+                        setRiskStatus(payload.riskStatus);
+                    }
+                    if (payload.type === 'risk:status' && payload.status) {
+                        setRiskStatus(payload.status);
+                    }
+                    if (payload.type === 'risk:log' && payload.log) {
+                        setRiskLogs((prev) => [payload.log, ...prev].slice(0, 100));
+                    }
+                    if (payload.type === 'risk:alert' && payload.alert) {
+                        setRiskAlert(payload.alert);
+                    }
+                    if (payload.type === 'account:snapshot' && payload.snapshot) {
+                        setAccountSnapshot(payload.snapshot);
                     }
 
                     if (payload.type === 'candle:update' || payload.type === 'candle:final' || payload.type === 'chart:init' || payload.type === 'chart:reconciled') {
@@ -157,6 +179,11 @@ export function useBackendSocket(enabled) {
         feedState,
         watchlist: sortedWatchlist,
         ticks,
+        accountSnapshot,
+        riskStatus,
+        riskLogs,
+        riskAlert,
+        clearRiskAlert: () => setRiskAlert(null),
         send,
         subscribeChart,
         unsubscribeChart,

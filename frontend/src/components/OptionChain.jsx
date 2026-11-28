@@ -25,11 +25,18 @@ export function OptionChain({
     const [selectedContract, setSelectedContract] = useState(null);
     const [optionCandles, setOptionCandles] = useState([]);
     const [optionLive, setOptionLive] = useState(null);
+    const [chartNotice, setChartNotice] = useState('');
     const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
     const [chartLoading, setChartLoading] = useState(false);
+    const [refreshKey, setRefreshKey] = useState(0);
 
     // Active Tab in Option Chain hub
     const [viewMode, setViewMode] = useState('table'); // 'table' | 'chart' | 'oi_bars'
+
+    // Reset selected contract when underlying changes
+    useEffect(() => {
+        setSelectedContract(null);
+    }, [underlying, selectedExpiry]);
 
     // Fetch expiries whenever underlying changes
     useEffect(() => {
@@ -63,75 +70,77 @@ export function OptionChain({
         if (!selectedExpiry) return;
         let active = true;
 
-        const fetchChain = async () => {
+        const fetchChain = async (silent = false) => {
             try {
-                setLoading(true);
+                if (!silent) setLoading(true);
                 setError(null);
                 const res = await apiGet(`/api/options/chain?underlying=${encodeURIComponent(underlying)}&expiry=${encodeURIComponent(selectedExpiry)}`);
                 if (active && res.ok) {
                     setChainData(res);
-                    // Default select the ATM Put for immediate chart readiness if not selected
-                    if (!selectedContract && res.strikes?.length > 0) {
-                        const atm = res.strikes.find(s => s.isAtm) || res.strikes[Math.floor(res.strikes.length / 2)];
-                        if (atm?.put) setSelectedContract(atm.put);
-                        else if (atm?.call) setSelectedContract(atm.call);
-                    }
+                    setSelectedContract((prev) => {
+                        if (prev && res.strikes?.length > 0) {
+                            for (const row of res.strikes) {
+                                if (row.call?.symbol === prev.symbol) return row.call;
+                                if (row.put?.symbol === prev.symbol) return row.put;
+                            }
+                        }
+                        if (res.strikes?.length > 0) {
+                            const atm = res.strikes.find(s => s.isAtm) || res.strikes[Math.floor(res.strikes.length / 2)];
+                            return atm?.call || atm?.put || null;
+                        }
+                        return null;
+                    });
                 }
             } catch (err) {
                 if (active) setError(err instanceof Error ? err.message : 'Failed to fetch option chain');
             } finally {
-                if (active) setLoading(false);
+                if (active && !silent) setLoading(false);
             }
         };
 
-        void fetchChain();
-        const interval = setInterval(fetchChain, 15000); // 15s refresh
+        void fetchChain(false);
+        const interval = setInterval(() => void fetchChain(true), 15000);
         return () => {
             active = false;
             clearInterval(interval);
         };
-    }, [underlying, selectedExpiry]);
+    }, [underlying, selectedExpiry, refreshKey]);
 
     // Fetch historical candles when an option contract is selected for Put/Call chart
     useEffect(() => {
         if (!selectedContract) return;
         let active = true;
+        setOptionCandles([]);
+        setOptionLive(null);
+        setChartNotice('');
 
         const fetchOptionCandles = async () => {
             try {
                 setChartLoading(true);
-                const now = new Date();
-                const pad = (n) => String(n).padStart(2, '0');
-                const todate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-
-                const hoursBack = candleInterval === 'ONE_DAY'
-                    ? 24 * 120
-                    : candleInterval === 'ONE_HOUR'
-                        ? 24 * 20
-                        : candleInterval === 'FIFTEEN_MINUTE'
-                            ? 24 * 5
-                            : candleInterval === 'FIVE_MINUTE'
-                                ? 24 * 2
-                                : 8;
-
-                const from = new Date(now.getTime() - hoursBack * 60 * 60 * 1000);
-                const fromdate = `${from.getFullYear()}-${pad(from.getMonth() + 1)}-${pad(from.getDate())} ${pad(from.getHours())}:${pad(from.getMinutes())}`;
-
                 const res = await apiPost('/api/candles', {
                     exchange: selectedContract.exchange || 'NFO',
                     symboltoken: selectedContract.token,
                     interval: candleInterval,
-                    symbol: selectedContract.symbol,
-                    fromdate,
-                    todate
+                    symbol: selectedContract.symbol
                 });
 
-                if (active) {
-                    const raw = Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
+                if (!active) return;
+                const raw = Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
+                if (raw.length > 0) {
                     setOptionCandles(sanitizeCandles(raw));
+                    setChartNotice(res.stale ? (res.message || 'Showing cached candles') : '');
+                } else if (res.message) {
+                    setChartNotice(res.message);
                 }
-            } catch {
-                if (active) setOptionCandles([]);
+            } catch (err) {
+                if (!active) return;
+                const rawMsg = err instanceof Error ? err.message : '';
+                try {
+                    const parsed = JSON.parse(rawMsg);
+                    setChartNotice(parsed.message || parsed.error || 'Historical candles unavailable for this contract');
+                } catch {
+                    setChartNotice(rawMsg || 'Historical candles unavailable for this contract');
+                }
             } finally {
                 if (active) setChartLoading(false);
             }
@@ -139,7 +148,7 @@ export function OptionChain({
 
         void fetchOptionCandles();
         return () => { active = false; };
-    }, [selectedContract, candleInterval]);
+    }, [selectedContract?.symbol, selectedContract?.token, candleInterval]);
 
     useEffect(() => {
         if (!selectedContract?.symbol || !subscribeChart || !addCandleListener) return undefined;
@@ -148,18 +157,18 @@ export function OptionChain({
             exchange: selectedContract.exchange || 'NFO',
             symboltoken: selectedContract.token
         });
-        setOptionLive(null);
 
         const removeListener = addCandleListener((event) => {
             if (String(event.symbol || '').toUpperCase() !== symbol.toUpperCase()) return;
             if (event.interval !== candleInterval) return;
             if (event.type === 'candle:final') {
                 setOptionCandles((prev) => mergeLiveCandle(prev, event.candle, INTERVAL_SECONDS[candleInterval] || 60));
-            }
-            if (event.type === 'candle:update' || event.type === 'candle:final') {
                 setOptionLive(event.candle);
-            } else if ((event.type === 'chart:init' || event.type === 'chart:reconciled') && Array.isArray(event.candles)) {
+            } else if (event.type === 'candle:update') {
+                setOptionLive(event.candle);
+            } else if ((event.type === 'chart:init' || event.type === 'chart:reconciled') && Array.isArray(event.candles) && event.candles.length > 0) {
                 setOptionCandles(sanitizeCandles(event.candles));
+                if (event.stale && event.message) setChartNotice(event.message);
             }
         });
 
@@ -167,7 +176,7 @@ export function OptionChain({
             unsubscribeChart?.(symbol, candleInterval);
             removeListener();
         };
-    }, [selectedContract, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
+    }, [selectedContract?.symbol, selectedContract?.token, selectedContract?.exchange, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
 
     useEffect(() => {
         if (!selectedContract?.symbol) return;
@@ -189,6 +198,54 @@ export function OptionChain({
             return applyTickToBar(prev, ltp, bucket);
         });
     }, [ticks, selectedContract, candleInterval]);
+
+    // Merge live WebSocket ticks onto option chain rows for up-to-date LTP/OI/Volume
+    const liveStrikes = useMemo(() => {
+        if (!chainData?.strikes) return [];
+        const atmStrike = chainData.atmStrike;
+        return chainData.strikes.map((row) => {
+            const mergeSide = (contract, side) => {
+                if (!contract) return null;
+                const packet = ticks?.[contract.symbol];
+                const tick = (!packet?.stale && packet?.tick) ? packet.tick : null;
+                const ltp = tick?.ltp > 0 ? Number(tick.ltp) : contract.ltp;
+                const oi = tick?.openInterest > 0 ? Number(tick.openInterest) : contract.oi;
+                const volume = tick?.volume > 0 ? Number(tick.volume) : contract.volume;
+                const moneyness = contract.moneyness || (
+                    row.strikePrice === atmStrike
+                        ? 'ATM'
+                        : (side === 'CE'
+                            ? (row.strikePrice < atmStrike ? 'ITM' : 'OTM')
+                            : (row.strikePrice > atmStrike ? 'ITM' : 'OTM'))
+                );
+                return { ...contract, ltp, oi, volume, moneyness };
+            };
+            return {
+                ...row,
+                call: mergeSide(row.call, 'CE'),
+                put: mergeSide(row.put, 'PE')
+            };
+        });
+    }, [chainData, ticks]);
+
+    const selectedStrikeRow = useMemo(() => {
+        if (!selectedContract) return null;
+        return liveStrikes.find(
+            (r) => r.call?.symbol === selectedContract.symbol || r.put?.symbol === selectedContract.symbol
+        ) || null;
+    }, [liveStrikes, selectedContract]);
+
+    const activeContract = useMemo(() => {
+        if (!selectedContract) return null;
+        if (selectedStrikeRow?.call?.symbol === selectedContract.symbol) return selectedStrikeRow.call;
+        if (selectedStrikeRow?.put?.symbol === selectedContract.symbol) return selectedStrikeRow.put;
+        return selectedContract;
+    }, [selectedContract, selectedStrikeRow]);
+
+    const lastUpdatedLabel = useMemo(() => {
+        if (!chainData?.lastUpdated) return '';
+        return new Date(chainData.lastUpdated).toLocaleTimeString('en-IN', { hour12: false });
+    }, [chainData?.lastUpdated]);
 
     const sentimentBadge = useMemo(() => {
         const pcr = chainData?.pcr ?? 1.0;
@@ -267,7 +324,31 @@ export function OptionChain({
                     </div>
 
                     {/* Navigation between Table, Put/Call Chart, and OI Graph */}
-                    <div className="flex gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                        {lastUpdatedLabel && (
+                            <span className="text-[10px] text-slate-400 mr-1">
+                                Updated {lastUpdatedLabel}
+                                {chainData?.spotSource && (
+                                    <span className={`ml-1 px-1 py-0.2 rounded text-[9px] font-bold uppercase ${
+                                        chainData.spotSource === 'live'
+                                            ? 'bg-emerald-500/20 text-emerald-300'
+                                            : chainData.spotSource === 'quote'
+                                                ? 'bg-cyan-500/20 text-cyan-300'
+                                                : 'bg-amber-500/20 text-amber-300'
+                                    }`}>
+                                        {chainData.spotSource}
+                                    </span>
+                                )}
+                            </span>
+                        )}
+                        <button
+                            onClick={() => setRefreshKey((k) => k + 1)}
+                            disabled={loading}
+                            className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-cyan-300 hover:bg-slate-700 disabled:opacity-50"
+                            title="Refresh live option chain values"
+                        >
+                            ↻ Refresh
+                        </button>
                         <button
                             onClick={() => setViewMode('table')}
                             className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors ${
@@ -282,7 +363,7 @@ export function OptionChain({
                                 viewMode === 'chart' ? 'bg-cyan-500 text-slate-950 font-bold' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                             }`}
                         >
-                            {selectedContract ? `${selectedContract.symbol.endsWith('PE') ? 'Put' : 'Call'} Chart` : 'Option Chart'}
+                            {activeContract ? `${activeContract.symbol.endsWith('PE') ? 'Put' : 'Call'} Chart` : 'Option Chart'}
                         </button>
                         <button
                             onClick={() => setViewMode('oi_bars')}
@@ -339,37 +420,75 @@ export function OptionChain({
             {/* VIEW 1: Option Candlestick Chart (Put Chart / Call Chart) */}
             {viewMode === 'chart' && (
                 <div className="panel space-y-3 border-cyan-500/30">
-                    {selectedContract ? (
+                    {activeContract ? (
                         <>
                             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
                                 <div>
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
                                         <h3 className="font-bold text-slate-100 text-sm">
-                                            {selectedContract.symbol}
+                                            {activeContract.symbol}
                                         </h3>
                                         <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                                            selectedContract.symbol.endsWith('PE')
+                                            activeContract.symbol.endsWith('PE')
                                                 ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                                                 : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                                         }`}>
-                                            {selectedContract.symbol.endsWith('PE') ? 'PUT OPTION' : 'CALL OPTION'}
+                                            {activeContract.symbol.endsWith('PE') ? 'PUT OPTION (PE)' : 'CALL OPTION (CE)'}
                                         </span>
+                                        {activeContract.moneyness && (
+                                            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                                activeContract.moneyness === 'ATM'
+                                                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                                    : activeContract.moneyness === 'ITM'
+                                                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                                            }`}>
+                                                {activeContract.moneyness}
+                                            </span>
+                                        )}
                                     </div>
                                     <p className="text-[11px] text-slate-400 mt-0.5">
-                                        LTP: <strong className="text-cyan-300">₹{selectedContract.ltp}</strong> |
-                                        IV: <strong className="text-slate-200">{selectedContract.iv}%</strong> |
-                                        Delta: <strong className="text-slate-200">{selectedContract.delta}</strong> |
-                                        Theta: <strong className="text-rose-300">{selectedContract.theta}</strong>
+                                        LTP: <strong className="text-cyan-300">₹{activeContract.ltp}</strong> |
+                                        OI: <strong className="text-slate-200">{activeContract.oi?.toLocaleString?.() ?? 0}</strong> |
+                                        IV: <strong className="text-slate-200">{activeContract.iv}%</strong> |
+                                        Delta: <strong className="text-slate-200">{activeContract.delta}</strong> |
+                                        Theta: <strong className="text-rose-300">{activeContract.theta}</strong>
                                     </p>
                                 </div>
 
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    {selectedStrikeRow?.call && selectedStrikeRow?.put && (
+                                        <div className="flex rounded-lg bg-slate-900 p-0.5 border border-slate-800">
+                                            <button
+                                                type="button"
+                                                onClick={() => setSelectedContract(selectedStrikeRow.call)}
+                                                className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors ${
+                                                    activeContract.symbol.endsWith('CE')
+                                                        ? 'bg-emerald-500 text-slate-950'
+                                                        : 'text-slate-300 hover:text-white'
+                                                }`}
+                                            >
+                                                Call (CE)
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setSelectedContract(selectedStrikeRow.put)}
+                                                className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors ${
+                                                    activeContract.symbol.endsWith('PE')
+                                                        ? 'bg-rose-500 text-slate-950'
+                                                        : 'text-slate-300 hover:text-white'
+                                                }`}
+                                            >
+                                                Put (PE)
+                                            </button>
+                                        </div>
+                                    )}
                                     {onTradeOption && (
                                         <button
-                                            onClick={() => onTradeOption(selectedContract.symbol, 'BUY', selectedContract.lotSize || 1, selectedContract.ltp)}
+                                            onClick={() => onTradeOption(activeContract.symbol, 'BUY', activeContract.lotSize || 1, activeContract.ltp)}
                                             className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors"
                                         >
-                                            Buy {selectedContract.symbol.endsWith('PE') ? 'Put' : 'Call'}
+                                            Buy {activeContract.symbol.endsWith('PE') ? 'Put' : 'Call'}
                                         </button>
                                     )}
                                     <button
@@ -390,7 +509,8 @@ export function OptionChain({
                                     interval={candleInterval}
                                     onIntervalChange={setCandleInterval}
                                     feedState={feedState}
-                                    symbol={selectedContract.symbol || ''}
+                                    symbol={activeContract.symbol || ''}
+                                    notice={chartNotice}
                                 />
                             )}
                         </>
@@ -420,10 +540,10 @@ export function OptionChain({
                     </div>
 
                     <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1">
-                        {chainData.strikes?.map((item) => {
+                        {liveStrikes.map((item) => {
                             const callOi = item.call?.oi || 0;
                             const putOi = item.put?.oi || 0;
-                            const maxVal = Math.max(...chainData.strikes.map(s => Math.max(s.call?.oi || 0, s.put?.oi || 0))) || 1;
+                            const maxVal = Math.max(...liveStrikes.map(s => Math.max(s.call?.oi || 0, s.put?.oi || 0))) || 1;
                             const callWidth = `${(callOi / maxVal) * 100}%`;
                             const putWidth = `${(putOi / maxVal) * 100}%`;
 
@@ -431,6 +551,11 @@ export function OptionChain({
                                 <div key={item.strikePrice} className={`grid grid-cols-12 items-center text-xs py-1 px-2 rounded ${item.isAtm ? 'bg-cyan-950/40 border border-cyan-500/40' : 'hover:bg-slate-950/40'}`}>
                                     {/* Call Bar (Left) */}
                                     <div className="col-span-5 flex items-center justify-end gap-2">
+                                        <span className={`text-[9px] font-bold px-1 rounded ${
+                                            item.call?.moneyness === 'ITM' ? 'bg-amber-500/15 text-amber-300' : item.isAtm ? 'bg-cyan-500/15 text-cyan-300' : 'text-slate-500'
+                                        }`}>
+                                            {item.call?.moneyness || ''}
+                                        </span>
                                         <span className="text-[10px] text-slate-400">{callOi.toLocaleString()}</span>
                                         <div className="w-32 bg-slate-950 rounded h-3 overflow-hidden flex justify-end">
                                             <div className="bg-rose-500/80 h-full rounded-l" style={{ width: callWidth }} />
@@ -449,6 +574,11 @@ export function OptionChain({
                                             <div className="bg-emerald-500/80 h-full rounded-r" style={{ width: putWidth }} />
                                         </div>
                                         <span className="text-[10px] text-slate-400">{putOi.toLocaleString()}</span>
+                                        <span className={`text-[9px] font-bold px-1 rounded ${
+                                            item.put?.moneyness === 'ITM' ? 'bg-amber-500/15 text-amber-300' : item.isAtm ? 'bg-cyan-500/15 text-cyan-300' : 'text-slate-500'
+                                        }`}>
+                                            {item.put?.moneyness || ''}
+                                        </span>
                                     </div>
                                 </div>
                             );
@@ -460,12 +590,16 @@ export function OptionChain({
             {/* VIEW 3: Option Chain Table (Ladder) */}
             {viewMode === 'table' && (
                 <div className="panel space-y-3 overflow-hidden">
-                    <div className="flex flex-wrap items-center justify-between text-xs text-slate-400 border-b border-slate-800 pb-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 border-b border-slate-800 pb-2">
                         <div className="flex items-center gap-2">
                             <span className="font-bold text-slate-200">CALLS (CE)</span>
                             <span className="text-[10px] text-slate-500">Bullish speculation</span>
                         </div>
-                        <div className="font-bold text-slate-100">STRIKE</div>
+                        <div className="flex items-center gap-2 text-[10px]">
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">ITM</span>
+                            <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-bold">ATM</span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 font-bold">OTM</span>
+                        </div>
                         <div className="flex items-center gap-2">
                             <span className="text-[10px] text-slate-500">Bearish & hedge</span>
                             <span className="font-bold text-slate-200">PUTS (PE)</span>
@@ -474,7 +608,7 @@ export function OptionChain({
 
                     {loading ? (
                         <div className="text-center py-16 text-xs text-slate-400">Loading Option Chain Matrix...</div>
-                    ) : !chainData || chainData.strikes?.length === 0 ? (
+                    ) : !chainData || liveStrikes.length === 0 ? (
                         <div className="text-center py-16 text-xs text-slate-400">No option contracts found for this expiry.</div>
                     ) : (
                         <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
@@ -504,10 +638,14 @@ export function OptionChain({
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {chainData.strikes?.map((row) => {
+                                    {liveStrikes.map((row) => {
                                         const c = row.call;
                                         const p = row.put;
                                         const isAtm = row.isAtm;
+                                        const callItm = c?.moneyness === 'ITM';
+                                        const putItm = p?.moneyness === 'ITM';
+                                        const callBg = isAtm ? 'bg-cyan-950/35' : (callItm ? 'bg-amber-950/20' : '');
+                                        const putBg = isAtm ? 'bg-cyan-950/35' : (putItm ? 'bg-amber-950/20' : '');
 
                                         return (
                                             <tr
@@ -519,26 +657,40 @@ export function OptionChain({
                                                 }`}
                                             >
                                                 {/* Call OI */}
-                                                <td className="py-2 px-1 text-slate-300 text-[11px]">{c?.oi ? c.oi.toLocaleString() : '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-300 text-[11px] ${callBg}`}>{c?.oi ? c.oi.toLocaleString() : '-'}</td>
                                                 {/* Call Vol */}
-                                                <td className="py-2 px-1 text-slate-400 text-[11px]">{c?.volume ? (c.volume / 1000).toFixed(0) + 'k' : '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-400 text-[11px] ${callBg}`}>{c?.volume ? (c.volume >= 1000 ? (c.volume / 1000).toFixed(1) + 'k' : c.volume) : '-'}</td>
                                                 {/* Call IV */}
-                                                <td className="py-2 px-1 text-slate-400 text-[11px]">{c?.iv ?? '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-400 text-[11px] ${callBg}`}>{c?.iv ?? '-'}</td>
                                                 {/* Call Delta */}
-                                                <td className="py-2 px-1 text-slate-300 text-[11px]">{c?.delta ?? '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-300 text-[11px] ${callBg}`}>{c?.delta ?? '-'}</td>
                                                 {/* Call LTP */}
                                                 <td
                                                     onClick={() => handleSelectContractForChart(c)}
-                                                    className="py-2 px-1 font-bold text-emerald-400 hover:underline cursor-pointer"
+                                                    className={`py-2 px-1 font-bold text-emerald-400 hover:underline cursor-pointer ${callBg}`}
                                                 >
-                                                    ₹{c?.ltp ? c.ltp.toFixed(2) : '-'}
+                                                    <div className="flex items-center justify-center gap-1">
+                                                        {c?.moneyness && (
+                                                            <span className={`text-[9px] font-bold px-1 rounded ${
+                                                                c.moneyness === 'ATM'
+                                                                    ? 'bg-cyan-500/20 text-cyan-300'
+                                                                    : c.moneyness === 'ITM'
+                                                                        ? 'bg-amber-500/20 text-amber-300'
+                                                                        : 'bg-slate-800/80 text-slate-500'
+                                                            }`}>
+                                                                {c.moneyness}
+                                                            </span>
+                                                        )}
+                                                        <span>₹{c?.ltp ? c.ltp.toFixed(2) : '-'}</span>
+                                                    </div>
                                                 </td>
                                                 {/* Call Chart Icon */}
-                                                <td className="py-2 px-1">
+                                                <td className={`py-2 px-1 ${callBg}`}>
                                                     {c && (
                                                         <button
                                                             onClick={() => handleSelectContractForChart(c)}
                                                             className="text-[10px] text-cyan-400 hover:text-cyan-300 px-1 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/40"
+                                                            title={`Open ${c.symbol} chart`}
                                                         >
                                                             📈
                                                         </button>
@@ -554,11 +706,12 @@ export function OptionChain({
                                                 </td>
 
                                                 {/* Put Chart Icon */}
-                                                <td className="py-2 px-1">
+                                                <td className={`py-2 px-1 ${putBg}`}>
                                                     {p && (
                                                         <button
                                                             onClick={() => handleSelectContractForChart(p)}
                                                             className="text-[10px] text-rose-400 hover:text-rose-300 px-1 py-0.5 rounded bg-rose-950/60 border border-rose-800/40"
+                                                            title={`Open ${p.symbol} chart`}
                                                         >
                                                             📈
                                                         </button>
@@ -567,18 +720,31 @@ export function OptionChain({
                                                 {/* Put LTP */}
                                                 <td
                                                     onClick={() => handleSelectContractForChart(p)}
-                                                    className="py-2 px-1 font-bold text-rose-400 hover:underline cursor-pointer"
+                                                    className={`py-2 px-1 font-bold text-rose-400 hover:underline cursor-pointer ${putBg}`}
                                                 >
-                                                    ₹{p?.ltp ? p.ltp.toFixed(2) : '-'}
+                                                    <div className="flex items-center justify-center gap-1">
+                                                        <span>₹{p?.ltp ? p.ltp.toFixed(2) : '-'}</span>
+                                                        {p?.moneyness && (
+                                                            <span className={`text-[9px] font-bold px-1 rounded ${
+                                                                p.moneyness === 'ATM'
+                                                                    ? 'bg-cyan-500/20 text-cyan-300'
+                                                                    : p.moneyness === 'ITM'
+                                                                        ? 'bg-amber-500/20 text-amber-300'
+                                                                        : 'bg-slate-800/80 text-slate-500'
+                                                            }`}>
+                                                                {p.moneyness}
+                                                            </span>
+                                                        )}
+                                                    </div>
                                                 </td>
                                                 {/* Put Delta */}
-                                                <td className="py-2 px-1 text-slate-300 text-[11px]">{p?.delta ?? '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-300 text-[11px] ${putBg}`}>{p?.delta ?? '-'}</td>
                                                 {/* Put IV */}
-                                                <td className="py-2 px-1 text-slate-400 text-[11px]">{p?.iv ?? '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-400 text-[11px] ${putBg}`}>{p?.iv ?? '-'}</td>
                                                 {/* Put Vol */}
-                                                <td className="py-2 px-1 text-slate-400 text-[11px]">{p?.volume ? (p.volume / 1000).toFixed(0) + 'k' : '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-400 text-[11px] ${putBg}`}>{p?.volume ? (p.volume >= 1000 ? (p.volume / 1000).toFixed(1) + 'k' : p.volume) : '-'}</td>
                                                 {/* Put OI */}
-                                                <td className="py-2 px-1 text-slate-300 text-[11px]">{p?.oi ? p.oi.toLocaleString() : '-'}</td>
+                                                <td className={`py-2 px-1 text-slate-300 text-[11px] ${putBg}`}>{p?.oi ? p.oi.toLocaleString() : '-'}</td>
                                             </tr>
                                         );
                                     })}

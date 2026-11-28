@@ -234,7 +234,20 @@ export async function registerApiRoutes(app, deps) {
     app.post('/api/trade/order', async (request, reply) => {
         const body = orderSchema.parse(request.body);
 
-        if (!env.ENABLE_TRADING) {
+        if (deps.positionGuardService) {
+            const gate = deps.positionGuardService.canPlaceNewOrder();
+            if (!gate.allowed) {
+                return reply.status(403).send({
+                    error: gate.reason,
+                    rule: gate.rule
+                });
+            }
+        }
+
+        const riskSettings = deps.positionGuardService?.getSettings?.();
+        const isPaperMode = Boolean(riskSettings?.paperMode);
+
+        if (!isPaperMode && !env.ENABLE_TRADING) {
             return reply.status(403).send({
                 error: 'Trading is disabled in server configuration (ENABLE_TRADING=false).'
             });
@@ -275,6 +288,31 @@ export async function registerApiRoutes(app, deps) {
         const marketHours = computeMarketHoursIst();
         const variety = body.variety || (marketHours.open ? 'NORMAL' : 'AMO');
         const priceStr = body.orderType === 'LIMIT' && body.price ? String(body.price) : '0';
+
+        if (isPaperMode) {
+            const paperOrderId = `PAPER-${Date.now()}`;
+            const paperEntry = estPrice > 0 ? estPrice : 100;
+            const guard = deps.positionGuardService?.addGuard({
+                symbol: symbolRef.symbol,
+                side: body.side,
+                quantity: body.quantity,
+                entryPrice: paperEntry,
+                productType: body.productType,
+                maxLoss: body.maxLoss,
+                enableC2C: body.enableC2C,
+                c2cTriggerPct: body.c2cTriggerPct,
+                orderId: paperOrderId,
+                paperMode: true,
+                skipBrokerSl: true
+            });
+            return {
+                ok: true,
+                orderId: paperOrderId,
+                paperMode: true,
+                guard,
+                message: `Paper trade simulated at ₹${paperEntry}`
+            };
+        }
 
         const orderParams = {
             variety,
@@ -317,11 +355,12 @@ export async function registerApiRoutes(app, deps) {
             await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
             if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
+                cachedOrderBook.updatedAt = 0; // Invalidate cache so next fetch gets fresh book immediately
                 const orderId = response.data?.orderid || response.data?.uniqueorderid || 'ORDER_PLACED';
 
-                // Automatically register Risk Guard (Max Loss Stop Loss & Cost-to-Cost)
+                // Automatically register Risk Guard (saved Risk Settings + optional ticket overrides)
                 let guard = null;
-                if (deps.positionGuardService && (body.maxLoss || body.enableC2C)) {
+                if (deps.positionGuardService) {
                     guard = deps.positionGuardService.addGuard({
                         symbol: symbolRef.symbol,
                         side: body.side,
@@ -331,7 +370,8 @@ export async function registerApiRoutes(app, deps) {
                         maxLoss: body.maxLoss,
                         enableC2C: body.enableC2C,
                         c2cTriggerPct: body.c2cTriggerPct,
-                        orderId
+                        orderId,
+                        skipBrokerSl: variety === 'AMO'
                     });
                 }
 
@@ -381,15 +421,25 @@ export async function registerApiRoutes(app, deps) {
         }
     });
 
-    // Order Book & Trade Book
-    app.get('/api/trade/orders', async () => {
+    let cachedOrderBook = { data: [], updatedAt: 0 };
+
+    // Order Book & Trade Book (cached 15s to protect broker rate limit)
+    app.get('/api/trade/orders', async (request) => {
+        const now = Date.now();
+        const force = request.query?.refresh === 'true';
+        if (!force && (now - cachedOrderBook.updatedAt < 15_000)) {
+            return { ok: true, data: cachedOrderBook.data, cached: true };
+        }
         try {
             await deps.sessionManager.getValidSession();
             const sdk = deps.sessionManager.getSdk();
             const book = await sdk.getOrderBook();
-            return { ok: true, data: Array.isArray(book?.data) ? book.data : [] };
+            if (Array.isArray(book?.data)) {
+                cachedOrderBook = { data: book.data, updatedAt: now };
+            }
+            return { ok: true, data: cachedOrderBook.data };
         } catch (err) {
-            return { ok: true, data: [] };
+            return { ok: true, data: cachedOrderBook.data, fallback: true };
         }
     });
 
@@ -423,6 +473,191 @@ export async function registerApiRoutes(app, deps) {
         if (!deps.positionGuardService) return reply.status(503).send({ error: 'Position Guard service unavailable' });
         const ok = deps.positionGuardService.cancelGuard(params.id);
         return { ok };
+    });
+
+    // Risk Management Configuration, Live Status, Logs & Simulation APIs
+    const riskSettingsSchema = z.object({
+        strategyId: z.string().trim().min(1).optional(),
+        paperMode: z.boolean().optional(),
+        slEnabled: z.boolean(),
+        slMode: z.enum(['POINTS', 'PERCENT']),
+        slValue: z.number().positive(),
+        ctcEnabled: z.boolean(),
+        ctcTriggerPoints: z.number().positive(),
+        ctcBufferPoints: z.number().min(0),
+        profitLockEnabled: z.boolean(),
+        profitLockTrigger: z.number().positive(),
+        profitLockAmount: z.number().positive(),
+        profitLockTrailing: z.boolean(),
+        universalExitEnabled: z.boolean(),
+        maxDailyLoss: z.number().positive(),
+        maxDailyProfitEnabled: z.boolean(),
+        maxDailyProfit: z.number().positive(),
+        consecutiveSlEnabled: z.boolean(),
+        maxConsecutiveSlHits: z.number().int().positive(),
+        consecutiveSlResetRule: z.enum(['NON_LOSS', 'STRICT_PROFIT', 'NEXT_DAY_ONLY'])
+    });
+
+    app.get('/api/risk/status', async (request, reply) => {
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
+        return { ok: true, data: deps.positionGuardService.getRiskStatus() };
+    });
+
+    app.get('/api/risk/settings', async (request, reply) => {
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
+        return { ok: true, data: deps.positionGuardService.getSettings() };
+    });
+
+    app.put('/api/risk/settings', async (request, reply) => {
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
+        const parsed = riskSettingsSchema.safeParse(request.body);
+        if (!parsed.success) {
+            return reply.status(400).send({
+                error: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
+            });
+        }
+        const saved = deps.positionGuardService.updateSettings(parsed.data);
+        return { ok: true, data: saved };
+    });
+
+    app.get('/api/risk/logs', async (request, reply) => {
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
+        return { ok: true, data: deps.positionGuardService.getLogs(100) };
+    });
+
+    app.post('/api/risk/override', async (request, reply) => {
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
+        const body = z.object({ confirm: z.literal(true), reason: z.string().optional() }).parse(request.body);
+        const state = deps.positionGuardService.overrideStop(body);
+        return { ok: true, data: state };
+    });
+
+    app.post('/api/risk/paper-trade', async (request, reply) => {
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
+        const gate = deps.positionGuardService.canPlaceNewOrder();
+        if (!gate.allowed) {
+            return reply.status(403).send({ error: gate.reason, rule: gate.rule });
+        }
+        const body = z.object({
+            symbol: z.string().trim().min(1),
+            side: z.enum(['BUY', 'SELL']),
+            quantity: z.number().int().positive(),
+            entryPrice: z.number().positive()
+        }).parse(request.body);
+
+        const guard = deps.positionGuardService.addGuard({
+            symbol: body.symbol.toUpperCase(),
+            side: body.side,
+            quantity: body.quantity,
+            entryPrice: body.entryPrice,
+            orderId: `PAPER-${Date.now()}`,
+            paperMode: true,
+            skipBrokerSl: true
+        });
+        return { ok: true, data: guard };
+    });
+
+    app.post('/api/risk/simulate-tick', async (request, reply) => {
+        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
+        const body = z.object({
+            symbol: z.string().trim().min(1),
+            ltp: z.number().positive()
+        }).parse(request.body);
+        await deps.positionGuardService.onTick(body.symbol.toUpperCase(), { ltp: body.ltp });
+        return { ok: true, data: deps.positionGuardService.getRiskStatus() };
+    });
+
+    // Indicator Settings, Presets & Audit Log APIs
+    app.get('/api/indicators/settings', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const userId = String(request.query?.userId || 'default');
+        const strategyId = String(request.query?.strategyId || 'default');
+        const result = deps.indicatorSettingsStore.getSettings(userId, strategyId);
+        return { ok: true, data: result.settings, warnings: result.warnings };
+    });
+
+    app.put('/api/indicators/settings', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const body = z.object({
+            userId: z.string().optional(),
+            strategyId: z.string().optional(),
+            settings: z.record(z.any()),
+            summary: z.string().optional()
+        }).parse(request.body);
+
+        const result = deps.indicatorSettingsStore.saveSettings({
+            userId: body.userId || 'default',
+            strategyId: body.strategyId || 'default',
+            settings: body.settings,
+            changedBy: 'trader-dashboard',
+            summary: body.summary || 'Updated indicator settings'
+        });
+        return { ok: true, data: result.settings, warnings: result.warnings };
+    });
+
+    app.post('/api/indicators/reset', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const body = z.object({
+            userId: z.string().optional(),
+            strategyId: z.string().optional(),
+            indicatorKey: z.string().nullable().optional()
+        }).parse(request.body || {});
+        const result = deps.indicatorSettingsStore.resetSettings({
+            userId: body.userId || 'default',
+            strategyId: body.strategyId || 'default',
+            indicatorKey: body.indicatorKey || null,
+            changedBy: 'trader-dashboard'
+        });
+        return { ok: true, data: result.settings, warnings: result.warnings };
+    });
+
+    app.get('/api/indicators/presets', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const userId = String(request.query?.userId || 'default');
+        return { ok: true, data: deps.indicatorSettingsStore.listPresets(userId) };
+    });
+
+    app.post('/api/indicators/presets', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const body = z.object({
+            userId: z.string().optional(),
+            name: z.string().trim().min(1),
+            settings: z.record(z.any())
+        }).parse(request.body);
+        const saved = deps.indicatorSettingsStore.savePreset({
+            userId: body.userId || 'default',
+            name: body.name,
+            settings: body.settings
+        });
+        return { ok: true, data: saved };
+    });
+
+    app.post('/api/indicators/presets/:name/load', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const params = z.object({ name: z.string().min(1) }).parse(request.params);
+        const body = z.object({ userId: z.string().optional(), strategyId: z.string().optional() }).parse(request.body || {});
+        const loaded = deps.indicatorSettingsStore.loadPreset({
+            userId: body.userId || 'default',
+            strategyId: body.strategyId || 'default',
+            name: params.name,
+            changedBy: 'trader-dashboard'
+        });
+        return { ok: true, data: loaded.settings, warnings: loaded.warnings };
+    });
+
+    app.delete('/api/indicators/presets/:name', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const params = z.object({ name: z.string().min(1) }).parse(request.params);
+        const userId = String(request.query?.userId || 'default');
+        const deleted = deps.indicatorSettingsStore.deletePreset({ userId, name: params.name });
+        return { ok: deleted };
+    });
+
+    app.get('/api/indicators/logs', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) return reply.status(503).send({ error: 'Indicator settings store unavailable' });
+        const userId = String(request.query?.userId || 'default');
+        const strategyId = String(request.query?.strategyId || 'default');
+        return { ok: true, data: deps.indicatorSettingsStore.getLogs(userId, strategyId) };
     });
 }
 

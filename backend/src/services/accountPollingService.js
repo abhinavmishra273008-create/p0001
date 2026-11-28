@@ -1,4 +1,10 @@
-export class AccountPollingService {
+import { EventEmitter } from 'node:events';
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class AccountPollingService extends EventEmitter {
     sessionManager;
     snapshot = {
         positions: [],
@@ -14,12 +20,14 @@ export class AccountPollingService {
         updatedAt: 0
     };
     timer = null;
+    isPolling = false;
 
     constructor(sessionManager) {
+        super();
         this.sessionManager = sessionManager;
     }
 
-    start(intervalMs = 10_000) {
+    start(intervalMs = 30_000) {
         if (this.timer) {
             return;
         }
@@ -41,18 +49,29 @@ export class AccountPollingService {
     }
 
     async poll() {
+        if (this.isPolling) {
+            return;
+        }
+        this.isPolling = true;
+
         try {
             await this.sessionManager.getValidSession();
             const sdk = this.sessionManager.getSdk();
-            const [positions, holdings, rms] = await Promise.allSettled([
-                sdk.getPosition(),
-                sdk.getHolding(),
-                sdk.getRMS()
-            ]);
 
-            const posValue = positions.status === 'fulfilled' ? positions.value : [];
-            const holdingsValue = holdings.status === 'fulfilled' ? holdings.value : [];
-            const rmsValue = rms.status === 'fulfilled' ? rms.value : {};
+            // Stagger broker REST API calls sequentially with a 1-second delay
+            // Angel One restricts account/order endpoints to 1 request/second.
+            // Parallel Promise.allSettled bursts immediately trigger 429 Rate Limit.
+            const positions = await sdk.getPosition().catch(() => null);
+            await sleep(1000);
+
+            const holdings = await sdk.getHolding().catch(() => null);
+            await sleep(1000);
+
+            const rms = await sdk.getRMS().catch(() => null);
+
+            const posValue = positions && positions.status !== false ? positions : this.snapshot.positions;
+            const holdingsValue = holdings && holdings.status !== false ? holdings : this.snapshot.holdings;
+            const rmsValue = rms && rms.status !== false ? rms : this.snapshot.rms;
 
             const parsedMargin = this.parseMarginDetails(rmsValue);
 
@@ -64,8 +83,12 @@ export class AccountPollingService {
                 dayPnl: this.estimateDayPnl(posValue),
                 updatedAt: Date.now()
             };
+
+            this.emit('snapshot', this.snapshot);
         } catch {
             // Keep previous snapshot on transient network failure
+        } finally {
+            this.isPolling = false;
         }
     }
 

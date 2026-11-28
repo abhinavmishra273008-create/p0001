@@ -54,6 +54,9 @@ export class SmartStreamClient {
     async upsertSubscription(symbol, mode) {
         const key = this.makeKey(symbol.exchangeType, symbol.token);
         const existing = this.subscriptions.get(key);
+        if (existing && existing.mode === mode) {
+            return;
+        }
         if (existing && existing.mode !== mode) {
             await this.sendSubscription(0, [{ exchangeType: symbol.exchangeType, tokens: [symbol.token] }], existing.mode);
             this.subscriptions.delete(key);

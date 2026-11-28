@@ -81,7 +81,7 @@ export function TradingPanel({ selectedSymbol, ticks, onOrderPlaced }) {
     useEffect(() => {
         if (activeTab === 'orders') {
             void fetchOrderBook();
-            const interval = setInterval(fetchOrderBook, 5000);
+            const interval = setInterval(fetchOrderBook, 20000);
             return () => clearInterval(interval);
         }
         if (activeTab === 'guards') {

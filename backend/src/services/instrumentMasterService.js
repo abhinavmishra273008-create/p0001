@@ -1,6 +1,15 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { env } from '../config.js';
+
+function getIstDateKey(date = new Date()) {
+    return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+    }).format(date);
+}
 
 const EXCHANGE_MAP = {
     NSE: 1,
@@ -30,12 +39,29 @@ export class InstrumentMasterService {
     async init() {
         await mkdir(path.dirname(this.cachePath), { recursive: true });
         const existing = await this.loadFromDisk();
-        // If cached records already have name & strike properties, reuse them
-        if (existing.length > 0 && existing[0].name !== undefined) {
+        let isFreshToday = false;
+        try {
+            const info = await stat(this.cachePath);
+            isFreshToday = getIstDateKey(new Date(info.mtimeMs)) === getIstDateKey(new Date());
+        } catch {
+            isFreshToday = false;
+        }
+
+        // Reuse disk cache only if it was downloaded today (IST) and has valid schema
+        if (isFreshToday && existing.length > 0 && existing[0].name !== undefined) {
             this.symbols = existing;
             return;
         }
-        await this.refresh();
+
+        try {
+            await this.refresh();
+        } catch (err) {
+            if (existing.length > 0 && existing[0].name !== undefined) {
+                this.symbols = existing;
+                return;
+            }
+            throw err;
+        }
     }
 
     async refresh() {
@@ -75,13 +101,55 @@ export class InstrumentMasterService {
         return this.symbols.find((s) => s.symbol.toUpperCase() === symbol.toUpperCase());
     }
 
+    getSpotInstrument(underlying = 'NIFTY') {
+        const target = underlying.trim().toUpperCase();
+        if (!target) return null;
+
+        // 1. Index spot instruments (AMXIDX on NSE/BSE)
+        const indexMatch = this.symbols.find(
+            (s) => s.instrumentType === 'AMXIDX'
+                && (s.exchange === 'NSE' || s.exchange === 'BSE')
+                && s.name === target
+        );
+        if (indexMatch) return indexMatch;
+
+        // 2. Equity spot instrument (<SYMBOL>-EQ on NSE)
+        const eqMatch = this.symbols.find(
+            (s) => s.exchange === 'NSE' && s.symbol.toUpperCase() === `${target}-EQ`
+        );
+        if (eqMatch) return eqMatch;
+
+        // 3. Exact symbol fallback on NSE/BSE
+        return this.symbols.find(
+            (s) => (s.exchange === 'NSE' || s.exchange === 'BSE')
+                && !s.expiry
+                && (s.symbol.toUpperCase() === target || s.name === target)
+        ) || null;
+    }
+
+    getOptionUnderlyings() {
+        const indexSet = new Set();
+        const stockSet = new Set();
+
+        for (const s of this.symbols) {
+            if (s.exchange !== 'NFO' && s.exchange !== 'BFO') continue;
+            if (!s.name || !s.expiry) continue;
+            if (s.instrumentType === 'OPTIDX') indexSet.add(s.name);
+            else if (s.instrumentType === 'OPTSTK') stockSet.add(s.name);
+        }
+
+        const indices = Array.from(indexSet).sort((a, b) => a.localeCompare(b));
+        const stocks = Array.from(stockSet).sort((a, b) => a.localeCompare(b));
+        return [...indices, ...stocks];
+    }
+
     getOptionExpiries(underlying = 'NIFTY') {
         const target = underlying.trim().toUpperCase();
         const expiries = new Set();
         const now = Date.now() - 24 * 60 * 60 * 1000; // allow current day expiry
 
         for (const s of this.symbols) {
-            if (s.exchange === 'NFO' && s.name === target && s.expiry && (s.instrumentType === 'OPTIDX' || s.instrumentType === 'OPTSTK')) {
+            if ((s.exchange === 'NFO' || s.exchange === 'BFO') && s.name === target && s.expiry && (s.instrumentType === 'OPTIDX' || s.instrumentType === 'OPTSTK')) {
                 const ts = parseExpiryTimestamp(s.expiry);
                 if (ts >= now) {
                     expiries.add(s.expiry);
@@ -97,8 +165,8 @@ export class InstrumentMasterService {
         const targetExpiry = expiry.trim().toUpperCase();
 
         return this.symbols.filter((s) => {
-            if (s.exchange !== 'NFO' || s.name !== target) return false;
-            if (targetExpiry && s.expiry !== targetExpiry) return false;
+            if ((s.exchange !== 'NFO' && s.exchange !== 'BFO') || s.name !== target) return false;
+            if (targetExpiry && s.expiry.toUpperCase() !== targetExpiry) return false;
             return s.instrumentType === 'OPTIDX' || s.instrumentType === 'OPTSTK';
         }).sort((a, b) => (a.strike ?? 0) - (b.strike ?? 0));
     }
@@ -126,9 +194,13 @@ export class InstrumentMasterService {
             return null;
         }
 
+        const instrumentType = (item.instrumenttype ?? '').trim();
         const rawStrike = item.strike ? parseFloat(item.strike) : null;
-        // In Angel One scrip master, strikes are multiplied by 100 (e.g. 2400000 -> 24000)
-        const strike = rawStrike !== null && Number.isFinite(rawStrike) ? (rawStrike > 100000 ? rawStrike / 100 : rawStrike) : null;
+        // In Angel One scrip master, option strikes are scaled by 100 (e.g. 2400000 -> 24000, -1 -> N/A)
+        const isOption = instrumentType === 'OPTIDX' || instrumentType === 'OPTSTK';
+        const strike = rawStrike !== null && Number.isFinite(rawStrike) && rawStrike > 0
+            ? (isOption || rawStrike > 100000 ? rawStrike / 100 : rawStrike)
+            : rawStrike;
         const lotsize = item.lotsize ? parseInt(item.lotsize, 10) : 1;
 
         return {
@@ -138,7 +210,7 @@ export class InstrumentMasterService {
             expiry: (item.expiry ?? '').trim(),
             strike,
             lotSize: lotsize,
-            instrumentType: (item.instrumenttype ?? '').trim(),
+            instrumentType,
             exchangeType,
             exchange,
             isCurrency: exchange === 'MCX'

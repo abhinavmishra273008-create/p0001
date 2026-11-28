@@ -9,6 +9,7 @@ import { CandleChart } from './components/CandleChart';
 import { TradingPanel } from './components/TradingPanel';
 import { IpoPanel } from './components/IpoPanel';
 import { OptionChain } from './components/OptionChain';
+import { RiskManagementPanel } from './components/RiskManagementPanel';
 
 function App() {
     const [password, setPassword] = useState('');
@@ -29,11 +30,23 @@ function App() {
         feedState,
         watchlist,
         ticks,
+        accountSnapshot: socketSnapshot,
+        riskStatus,
+        riskLogs,
+        riskAlert,
+        clearRiskAlert,
         send,
         subscribeChart,
         unsubscribeChart,
         addCandleListener
     } = useBackendSocket(authenticated);
+
+    // Sync account snapshot from real-time WebSocket broadcast (eliminates polling broker REST APIs)
+    useEffect(() => {
+        if (socketSnapshot) {
+            setAccountSnapshot(socketSnapshot);
+        }
+    }, [socketSnapshot]);
 
     // The session cookie / token survives a browser refresh; restore it before rendering login.
     useEffect(() => {
@@ -67,7 +80,7 @@ function App() {
         localStorage.setItem('activeNav', activeNav);
     }, [activeNav]);
 
-    // Account snapshot polling every 10 seconds
+    // Initial account snapshot fetch on login (subsequent updates stream in real-time over WebSocket)
     const fetchAccount = async () => {
         try {
             const data = await apiGet('/api/account/snapshot');
@@ -80,8 +93,6 @@ function App() {
     useEffect(() => {
         if (!authenticated) return;
         void fetchAccount();
-        const timer = setInterval(fetchAccount, 10_000);
-        return () => clearInterval(timer);
     }, [authenticated]);
 
     // Market status polling
@@ -337,6 +348,7 @@ function App() {
                 {[
                     { id: 'terminal', label: 'Live Terminal & Trading' },
                     { id: 'options', label: 'Option Chain & Charts' },
+                    { id: 'risk', label: 'Risk Management' },
                     { id: 'portfolio', label: 'Wallet & Portfolio' },
                     { id: 'ipos', label: 'IPO Hub' },
                     { id: 'orders', label: 'Order History' }
@@ -354,6 +366,22 @@ function App() {
                     </button>
                 ))}
             </nav>
+
+            {/* Global Kill-Switch Banner */}
+            {riskStatus?.algoState === 'STOPPED' && activeNav !== 'risk' && (
+                <div className="rounded-xl border border-rose-500/60 bg-rose-950/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="text-rose-200">
+                        <strong className="text-rose-300 uppercase">ALGO STOPPED ({riskStatus.stopRule}):</strong> {riskStatus.stopReason}
+                    </span>
+                    <button
+                        type="button"
+                        onClick={() => setActiveNav('risk')}
+                        className="rounded bg-rose-500 px-2.5 py-1 text-[11px] font-bold text-slate-950"
+                    >
+                        Open Risk Management
+                    </button>
+                </div>
+            )}
 
             {/* View 1: Live Terminal */}
             {activeNav === 'terminal' && (
@@ -414,6 +442,16 @@ function App() {
                     subscribeChart={subscribeChart}
                     unsubscribeChart={unsubscribeChart}
                     addCandleListener={addCandleListener}
+                />
+            )}
+
+            {/* View 2.5: Risk Management */}
+            {activeNav === 'risk' && (
+                <RiskManagementPanel
+                    liveStatus={riskStatus}
+                    liveLogs={riskLogs}
+                    riskAlert={riskAlert}
+                    onClearAlert={clearRiskAlert}
                 />
             )}
 

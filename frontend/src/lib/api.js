@@ -59,6 +59,23 @@ export async function apiPost(path, body) {
     return (await response.json());
 }
 
+export async function apiPut(path, body) {
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    const response = await fetch(`${backendHttp}${normalizedPath}`, {
+        method: 'PUT',
+        headers: buildHeaders({
+            'content-type': 'application/json'
+        }),
+        credentials: 'include',
+        body: JSON.stringify(body)
+    });
+    if (!response.ok) {
+        const text = await response.text();
+        throw new Error(text || `${response.status} ${response.statusText}`);
+    }
+    return (await response.json());
+}
+
 export async function apiDelete(path) {
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
     const response = await fetch(`${backendHttp}${normalizedPath}`, {

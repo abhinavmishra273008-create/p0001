@@ -16,6 +16,8 @@ import { CandleAggregator } from './stream/candleAggregator.js';
 import { HistoricalCandleService } from './services/historicalCandleService.js';
 import { FeedHealthManager } from './stream/feedHealthManager.js';
 import { PositionGuardService } from './services/positionGuardService.js';
+import { RiskStore } from './services/riskStore.js';
+import { IndicatorSettingsStore } from './services/indicatorSettingsStore.js';
 
 const app = Fastify({ logger: false });
 const sessionManager = new SessionManager();
@@ -25,7 +27,12 @@ const ipoService = new IpoService();
 const candleAggregator = new CandleAggregator();
 const historicalCandleService = new HistoricalCandleService(sessionManager, candleAggregator);
 const feedHealthManager = new FeedHealthManager();
-const positionGuardService = new PositionGuardService(sessionManager, instrumentService);
+const riskStore = new RiskStore();
+const indicatorSettingsStore = new IndicatorSettingsStore();
+const positionGuardService = new PositionGuardService(sessionManager, instrumentService, riskStore, {
+    accountId: env.ANGELONE_CLIENT_CODE || 'default',
+    strategyId: 'default'
+});
 
 const watchlist = new Map();
 const latestTicks = new Map();
@@ -154,9 +161,47 @@ candleAggregator.on('candle:final', ({ symbol, interval, candle }) => {
 
 // Wire Feed Health state transitions
 feedHealthManager.on('state:change', (event) => {
+    const state = feedHealthManager.getState();
+    positionGuardService.onFeedStateChange(state);
     const payload = JSON.stringify({
         type: 'feed:status',
-        feedState: feedHealthManager.getState()
+        feedState: state
+    });
+    for (const client of wsClients) {
+        if (client.readyState === 1) {
+            client.send(payload);
+        }
+    }
+});
+
+function broadcastRiskEvent(type, data) {
+    const payload = JSON.stringify({ type, ...data });
+    for (const client of wsClients) {
+        if (client.readyState === 1) client.send(payload);
+    }
+}
+
+positionGuardService.on('risk:status', (status) => {
+    broadcastRiskEvent('risk:status', { status });
+});
+
+positionGuardService.on('risk:log', (log) => {
+    broadcastRiskEvent('risk:log', { log });
+});
+
+positionGuardService.on('risk:alert', (alert) => {
+    broadcastRiskEvent('risk:alert', { alert });
+});
+
+positionGuardService.on('risk:universal_exit', (data) => {
+    broadcastRiskEvent('risk:universal_exit', data);
+});
+
+// Broadcast account updates over WebSocket to eliminate REST polling
+accountService.on('snapshot', (snapshot) => {
+    const payload = JSON.stringify({
+        type: 'account:snapshot',
+        snapshot
     });
     for (const client of wsClients) {
         if (client.readyState === 1) {
@@ -295,6 +340,7 @@ async function bootstrap() {
         candleAggregator,
         feedHealthManager,
         positionGuardService,
+        indicatorSettingsStore,
         verifyDashboardPassword: (password) => password === env.DASHBOARD_PASSWORD,
         createDashboardSession: () => {
             const sessionId = crypto.randomUUID();
@@ -345,7 +391,9 @@ async function bootstrap() {
             streamState: feedHealthManager.getState().state,
             feedState: feedHealthManager.getState(),
             watchlist: Array.from(watchlist.values()),
-            ticks: getLatestTickRecord()
+            ticks: getLatestTickRecord(),
+            accountSnapshot: accountService.getSnapshot(),
+            riskStatus: positionGuardService.getRiskStatus()
         }));
     };
 
@@ -395,7 +443,7 @@ async function bootstrap() {
 
     await sessionManager.getValidSession();
     streamClient.start();
-    accountService.start(10_000);
+    accountService.start(30_000);
 
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
     logInfo(`Backend listening on ${env.PORT}`);

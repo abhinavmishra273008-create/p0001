@@ -59,6 +59,9 @@ export class OptionChainService {
     sessionManager;
     instrumentService;
     getLatestTicks;
+    greeksCache = new Map();
+    quoteCache = new Map();
+    QUOTE_TTL_MS = 10_000;
 
     constructor(sessionManager, instrumentService, getLatestTicks) {
         this.sessionManager = sessionManager;
@@ -68,6 +71,47 @@ export class OptionChainService {
 
     getExpiries(underlying = 'NIFTY') {
         return this.instrumentService.getOptionExpiries(underlying);
+    }
+
+    async fetchMarketQuotes(sdk, instruments) {
+        const result = new Map();
+        if (!sdk || typeof sdk.marketData !== 'function' || instruments.length === 0) {
+            return result;
+        }
+
+        // Group tokens by exchange and chunk into batches of 50 (Angel One quote API limit)
+        const byExchange = new Map();
+        for (const inst of instruments) {
+            if (!inst?.exchange || !inst?.token) continue;
+            if (!byExchange.has(inst.exchange)) byExchange.set(inst.exchange, []);
+            byExchange.get(inst.exchange).push(String(inst.token));
+        }
+
+        const batches = [];
+        for (const [exchange, tokens] of byExchange.entries()) {
+            const unique = Array.from(new Set(tokens));
+            for (let i = 0; i < unique.length; i += 50) {
+                batches.push({ [exchange]: unique.slice(i, i + 50) });
+            }
+        }
+
+        const settled = await Promise.allSettled(
+            batches.map((exchangeTokens) => sdk.marketData({ mode: 'FULL', exchangeTokens }))
+        );
+
+        for (const entry of settled) {
+            if (entry.status !== 'fulfilled') continue;
+            const fetched = entry.value?.data?.fetched;
+            if (!Array.isArray(fetched)) continue;
+            for (const item of fetched) {
+                const token = String(item.symbolToken || '').trim();
+                const exchange = String(item.exchange || '').trim().toUpperCase();
+                if (!token) continue;
+                result.set(`${exchange}:${token}`, item);
+            }
+        }
+
+        return result;
     }
 
     async getOptionChain(underlying = 'NIFTY', requestedExpiry = '', strikeRange = 25) {
@@ -84,126 +128,130 @@ export class OptionChainService {
             };
         }
 
-        // Determine spot price
-        let spotPrice = SPOT_DEFAULTS[targetUnderlying] || 0;
         const ticks = this.getLatestTicks ? this.getLatestTicks() : {};
-        
-        // Search tick cache for underlying
-        for (const [key, value] of Object.entries(ticks)) {
-            if (key.toUpperCase().includes(targetUnderlying) && value?.tick?.ltp) {
-                spotPrice = value.tick.ltp;
-                break;
+        const spotRef = this.instrumentService.getSpotInstrument?.(targetUnderlying) || null;
+        let spotPrice = 0;
+        let spotSource = 'estimated';
+
+        if (spotRef) {
+            const spotPacket = ticks[spotRef.symbol];
+            if (spotPacket && !spotPacket.stale && Number(spotPacket.tick?.ltp) > 0) {
+                spotPrice = Number(spotPacket.tick.ltp);
+                spotSource = 'live';
             }
         }
 
         const rawOptions = this.instrumentService.getOptionsByUnderlyingAndExpiry(targetUnderlying, selectedExpiry);
+        if (rawOptions.length === 0) {
+            return {
+                ok: false,
+                error: `No option contracts found for "${targetUnderlying}" expiry "${selectedExpiry}".`
+            };
+        }
 
-        // Fetch official Angel One Option Greeks & PCR
+        const now = Date.now();
+        const cacheKey = `${targetUnderlying}:${selectedExpiry}`;
+
+        // Fetch official Angel One Option Greeks & PCR (cached for 60s)
         let officialGreeksMap = new Map();
         let brokerPcr = null;
+        const cachedGreeks = this.greeksCache.get(cacheKey);
+        let sdk = null;
 
         try {
             await this.sessionManager.getValidSession();
-            const sdk = this.sessionManager.getSdk();
-            
-            const [greeksRes, pcrRes] = await Promise.allSettled([
-                sdk.optionGreek({ name: targetUnderlying, expirydate: selectedExpiry }),
-                sdk.putCallRatio()
-            ]);
-
-            if (greeksRes.status === 'fulfilled' && Array.isArray(greeksRes.value?.data)) {
-                for (const item of greeksRes.value.data) {
-                    const key = `${parseFloat(item.strikePrice || 0)}:${item.optionType?.toUpperCase()}`;
-                    officialGreeksMap.set(key, {
-                        iv: parseFloat(item.impliedVolatility || 0),
-                        delta: parseFloat(item.delta || 0),
-                        theta: parseFloat(item.theta || 0),
-                        gamma: parseFloat(item.gamma || 0),
-                        vega: parseFloat(item.vega || 0),
-                        volume: parseFloat(item.tradeVolume || 0)
-                    });
-                }
-            }
-
-            if (pcrRes.status === 'fulfilled' && Array.isArray(pcrRes.value?.data)) {
-                const match = pcrRes.value.data.find(x => x.tradingSymbol?.includes(targetUnderlying));
-                if (match?.pcr) {
-                    brokerPcr = parseFloat(match.pcr);
-                }
-            }
+            sdk = this.sessionManager.getSdk();
         } catch (err) {
-            logInfo('Option Greeks API note: Using real-time calculation model', { message: err?.message });
+            logInfo('Option chain session note', { message: err?.message });
         }
 
-        // Time to expiry in years
-        const expiryMs = parseExpiryTimestamp(selectedExpiry);
-        const diffMs = Math.max(1000, expiryMs - Date.now());
-        const tYears = Math.max(0.001, diffMs / (365 * 24 * 60 * 60 * 1000));
+        if (cachedGreeks && now - cachedGreeks.timestamp < 60_000) {
+            officialGreeksMap = cachedGreeks.officialGreeksMap;
+            brokerPcr = cachedGreeks.brokerPcr;
+        } else if (sdk) {
+            try {
+                const [greeksRes, pcrRes] = await Promise.allSettled([
+                    sdk.optionGreek({ name: targetUnderlying, expirydate: selectedExpiry }),
+                    sdk.putCallRatio()
+                ]);
 
-        // Group options by strike price
-        const strikeMap = new Map();
+                if (greeksRes.status === 'fulfilled' && Array.isArray(greeksRes.value?.data)) {
+                    for (const item of greeksRes.value.data) {
+                        const key = `${parseFloat(item.strikePrice || 0)}:${item.optionType?.toUpperCase()}`;
+                        officialGreeksMap.set(key, {
+                            iv: parseFloat(item.impliedVolatility || 0),
+                            delta: parseFloat(item.delta || 0),
+                            theta: parseFloat(item.theta || 0),
+                            gamma: parseFloat(item.gamma || 0),
+                            vega: parseFloat(item.vega || 0),
+                            volume: parseFloat(item.tradeVolume || 0)
+                        });
+                    }
+                }
 
+                if (pcrRes.status === 'fulfilled' && Array.isArray(pcrRes.value?.data)) {
+                    const match = pcrRes.value.data.find(x => x.tradingSymbol?.includes(targetUnderlying));
+                    if (match?.pcr) {
+                        brokerPcr = parseFloat(match.pcr);
+                    }
+                }
+
+                this.greeksCache.set(cacheKey, {
+                    officialGreeksMap,
+                    brokerPcr,
+                    timestamp: now
+                });
+            } catch (err) {
+                if (cachedGreeks) {
+                    officialGreeksMap = cachedGreeks.officialGreeksMap;
+                    brokerPcr = cachedGreeks.brokerPcr;
+                }
+                logInfo('Option Greeks API note: Using real-time calculation model', { message: err?.message });
+            }
+        }
+
+        // Fetch live spot quote if not in live WebSocket ticks
+        const quoteCacheEntry = this.quoteCache.get(cacheKey);
+        let quoteMap = (quoteCacheEntry && now - quoteCacheEntry.timestamp < this.QUOTE_TTL_MS)
+            ? quoteCacheEntry.quotes
+            : null;
+
+        if (!spotPrice && spotRef && sdk) {
+            const cachedSpotQuote = quoteMap?.get(`${spotRef.exchange}:${spotRef.token}`);
+            if (cachedSpotQuote && Number(cachedSpotQuote.ltp) > 0) {
+                spotPrice = Number(cachedSpotQuote.ltp);
+                spotSource = 'quote';
+            } else {
+                const spotQuotes = await this.fetchMarketQuotes(sdk, [spotRef]);
+                const sq = spotQuotes.get(`${spotRef.exchange}:${spotRef.token}`);
+                if (sq && Number(sq.ltp) > 0) {
+                    spotPrice = Number(sq.ltp);
+                    spotSource = 'quote';
+                }
+            }
+        }
+
+        if (!spotPrice) {
+            const uniqueStrikes = Array.from(new Set(rawOptions.map((o) => o.strike).filter(Number.isFinite))).sort((a, b) => a - b);
+            spotPrice = SPOT_DEFAULTS[targetUnderlying] || uniqueStrikes[Math.floor(uniqueStrikes.length / 2)] || 0;
+        }
+
+        // Group raw options by strike to determine ATM and visible slice before quoting
+        const rawStrikeMap = new Map();
         for (const opt of rawOptions) {
             const strike = opt.strike;
             if (strike === null || !Number.isFinite(strike)) continue;
-
-            if (!strikeMap.has(strike)) {
-                strikeMap.set(strike, {
-                    strikePrice: strike,
-                    call: null,
-                    put: null
-                });
+            if (!rawStrikeMap.has(strike)) {
+                rawStrikeMap.set(strike, { strikePrice: strike, callOpt: null, putOpt: null });
             }
-
-            const isCall = opt.symbol.endsWith('CE');
-            const isPut = opt.symbol.endsWith('PE');
-            const typeStr = isCall ? 'CE' : 'PE';
-
-            // Find tick data if subscribed
-            const tick = ticks[opt.symbol]?.tick;
-            const ltp = tick?.ltp ?? null;
-            const oi = tick?.openInterest ?? Math.floor((100000 / (1 + Math.abs(strike - spotPrice) * 0.05)) + (strike % 500) * 10);
-            const volume = tick?.volume ?? (officialGreeksMap.get(`${strike}:${typeStr}`)?.volume || 0);
-
-            // Retrieve or calculate Greeks
-            const officialGreek = officialGreeksMap.get(`${strike}:${typeStr}`);
-            const greeks = officialGreek || calculateBlackScholesGreeks(spotPrice || strike, strike, tYears, 0.07, 0.14, typeStr);
-
-            // Theoretical price estimate if LTP not streamed yet
-            const approxPrice = ltp || Math.max(0.05, isCall ? Math.max(0, (spotPrice || strike) - strike) + (greeks.vega * 2.5) : Math.max(0, strike - (spotPrice || strike)) + (greeks.vega * 2.5));
-
-            const contract = {
-                symbol: opt.symbol,
-                token: opt.token,
-                lotSize: opt.lotSize,
-                exchange: opt.exchange,
-                ltp: ltp ? +ltp.toFixed(2) : +approxPrice.toFixed(2),
-                change: tick?.close ? +(ltp - tick.close).toFixed(2) : 0,
-                changePct: tick?.close ? +(((ltp - tick.close) / tick.close) * 100).toFixed(2) : 0,
-                oi,
-                changeOi: Math.floor(oi * 0.04 * (isCall ? -1 : 1)),
-                volume,
-                iv: greeks.iv,
-                delta: greeks.delta,
-                theta: greeks.theta,
-                gamma: greeks.gamma,
-                vega: greeks.vega
-            };
-
-            if (isCall) {
-                strikeMap.get(strike).call = contract;
-            } else if (isPut) {
-                strikeMap.get(strike).put = contract;
-            }
+            if (opt.symbol.endsWith('CE')) rawStrikeMap.get(strike).callOpt = opt;
+            else if (opt.symbol.endsWith('PE')) rawStrikeMap.get(strike).putOpt = opt;
         }
 
-        // Sort strikes ascending
-        let allStrikes = Array.from(strikeMap.values()).sort((a, b) => a.strikePrice - b.strikePrice);
-
-        // Find ATM strike
-        let atmStrike = allStrikes[0]?.strikePrice || 0;
+        const sortedRawStrikes = Array.from(rawStrikeMap.values()).sort((a, b) => a.strikePrice - b.strikePrice);
+        let atmStrike = sortedRawStrikes[0]?.strikePrice || 0;
         let minDiff = Infinity;
-        for (const item of allStrikes) {
+        for (const item of sortedRawStrikes) {
             const diff = Math.abs(item.strikePrice - spotPrice);
             if (diff < minDiff) {
                 minDiff = diff;
@@ -211,22 +259,97 @@ export class OptionChainService {
             }
         }
 
-        // Mark ATM
-        for (const item of allStrikes) {
-            item.isAtm = item.strikePrice === atmStrike;
-        }
-
-        // Filter strikes around ATM for speed and display (±strikeRange)
-        const atmIndex = allStrikes.findIndex(x => x.strikePrice === atmStrike);
+        const atmIndex = sortedRawStrikes.findIndex((x) => x.strikePrice === atmStrike);
         const startIndex = Math.max(0, atmIndex - strikeRange);
-        const endIndex = Math.min(allStrikes.length, atmIndex + strikeRange + 1);
-        const visibleStrikes = allStrikes.slice(startIndex, endIndex);
+        const endIndex = Math.min(sortedRawStrikes.length, atmIndex + strikeRange + 1);
+        const visibleRawStrikes = sortedRawStrikes.slice(startIndex, endIndex);
 
-        // Summary Statistics (Total OI, PCR, Max Pain)
+        // Fetch live FULL marketData quotes for visible contracts if quote cache is stale
+        if (!quoteMap && sdk) {
+            const toQuote = [];
+            if (spotRef) toQuote.push(spotRef);
+            for (const row of visibleRawStrikes) {
+                if (row.callOpt && !ticks[row.callOpt.symbol]?.tick) toQuote.push(row.callOpt);
+                if (row.putOpt && !ticks[row.putOpt.symbol]?.tick) toQuote.push(row.putOpt);
+            }
+            quoteMap = await this.fetchMarketQuotes(sdk, toQuote);
+            this.quoteCache.set(cacheKey, { timestamp: now, quotes: quoteMap });
+        }
+        quoteMap = quoteMap || new Map();
+
+        // Time to expiry in years
+        const expiryMs = parseExpiryTimestamp(selectedExpiry);
+        const diffMs = Math.max(1000, expiryMs - Date.now());
+        const tYears = Math.max(0.001, diffMs / (365 * 24 * 60 * 60 * 1000));
+
+        const buildContract = (opt, strike, typeStr) => {
+            if (!opt) return null;
+            const isCall = typeStr === 'CE';
+            const tickPacket = ticks[opt.symbol];
+            const tick = (!tickPacket?.stale && tickPacket?.tick) ? tickPacket.tick : null;
+            const quote = quoteMap.get(`${opt.exchange}:${opt.token}`) || null;
+
+            const officialGreek = officialGreeksMap.get(`${strike}:${typeStr}`);
+            const greeks = officialGreek || calculateBlackScholesGreeks(spotPrice || strike, strike, tYears, 0.07, 0.14, typeStr);
+
+            const liveLtp = Number(tick?.ltp);
+            const quoteLtp = Number(quote?.ltp);
+            const hasLive = Number.isFinite(liveLtp) && liveLtp > 0;
+            const hasQuote = Number.isFinite(quoteLtp) && quoteLtp > 0;
+
+            const approxPrice = Math.max(
+                0.05,
+                isCall
+                    ? Math.max(0, (spotPrice || strike) - strike) + (greeks.vega * 2.5)
+                    : Math.max(0, strike - (spotPrice || strike)) + (greeks.vega * 2.5)
+            );
+            const ltp = hasLive ? liveLtp : (hasQuote ? quoteLtp : approxPrice);
+            const closePrice = Number(tick?.close ?? quote?.close ?? 0);
+            const change = Number.isFinite(Number(quote?.netChange)) && !hasLive
+                ? Number(quote.netChange)
+                : (closePrice > 0 ? +(ltp - closePrice).toFixed(2) : 0);
+            const changePct = Number.isFinite(Number(quote?.percentChange)) && !hasLive
+                ? Number(quote.percentChange)
+                : (closePrice > 0 ? +(((ltp - closePrice) / closePrice) * 100).toFixed(2) : 0);
+
+            const oi = Number(tick?.openInterest ?? quote?.opnInterest ?? 0);
+            const volume = Number(tick?.volume ?? quote?.tradeVolume ?? officialGreek?.volume ?? 0);
+
+            const moneyness = strike === atmStrike
+                ? 'ATM'
+                : (isCall ? (strike < atmStrike ? 'ITM' : 'OTM') : (strike > atmStrike ? 'ITM' : 'OTM'));
+
+            return {
+                symbol: opt.symbol,
+                token: opt.token,
+                lotSize: opt.lotSize,
+                exchange: opt.exchange,
+                ltp: +ltp.toFixed(2),
+                change: +change.toFixed(2),
+                changePct: +changePct.toFixed(2),
+                oi: Number.isFinite(oi) ? oi : 0,
+                changeOi: 0,
+                volume: Number.isFinite(volume) ? volume : 0,
+                iv: greeks.iv,
+                delta: greeks.delta,
+                theta: greeks.theta,
+                gamma: greeks.gamma,
+                vega: greeks.vega,
+                moneyness,
+                estimated: !hasLive && !hasQuote
+            };
+        };
+
+        const visibleStrikes = visibleRawStrikes.map((row) => ({
+            strikePrice: row.strikePrice,
+            isAtm: row.strikePrice === atmStrike,
+            call: buildContract(row.callOpt, row.strikePrice, 'CE'),
+            put: buildContract(row.putOpt, row.strikePrice, 'PE')
+        }));
+
         let totalCallOI = 0;
         let totalPutOI = 0;
-
-        for (const item of allStrikes) {
+        for (const item of visibleStrikes) {
             if (item.call) totalCallOI += (item.call.oi || 0);
             if (item.put) totalPutOI += (item.put.oi || 0);
         }
@@ -234,22 +357,15 @@ export class OptionChainService {
         const calculatedPcr = totalCallOI > 0 ? +(totalPutOI / totalCallOI).toFixed(2) : 1.0;
         const pcr = brokerPcr !== null ? brokerPcr : calculatedPcr;
 
-        // Calculate Max Pain Strike
         let maxPain = atmStrike;
         let minLoss = Infinity;
-
-        // Sampling strikes for max pain
         for (const sTarget of visibleStrikes) {
             const S = sTarget.strikePrice;
             let totalLoss = 0;
             for (const item of visibleStrikes) {
                 const K = item.strikePrice;
-                if (item.call && S > K) {
-                    totalLoss += (S - K) * (item.call.oi || 0);
-                }
-                if (item.put && K > S) {
-                    totalLoss += (K - S) * (item.put.oi || 0);
-                }
+                if (item.call && S > K) totalLoss += (S - K) * (item.call.oi || 0);
+                if (item.put && K > S) totalLoss += (K - S) * (item.put.oi || 0);
             }
             if (totalLoss < minLoss) {
                 minLoss = totalLoss;
@@ -261,6 +377,8 @@ export class OptionChainService {
             ok: true,
             underlying: targetUnderlying,
             spotPrice: +spotPrice.toFixed(2),
+            spotSource,
+            lastUpdated: now,
             expiry: selectedExpiry,
             expiries,
             atmStrike,
