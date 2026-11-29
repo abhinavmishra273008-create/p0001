@@ -17,6 +17,7 @@ export class SmartStreamClient {
     state = 'DISCONNECTED';
     subscriptions = new Map();
     running = false;
+    connectPromise = null;
     constructor(sessionManager, callbacks) {
         this.sessionManager = sessionManager;
         this.callbacks = callbacks;
@@ -77,6 +78,18 @@ export class SmartStreamClient {
         await this.sendSubscription(0, [{ exchangeType: symbol.exchangeType, tokens: [symbol.token] }], existing.mode);
     }
     async connect() {
+        if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
+            return;
+        }
+        if (this.connectPromise) {
+            return this.connectPromise;
+        }
+        this.connectPromise = this.openConnection().finally(() => {
+            this.connectPromise = null;
+        });
+        return this.connectPromise;
+    }
+    async openConnection() {
         try {
             const session = await this.sessionManager.getValidSession();
             const currentCount = SmartStreamClient.connectionCountByClient.get(env.ANGELONE_CLIENT_CODE) ?? 0;

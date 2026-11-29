@@ -27,9 +27,6 @@ export function useBackendSocket(enabled) {
     const [watchlist, setWatchlist] = useState([]);
     const [ticks, setTicks] = useState({});
     const [accountSnapshot, setAccountSnapshot] = useState(null);
-    const [riskStatus, setRiskStatus] = useState(null);
-    const [riskLogs, setRiskLogs] = useState([]);
-    const [riskAlert, setRiskAlert] = useState(null);
     const wsRef = useRef(null);
     const candleListenersRef = useRef(new Set());
     const chartSubsRef = useRef(new Map());
@@ -101,21 +98,6 @@ export function useBackendSocket(enabled) {
                     if (payload.accountSnapshot) {
                         setAccountSnapshot(payload.accountSnapshot);
                     }
-                    if (payload.riskStatus) {
-                        setRiskStatus(payload.riskStatus);
-                    }
-                    if (payload.type === 'risk:status' && payload.status) {
-                        setRiskStatus(payload.status);
-                    }
-                    if (payload.type === 'risk:log' && payload.log) {
-                        setRiskLogs((prev) => [payload.log, ...prev].slice(0, 100));
-                    }
-                    if (payload.type === 'risk:alert' && payload.alert) {
-                        setRiskAlert(payload.alert);
-                    }
-                    if (payload.type === 'account:snapshot' && payload.snapshot) {
-                        setAccountSnapshot(payload.snapshot);
-                    }
 
                     if (payload.type === 'candle:update' || payload.type === 'candle:final' || payload.type === 'chart:init' || payload.type === 'chart:reconciled') {
                         for (const listener of candleListenersRef.current) {
@@ -180,10 +162,6 @@ export function useBackendSocket(enabled) {
         watchlist: sortedWatchlist,
         ticks,
         accountSnapshot,
-        riskStatus,
-        riskLogs,
-        riskAlert,
-        clearRiskAlert: () => setRiskAlert(null),
         send,
         subscribeChart,
         unsubscribeChart,

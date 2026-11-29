@@ -3,8 +3,6 @@ import { apiGet, apiPost } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
 
-const POPULAR_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX', 'RELIANCE', 'TCS'];
-
 export function OptionChain({
     onTradeOption,
     feedState = null,
@@ -13,7 +11,8 @@ export function OptionChain({
     unsubscribeChart,
     addCandleListener
 }) {
-    const [underlying, setUnderlying] = useState('NIFTY');
+    const [underlying, setUnderlying] = useState('');
+    const [underlyingOptions, setUnderlyingOptions] = useState([]);
     const [customInput, setCustomInput] = useState('');
     const [selectedExpiry, setSelectedExpiry] = useState('');
     const [expiries, setExpiries] = useState([]);
@@ -38,8 +37,33 @@ export function OptionChain({
         setSelectedContract(null);
     }, [underlying, selectedExpiry]);
 
+    // Load available option underlyings directly from the instrument master.
+    useEffect(() => {
+        let active = true;
+        const fetchUnderlyings = async () => {
+            try {
+                const res = await apiGet('/api/options/underlyings');
+                if (!active || !res.ok || !Array.isArray(res.data)) return;
+                const available = res.data.map((item) => String(item).trim().toUpperCase()).filter(Boolean);
+                setUnderlyingOptions(available);
+                setUnderlying((current) => current || available[0] || '');
+            } catch {
+                if (active) setUnderlyingOptions([]);
+            }
+        };
+        void fetchUnderlyings();
+        return () => { active = false; };
+    }, []);
+
     // Fetch expiries whenever underlying changes
     useEffect(() => {
+        if (!underlying) {
+            setExpiries([]);
+            setSelectedExpiry('');
+            setChainData(null);
+            setLoading(false);
+            return undefined;
+        }
         let active = true;
         const fetchExpiries = async () => {
             try {
@@ -129,8 +153,9 @@ export function OptionChain({
                 if (raw.length > 0) {
                     setOptionCandles(sanitizeCandles(raw));
                     setChartNotice(res.stale ? (res.message || 'Showing cached candles') : '');
-                } else if (res.message) {
-                    setChartNotice(res.message);
+                } else {
+                    setOptionCandles([]);
+                    setChartNotice(res.message || 'No historical candle data available for this option contract');
                 }
             } catch (err) {
                 if (!active) return;
@@ -266,43 +291,34 @@ export function OptionChain({
             {/* Top Control Bar: Underlyings & Expiry */}
             <div className="panel space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mr-1">Underlying:</span>
-                        {POPULAR_UNDERLYINGS.map((item) => (
-                            <button
-                                key={item}
-                                onClick={() => setUnderlying(item)}
-                                className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-colors ${
-                                    underlying === item
-                                        ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
-                                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                                }`}
-                            >
-                                {item}
-                            </button>
-                        ))}
-                    </div>
-
-                    {/* Custom stock input */}
+                    {/* Dynamic product/underlying search */}
                     <form
                         onSubmit={(e) => {
                             e.preventDefault();
-                            if (customInput.trim()) {
-                                setUnderlying(customInput.trim().toUpperCase());
-                                setCustomInput('');
-                            }
+                            const query = customInput.trim().toUpperCase();
+                            if (!query) return;
+                            const exact = underlyingOptions.find((item) => item === query);
+                            const partial = underlyingOptions.find((item) => item.includes(query));
+                            setUnderlying(exact || partial || query);
+                            setCustomInput('');
                         }}
-                        className="flex gap-1"
+                        className="flex items-center gap-1"
                     >
                         <input
                             type="text"
-                            placeholder="Stock e.g. INFY, SBIN"
+                            list="option-product-list"
+                            placeholder="Search product"
                             value={customInput}
                             onChange={(e) => setCustomInput(e.target.value.toUpperCase())}
-                            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 uppercase w-36 focus:border-cyan-500 focus:outline-none"
+                            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 uppercase w-44 focus:border-cyan-500 focus:outline-none"
                         />
+                        <datalist id="option-product-list">
+                            {underlyingOptions.map((item) => (
+                                <option key={item} value={item} />
+                            ))}
+                        </datalist>
                         <button type="submit" className="rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-200">
-                            Go
+                            Search
                         </button>
                     </form>
                 </div>

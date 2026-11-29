@@ -414,7 +414,7 @@ export function CandleChart({
     ].filter(Boolean);
 
     const flatOnly = data.length > 0 && data.every((bar) => bar.high - bar.low < 0.05 && Math.abs(bar.close - bar.open) < 0.05);
-    const chartNotice = notice || (flatOnly ? 'Sirf last price hai. Historical OHLC candles abhi chart par nahi aaye.' : '');
+    const chartNotice = notice || '';
 
     return (
         <div className="space-y-2">

@@ -1,69 +1,29 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import os from 'node:os';
-import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
+import { brokerCall } from '../broker/angelRateGate.js';
+import { angelHeaders } from '../broker/angelHttp.js';
 
 const HISTORY_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../.cache/candle-history');
 const ANGEL_CANDLE_URL = 'https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData';
 
-let clientIdentity = null;
-
-function localIdentity() {
-    const nets = os.networkInterfaces();
-    for (const list of Object.values(nets)) {
-        for (const item of list || []) {
-            if (item.internal || !item.mac || item.mac === '00:00:00:00:00:00') continue;
-            if (item.family === 'IPv4' || item.family === 4) {
-                return { ip: item.address, mac: item.mac };
-            }
-        }
-    }
-    return { ip: '127.0.0.1', mac: '00:00:00:00:00:00' };
-}
-
-async function angelClientIdentity() {
-    if (clientIdentity?.publicIp) return clientIdentity;
-    const local = localIdentity();
-    let publicIp = '';
-    try {
-        const response = await fetch('https://api.ipify.org?format=json');
-        const body = await response.json();
-        publicIp = String(body.ip || '');
-    } catch {
-        publicIp = '';
-    }
-    clientIdentity = { ...local, publicIp: publicIp || local.ip };
-    return clientIdentity;
-}
-
 export async function fetchAngelCandles(sdk, params) {
-    const identity = await angelClientIdentity();
     const token = sdk?.access_token;
     if (!token) {
         throw new Error('SmartAPI session missing');
     }
     const response = await fetch(ANGEL_CANDLE_URL, {
         method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-            Authorization: `Bearer ${token}`,
-            'X-PrivateKey': env.ANGELONE_API_KEY,
-            'X-UserType': 'USER',
-            'X-SourceID': 'WEB',
-            'X-ClientLocalIP': identity.ip,
-            'X-ClientPublicIP': identity.publicIp,
-            'X-MACAddress': identity.mac
-        },
+        headers: await angelHeaders(token),
         body: JSON.stringify(params)
     });
     const body = await response.json().catch(() => ({}));
     const message = body?.message || body?.errorMessage || response.statusText || 'Historical request failed';
     if (!response.ok || body?.status === false) {
         const error = new Error(message);
-        error.rateLimited = response.status === 403 || /rate|access denied/i.test(message);
+        error.status = response.status;
+        error.rateLimited = response.status === 403 || response.status === 429 || /rate|access denied/i.test(message);
         throw error;
     }
     return body;
@@ -222,7 +182,10 @@ export class HistoricalCandleService {
                 fromdate: dateRange.fromdate,
                 todate: dateRange.todate
             };
-            const response = await fetchAngelCandles(sdk, queryParams);
+            const response = await brokerCall('getCandleData', () => fetchAngelCandles(sdk, queryParams), {
+                retryable: true,
+                dedupeKey: `candle:${cacheKey}`
+            });
 
             if (!Array.isArray(response.data) || response.data.length === 0) {
                 const stale = await this.readFallback(cacheKey, symbol, normalizedInterval);

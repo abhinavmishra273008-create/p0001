@@ -96,4 +96,11 @@ export class BrokerRouter {
     getAccountSummary() {
         return this.getActiveBroker().getAccountSummary();
     }
+
+    async resetPaper(coins = 10000) {
+        if (typeof this.paperBroker?.reset === 'function') {
+            return this.paperBroker.reset(coins);
+        }
+        return null;
+    }
 }

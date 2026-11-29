@@ -35,6 +35,8 @@ export function parseExpiryTimestamp(str) {
 export class InstrumentMasterService {
     cachePath = path.join(process.cwd(), '.cache', 'instruments.json');
     symbols = [];
+    bySymbol = new Map();
+    byToken = new Map();
 
     async init() {
         await mkdir(path.dirname(this.cachePath), { recursive: true });
@@ -50,6 +52,7 @@ export class InstrumentMasterService {
         // Reuse disk cache only if it was downloaded today (IST) and has valid schema
         if (isFreshToday && existing.length > 0 && existing[0].name !== undefined) {
             this.symbols = existing;
+            this.indexSymbols();
             return;
         }
 
@@ -58,6 +61,7 @@ export class InstrumentMasterService {
         } catch (err) {
             if (existing.length > 0 && existing[0].name !== undefined) {
                 this.symbols = existing;
+                this.indexSymbols();
                 return;
             }
             throw err;
@@ -73,7 +77,7 @@ export class InstrumentMasterService {
         this.symbols = data
             .map((item) => this.mapToSymbol(item))
             .filter((v) => v !== null);
-        await writeFile(this.cachePath, JSON.stringify(this.symbols), 'utf8');
+        this.indexSymbols();
     }
 
     search(query, limit = 20) {
@@ -87,7 +91,7 @@ export class InstrumentMasterService {
     }
 
     getByToken(exchangeType, token) {
-        return this.symbols.find((s) => s.exchangeType === exchangeType && s.token === token);
+        return this.byToken.get(`${exchangeType}:${token}`) || null;
     }
 
     getByExchangeToken(exchange, token) {
@@ -98,7 +102,7 @@ export class InstrumentMasterService {
     }
 
     getBySymbol(symbol) {
-        return this.symbols.find((s) => s.symbol.toUpperCase() === symbol.toUpperCase());
+        return this.bySymbol.get(String(symbol || '').toUpperCase()) || null;
     }
 
     getSpotInstrument(underlying = 'NIFTY') {
@@ -213,7 +217,16 @@ export class InstrumentMasterService {
             instrumentType,
             exchangeType,
             exchange,
-            isCurrency: exchange === 'MCX'
+            isCurrency: false
         };
+    }
+
+    indexSymbols() {
+        this.bySymbol = new Map();
+        this.byToken = new Map();
+        for (const symbol of this.symbols) {
+            this.bySymbol.set(symbol.symbol.toUpperCase(), symbol);
+            this.byToken.set(`${symbol.exchangeType}:${symbol.token}`, symbol);
+        }
     }
 }

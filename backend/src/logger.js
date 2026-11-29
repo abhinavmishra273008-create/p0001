@@ -1,4 +1,4 @@
-const SENSITIVE_KEYS = ['token', 'jwt', 'feed', 'authorization', 'password', 'pin', 'secret'];
+const SENSITIVE_KEYS = ['token', 'jwt', 'feed', 'authorization', 'password', 'pin', 'secret', 'api_key', 'apikey', 'totp'];
 function redactValue(value) {
     if (!value) {
         return value;

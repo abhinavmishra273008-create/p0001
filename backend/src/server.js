@@ -7,7 +7,6 @@ import { env, allowedOrigins } from './config.js';
 import { SessionManager } from './auth/sessionManager.js';
 import { InstrumentMasterService } from './services/instrumentMasterService.js';
 import { AccountPollingService } from './services/accountPollingService.js';
-import { IpoService } from './services/ipoService.js';
 import { OptionChainService } from './services/optionChainService.js';
 import { SmartStreamClient } from './stream/smartStreamClient.js';
 import { registerApiRoutes } from './routes/apiRoutes.js';
@@ -15,25 +14,35 @@ import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
 import { HistoricalCandleService } from './services/historicalCandleService.js';
 import { FeedHealthManager } from './stream/feedHealthManager.js';
-import { PositionGuardService } from './services/positionGuardService.js';
-import { RiskStore } from './services/riskStore.js';
 import { IndicatorSettingsStore } from './services/indicatorSettingsStore.js';
+import { BrokerRouter, BROKER_MODES } from './broker/brokerAdapter.js';
+import { LiveBroker } from './broker/liveBroker.js';
+import { PaperBroker } from './broker/paperBroker.js';
+import { RiskManagementService } from './services/riskManagementService.js';
 
 const app = Fastify({ logger: false });
 const sessionManager = new SessionManager();
 const instrumentService = new InstrumentMasterService();
 const accountService = new AccountPollingService(sessionManager);
-const ipoService = new IpoService();
+
+const paperBroker = new PaperBroker();
+let brokerRouter;
+const liveBroker = new LiveBroker(sessionManager, () => brokerRouter?.isPaperMode?.() ?? true);
+brokerRouter = new BrokerRouter({
+    paperBroker,
+    liveBroker,
+    initialMode: env.ENABLE_TRADING ? BROKER_MODES.PAPER : BROKER_MODES.PAPER
+});
+
 const candleAggregator = new CandleAggregator();
 const historicalCandleService = new HistoricalCandleService(sessionManager, candleAggregator);
 const feedHealthManager = new FeedHealthManager();
-const riskStore = new RiskStore();
 const indicatorSettingsStore = new IndicatorSettingsStore();
-const positionGuardService = new PositionGuardService(sessionManager, instrumentService, riskStore, {
-    accountId: env.ANGELONE_CLIENT_CODE || 'default',
-    strategyId: 'default'
+const riskManagementService = new RiskManagementService({
+    brokerRouter,
+    settingsStore: indicatorSettingsStore,
+    accountService
 });
-
 const watchlist = new Map();
 const latestTicks = new Map();
 
@@ -42,13 +51,13 @@ function getLatestTickRecord() {
 }
 
 const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
-const dashboardSessions = new Set();
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const dashboardSessions = new Map();
 let streamState = 'DISCONNECTED';
 
 const streamClient = new SmartStreamClient(sessionManager, {
     onTick: (symbol, tick) => {
         const key = symbol.symbol;
-        watchlist.set(key, symbol);
         latestTicks.set(key, {
             tick,
             updatedAt: Date.now(),
@@ -56,7 +65,10 @@ const streamClient = new SmartStreamClient(sessionManager, {
         });
         feedHealthManager.onTickReceived();
         candleAggregator.processTick(symbol, tick);
-        positionGuardService.onTick(symbol, tick);
+        paperBroker.updateLtp?.(symbol.symbol, Number(tick?.ltp || 0));
+        if (Number(tick?.ltp) > 0) {
+            void riskManagementService.processTick(symbol.symbol, Number(tick.ltp));
+        }
     },
     onStatus: (state) => {
         streamState = state;
@@ -71,6 +83,48 @@ const wsClients = new Set();
 // Map of WebSocket client -> Set of "SYMBOL:INTERVAL" subscription keys
 const clientChartSubscriptions = new Map();
 
+function hasDashboardSession(id) {
+    if (!id) return false;
+    const expiresAt = dashboardSessions.get(id);
+    if (!expiresAt || expiresAt <= Date.now()) {
+        dashboardSessions.delete(id);
+        return false;
+    }
+    return true;
+}
+
+function parseCookieHeader(header) {
+    const cookies = {};
+    if (!header || typeof header !== 'string') return cookies;
+    for (const part of header.split(';')) {
+        const idx = part.indexOf('=');
+        if (idx <= 0) continue;
+        const key = part.slice(0, idx).trim();
+        const raw = part.slice(idx + 1).trim();
+        if (!key) continue;
+        try {
+            cookies[key] = decodeURIComponent(raw);
+        } catch {
+            cookies[key] = raw;
+        }
+    }
+    return cookies;
+}
+
+function extractToken(request) {
+    if (!request) return null;
+    const header = request.headers?.authorization;
+    if (typeof header === 'string' && header.trim()) {
+        const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
+        if (token.trim()) return token.trim();
+    }
+    const queryToken = request.query?.token;
+    if (typeof queryToken === 'string' && queryToken.trim()) return queryToken.trim();
+    const cookieToken = request.cookies?.dash_auth;
+    if (typeof cookieToken === 'string' && cookieToken.trim()) return cookieToken.trim();
+    return null;
+}
+
 function broadcastWatchlist() {
     const payload = JSON.stringify({
         type: 'watchlist',
@@ -81,49 +135,45 @@ function broadcastWatchlist() {
     }
 }
 
-function authTokenFromHeader(header) {
-    if (!header) return null;
-    const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
-    return token.trim() || null;
-}
+let syncingSubs = false;
+let syncQueued = false;
 
-function extractToken(request) {
-    if (!request) return null;
-    if (request.cookies?.dash_auth) return request.cookies.dash_auth;
-    const authHeader = request.headers?.authorization;
-    if (authHeader) {
-        const parsed = authTokenFromHeader(authHeader);
-        if (parsed) return parsed;
+async function syncBrokerSubscriptions() {
+    if (syncingSubs) {
+        syncQueued = true;
+        return;
     }
-    if (request.query?.token) return request.query.token;
-    if (request.url && request.url.includes('?')) {
-        try {
-            return new URL(request.url, 'http://localhost').searchParams.get('token');
-        } catch {
-            // ignore malformed URL
+    syncingSubs = true;
+    try {
+        const desired = new Map();
+        const add = (ref) => {
+            if (!ref?.token || ref.exchangeType == null) return;
+            desired.set(`${ref.exchangeType}:${ref.token}`, ref);
+        };
+        for (const ref of watchlist.values()) add(ref);
+        for (const subs of clientChartSubscriptions.values()) {
+            for (const key of subs) {
+                const splitAt = key.lastIndexOf(':');
+                const name = splitAt >= 0 ? key.slice(0, splitAt) : key;
+                add(instrumentService.getBySymbol(name));
+            }
+        }
+        for (const sub of streamClient.getSubscriptions()) {
+            const key = `${sub.symbol.exchangeType}:${sub.symbol.token}`;
+            if (!desired.has(key)) await streamClient.removeSubscription(sub.symbol);
+        }
+        for (const ref of desired.values()) {
+            await streamClient.upsertSubscription(ref, 3);
+        }
+    } catch (err) {
+        logError('Subscription sync failed', err);
+    } finally {
+        syncingSubs = false;
+        if (syncQueued) {
+            syncQueued = false;
+            void syncBrokerSubscriptions();
         }
     }
-    if (request.raw?.url && request.raw.url.includes('?')) {
-        try {
-            return new URL(request.raw.url, 'http://localhost').searchParams.get('token');
-        } catch {
-            // ignore malformed URL
-        }
-    }
-    return null;
-}
-
-function parseCookieHeader(cookieHeader) {
-    if (!cookieHeader) return {};
-    return Object.fromEntries(cookieHeader
-        .split(';')
-        .map((part) => part.trim())
-        .filter(Boolean)
-        .map((part) => {
-            const idx = part.indexOf('=');
-            if (idx <= 0) return [part, ''];
-            return [part.slice(0, idx), decodeURIComponent(part.slice(idx + 1))];
-        }));
 }
 
 // Wire Candle Aggregator broadcasts to subscribed chart clients
@@ -162,7 +212,6 @@ candleAggregator.on('candle:final', ({ symbol, interval, candle }) => {
 // Wire Feed Health state transitions
 feedHealthManager.on('state:change', (event) => {
     const state = feedHealthManager.getState();
-    positionGuardService.onFeedStateChange(state);
     const payload = JSON.stringify({
         type: 'feed:status',
         feedState: state
@@ -172,29 +221,6 @@ feedHealthManager.on('state:change', (event) => {
             client.send(payload);
         }
     }
-});
-
-function broadcastRiskEvent(type, data) {
-    const payload = JSON.stringify({ type, ...data });
-    for (const client of wsClients) {
-        if (client.readyState === 1) client.send(payload);
-    }
-}
-
-positionGuardService.on('risk:status', (status) => {
-    broadcastRiskEvent('risk:status', { status });
-});
-
-positionGuardService.on('risk:log', (log) => {
-    broadcastRiskEvent('risk:log', { log });
-});
-
-positionGuardService.on('risk:alert', (alert) => {
-    broadcastRiskEvent('risk:alert', { alert });
-});
-
-positionGuardService.on('risk:universal_exit', (data) => {
-    broadcastRiskEvent('risk:universal_exit', data);
 });
 
 // Broadcast account updates over WebSocket to eliminate REST polling
@@ -207,21 +233,6 @@ accountService.on('snapshot', (snapshot) => {
         if (client.readyState === 1) {
             client.send(payload);
         }
-    }
-});
-
-// Broadcast Cost-to-Cost (C2C) and Stop-Loss auto-exit events
-positionGuardService.on('guard:c2c_activated', (data) => {
-    const payload = JSON.stringify({ type: 'guard:event', event: 'c2c_activated', ...data });
-    for (const client of wsClients) {
-        if (client.readyState === 1) client.send(payload);
-    }
-});
-
-positionGuardService.on('guard:closed', (data) => {
-    const payload = JSON.stringify({ type: 'guard:event', event: 'closed', ...data });
-    for (const client of wsClients) {
-        if (client.readyState === 1) client.send(payload);
     }
 });
 
@@ -275,7 +286,7 @@ function isOriginAllowed(origin) {
     }
     if (/^https?:\/\/localhost(:\d+)?$/i.test(clean)) return true;
     if (/^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(clean)) return true;
-    if (clean === 'https://p001-78zy.vercel.app' || /^https:\/\/[a-z0-9-]+(\.vercel\.app)$/i.test(clean)) {
+    if (clean === 'https://p001-78zy.vercel.app') {
         return true;
     }
     return false;
@@ -324,7 +335,7 @@ async function bootstrap() {
             return;
         }
         const sessionId = extractToken(request);
-        if (!sessionId || !dashboardSessions.has(sessionId)) {
+        if (!sessionId || !hasDashboardSession(sessionId)) {
             return reply.status(401).send({ error: 'Unauthorized' });
         }
     });
@@ -334,20 +345,24 @@ async function bootstrap() {
         instrumentService,
         accountService,
         streamClient,
-        ipoService,
+        brokerRouter,
         optionChainService,
         historicalCandleService,
         candleAggregator,
         feedHealthManager,
-        positionGuardService,
         indicatorSettingsStore,
-        verifyDashboardPassword: (password) => password === env.DASHBOARD_PASSWORD,
+        riskManagementService,
+        verifyDashboardPassword: (password) => {
+            const a = crypto.createHash('sha256').update(String(password)).digest();
+            const b = crypto.createHash('sha256').update(String(env.DASHBOARD_PASSWORD || '')).digest();
+            return crypto.timingSafeEqual(a, b);
+        },
         createDashboardSession: () => {
             const sessionId = crypto.randomUUID();
-            dashboardSessions.add(sessionId);
+            dashboardSessions.set(sessionId, Date.now() + SESSION_TTL_MS);
             return sessionId;
         },
-        hasDashboardSession: (id) => Boolean(id && dashboardSessions.has(id)),
+        hasDashboardSession,
         clearDashboardSession: (id) => {
             dashboardSessions.delete(id);
         },
@@ -368,7 +383,7 @@ async function bootstrap() {
     const wsHandler = (socket, req) => {
         const token = extractToken(req) || parseCookieHeader(req.headers?.cookie)?.dash_auth;
 
-        if (!token || !dashboardSessions.has(token)) {
+        if (!token || !hasDashboardSession(token)) {
             socket.close(1008, 'Unauthorized');
             return;
         }
@@ -379,6 +394,7 @@ async function bootstrap() {
         socket.on('close', () => {
             wsClients.delete(socket);
             clientChartSubscriptions.delete(socket);
+            void syncBrokerSubscriptions();
         });
 
         socket.on('message', (raw) => {
@@ -392,8 +408,7 @@ async function bootstrap() {
             feedState: feedHealthManager.getState(),
             watchlist: Array.from(watchlist.values()),
             ticks: getLatestTickRecord(),
-            accountSnapshot: accountService.getSnapshot(),
-            riskStatus: positionGuardService.getRiskStatus()
+            accountSnapshot: accountService.getSnapshot()
         }));
     };
 
@@ -509,6 +524,7 @@ async function handleClientMessage(socket, raw) {
                     if (!interval || keyInterval === interval) subs.delete(key);
                 }
             }
+            void syncBrokerSubscriptions();
             return;
         }
 
@@ -526,10 +542,15 @@ async function handleClientMessage(socket, raw) {
         if (message.type === 'watchlist:remove') {
             const symbolRef = instrumentService.getBySymbol(message.symbol);
             if (!symbolRef) return;
-            void streamClient.removeSubscription(symbolRef);
             watchlist.delete(symbolRef.symbol);
             latestTicks.delete(symbolRef.symbol);
             broadcastWatchlist();
+            void syncBrokerSubscriptions();
+            return;
+        }
+        if (message.type === 'ping') {
+            if (socket.readyState === 1) socket.send(JSON.stringify({ type: 'pong', serverTime: Date.now() }));
+            return;
         }
     } catch {
         // Ignore malformed client messages
@@ -538,12 +559,10 @@ async function handleClientMessage(socket, raw) {
 
 process.on('uncaughtException', (error) => {
     logError('uncaughtException', { message: error.message, stack: error.stack });
-    streamClient.start();
 });
 
 process.on('unhandledRejection', (reason) => {
     logError('unhandledRejection', reason);
-    streamClient.start();
 });
 
 void bootstrap().catch((error) => {

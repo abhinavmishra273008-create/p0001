@@ -3,6 +3,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
+import { brokerCall } from '../broker/angelRateGate.js';
 
 const candleSchema = z.object({
     exchange: z.string().optional(),
@@ -21,10 +22,7 @@ const orderSchema = z.object({
     productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
     variety: z.enum(['NORMAL', 'AMO']).optional(),
     quantity: z.number().int().positive(),
-    price: z.number().positive().optional(),
-    maxLoss: z.number().positive().optional(),
-    enableC2C: z.boolean().optional(),
-    c2cTriggerPct: z.number().positive().optional()
+    price: z.number().positive().optional()
 });
 
 function authTokenFromHeader(header) {
@@ -32,6 +30,8 @@ function authTokenFromHeader(header) {
     const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
     return token.trim() || null;
 }
+
+const loginFailures = new Map();
 
 export async function registerApiRoutes(app, deps) {
     app.get('/api/health', async () => {
@@ -54,15 +54,24 @@ export async function registerApiRoutes(app, deps) {
 
     app.post('/api/dashboard/login', async (request, reply) => {
         const body = z.object({ password: z.string().min(1) }).parse(request.body);
+        const ip = request.ip || 'unknown';
+        const failures = loginFailures.get(ip) || { count: 0, resetAt: 0 };
+        if (failures.resetAt > Date.now() && failures.count >= 8) {
+            return reply.status(429).send({ error: 'Too many login attempts. Wait and try again.' });
+        }
         if (!deps.verifyDashboardPassword(body.password)) {
+            const count = failures.resetAt > Date.now() ? failures.count + 1 : 1;
+            loginFailures.set(ip, { count, resetAt: Date.now() + 15 * 60 * 1000 });
             return reply.status(401).send({ error: 'Invalid credentials' });
         }
+        loginFailures.delete(ip);
         const sessionId = deps.createDashboardSession();
         reply.setCookie('dash_auth', sessionId, {
             httpOnly: true,
-            sameSite: 'lax',
-            secure: false,
-            path: '/'
+            sameSite: env.NODE_ENV === 'production' ? 'none' : 'lax',
+            secure: env.NODE_ENV === 'production',
+            path: '/',
+            maxAge: 12 * 60 * 60
         });
         return { ok: true, token: sessionId };
     });
@@ -126,6 +135,26 @@ export async function registerApiRoutes(app, deps) {
     });
 
     app.get('/api/account/snapshot', async () => {
+        if (deps.brokerRouter?.isPaperMode?.()) {
+            const paperRes = await deps.brokerRouter.getAccountSummary();
+            const data = paperRes?.data || paperRes || {};
+            const posRes = await deps.brokerRouter.getPositions().catch(() => ({ data: [] }));
+            const positions = Array.isArray(posRes?.data) ? posRes.data : [];
+            const coins = data.coins ?? 10000;
+            return {
+                isPaper: true,
+                currency: 'COINS',
+                coins,
+                margin: {
+                    availableCash: coins,
+                    usedMargin: data.usedMargin ?? 0
+                },
+                dayPnl: data.dayPnl ?? 0,
+                realizedPnl: data.realizedPnl ?? 0,
+                unrealizedPnl: data.unrealizedPnl ?? 0,
+                positions
+            };
+        }
         return deps.accountService.getSnapshot();
     });
 
@@ -176,10 +205,43 @@ export async function registerApiRoutes(app, deps) {
         };
     });
 
-    // IPO Listing API
-    app.get('/api/ipo', async () => {
-        const data = await deps.ipoService.getAll();
-        return { ok: true, data };
+    // Broker Mode & Paper/Real Trading Toggle
+    app.get('/api/broker/mode', async () => {
+        const mode = deps.brokerRouter ? deps.brokerRouter.getMode() : (env.ENABLE_TRADING ? 'LIVE' : 'PAPER');
+        const isPaper = deps.brokerRouter ? deps.brokerRouter.isPaperMode() : (mode === 'PAPER');
+        return { ok: true, mode, isPaper };
+    });
+
+    app.post('/api/broker/mode', async (request, reply) => {
+        const body = z.object({
+            mode: z.enum(['PAPER', 'LIVE']),
+            confirmLive: z.boolean().optional()
+        }).parse(request.body);
+
+        if (!deps.brokerRouter) {
+            return reply.status(503).send({ error: 'Broker router unavailable' });
+        }
+
+        try {
+            const res = await deps.brokerRouter.setMode(body.mode, { confirmLive: Boolean(body.confirmLive) });
+            return { ok: true, mode: res.mode, isPaper: res.mode === 'PAPER' };
+        } catch (err) {
+            return reply.status(400).send({
+                error: err instanceof Error ? err.message : String(err)
+            });
+        }
+    });
+
+    app.get('/api/broker/summary', async () => {
+        if (!deps.brokerRouter) return { ok: true, data: null };
+        const summary = await deps.brokerRouter.getAccountSummary();
+        return { ok: true, data: summary?.data || summary };
+    });
+
+    app.post('/api/broker/reset-paper', async () => {
+        if (!deps.brokerRouter) return { ok: false, error: 'Broker router unavailable' };
+        const res = await deps.brokerRouter.resetPaper(10000);
+        return { ok: true, data: res?.data || res, message: 'Paper balance reset to 🪙 10,000 Coins' };
     });
 
     // Option Chain & F&O APIs
@@ -206,7 +268,7 @@ export async function registerApiRoutes(app, deps) {
         try {
             await deps.sessionManager.getValidSession();
             const sdk = deps.sessionManager.getSdk();
-            const res = await sdk.putCallRatio();
+            const res = await brokerCall('unspecifiedRead', () => sdk.putCallRatio(), { retryable: true, dedupeKey: 'pcr', cacheTtlMs: 60_000 });
             return { ok: true, data: Array.isArray(res?.data) ? res.data : [] };
         } catch {
             return { ok: true, data: [] };
@@ -221,11 +283,16 @@ export async function registerApiRoutes(app, deps) {
         try {
             await deps.sessionManager.getValidSession();
             const sdk = deps.sessionManager.getSdk();
-            const res = await sdk.oIBuildup(query);
+            const res = await brokerCall('unspecifiedRead', () => sdk.oIBuildup(query), { retryable: true, dedupeKey: `buildup:${query.expirytype}:${query.datatype}`, cacheTtlMs: 60_000 });
             return { ok: true, data: Array.isArray(res?.data) ? res.data : [] };
         } catch {
             return { ok: true, data: [] };
         }
+    });
+
+    app.get('/api/options/underlyings', async () => {
+        const underlyings = deps.instrumentService.getOptionUnderlyings();
+        return { ok: true, data: underlyings };
     });
 
     const recentOrderFingerprints = new Map();
@@ -234,22 +301,15 @@ export async function registerApiRoutes(app, deps) {
     app.post('/api/trade/order', async (request, reply) => {
         const body = orderSchema.parse(request.body);
 
-        if (deps.positionGuardService) {
-            const gate = deps.positionGuardService.canPlaceNewOrder();
-            if (!gate.allowed) {
-                return reply.status(403).send({
-                    error: gate.reason,
-                    rule: gate.rule
-                });
-            }
-        }
+        const isPaperMode = deps.brokerRouter
+            ? deps.brokerRouter.isPaperMode()
+            : !env.ENABLE_TRADING;
 
-        const riskSettings = deps.positionGuardService?.getSettings?.();
-        const isPaperMode = Boolean(riskSettings?.paperMode);
-
-        if (!isPaperMode && !env.ENABLE_TRADING) {
-            return reply.status(403).send({
-                error: 'Trading is disabled in server configuration (ENABLE_TRADING=false).'
+        if (deps.riskManagementService && !deps.riskManagementService.canTrade()) {
+            const status = deps.riskManagementService.getStatus();
+            return reply.status(423).send({
+                ok: false,
+                error: `Algo stopped: ${status.haltReason || 'risk halt active'}`
             });
         }
 
@@ -290,27 +350,37 @@ export async function registerApiRoutes(app, deps) {
         const priceStr = body.orderType === 'LIMIT' && body.price ? String(body.price) : '0';
 
         if (isPaperMode) {
-            const paperOrderId = `PAPER-${Date.now()}`;
             const paperEntry = estPrice > 0 ? estPrice : 100;
-            const guard = deps.positionGuardService?.addGuard({
-                symbol: symbolRef.symbol,
-                side: body.side,
-                quantity: body.quantity,
-                entryPrice: paperEntry,
-                productType: body.productType,
-                maxLoss: body.maxLoss,
-                enableC2C: body.enableC2C,
-                c2cTriggerPct: body.c2cTriggerPct,
-                orderId: paperOrderId,
-                paperMode: true,
-                skipBrokerSl: true
-            });
+            let paperOrderId = `PAPER-${Date.now()}`;
+            if (deps.brokerRouter) {
+                const res = await deps.brokerRouter.placeOrder({
+                    tradingsymbol: symbolRef.symbol,
+                    symboltoken: symbolRef.token,
+                    transactiontype: body.side,
+                    exchange: symbolRef.exchange,
+                    ordertype: body.orderType,
+                    producttype: body.productType,
+                    quantity: body.quantity,
+                    price: paperEntry
+                });
+                if (res?.data?.orderid) {
+                    paperOrderId = res.data.orderid;
+                    deps.riskManagementService?.registerEntry({
+                        symbol: symbolRef.symbol,
+                        side: body.side,
+                        quantity: body.quantity,
+                        entryPrice: paperEntry,
+                        exchange: symbolRef.exchange,
+                        token: symbolRef.token,
+                        productType: body.productType
+                    });
+                }
+            }
             return {
                 ok: true,
                 orderId: paperOrderId,
                 paperMode: true,
-                guard,
-                message: `Paper trade simulated at ₹${paperEntry}`
+                message: `Paper trade executed at ₹${paperEntry.toFixed(2)}`
             };
         }
 
@@ -343,11 +413,17 @@ export async function registerApiRoutes(app, deps) {
         await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
         try {
-            await deps.sessionManager.getValidSession();
-            const sdk = deps.sessionManager.getSdk();
-            logInfo('Placing live order with SmartAPI', { symbol: symbolRef.symbol, side: body.side, quantity: body.quantity });
+            logInfo('Placing live order with BrokerRouter', { symbol: symbolRef.symbol, side: body.side, quantity: body.quantity });
 
-            const response = await sdk.placeOrder(orderParams);
+            let response;
+            if (deps.brokerRouter) {
+                response = await deps.brokerRouter.placeOrder(orderParams);
+            } else {
+                await deps.sessionManager.getValidSession();
+                const sdk = deps.sessionManager.getSdk();
+                response = await brokerCall('orderMutations', () => sdk.placeOrder(orderParams), { retryable: false });
+            }
+
             auditEntry.response = response;
             auditEntry.status = (response && (response.status === true || response.status === 'success' || response.data?.orderid))
                 ? 'SUBMITTED'
@@ -357,29 +433,20 @@ export async function registerApiRoutes(app, deps) {
             if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
                 cachedOrderBook.updatedAt = 0; // Invalidate cache so next fetch gets fresh book immediately
                 const orderId = response.data?.orderid || response.data?.uniqueorderid || 'ORDER_PLACED';
-
-                // Automatically register Risk Guard (saved Risk Settings + optional ticket overrides)
-                let guard = null;
-                if (deps.positionGuardService) {
-                    guard = deps.positionGuardService.addGuard({
-                        symbol: symbolRef.symbol,
-                        side: body.side,
-                        quantity: body.quantity,
-                        entryPrice: estPrice,
-                        productType: body.productType,
-                        maxLoss: body.maxLoss,
-                        enableC2C: body.enableC2C,
-                        c2cTriggerPct: body.c2cTriggerPct,
-                        orderId,
-                        skipBrokerSl: variety === 'AMO'
-                    });
-                }
+                deps.riskManagementService?.registerEntry({
+                    symbol: symbolRef.symbol,
+                    side: body.side,
+                    quantity: body.quantity,
+                    entryPrice: estPrice,
+                    exchange: symbolRef.exchange,
+                    token: symbolRef.token,
+                    productType: body.productType
+                });
 
                 return {
                     ok: true,
                     orderId,
                     data: response.data,
-                    guard,
                     message: response.message || 'Order placed successfully'
                 };
             } else {
@@ -394,26 +461,6 @@ export async function registerApiRoutes(app, deps) {
             auditEntry.error = error instanceof Error ? error.message : String(error);
             await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
-            // Attempt reconciliation via Order Book without blind retry
-            try {
-                const book = await deps.sessionManager.getSdk().getOrderBook();
-                const matched = Array.isArray(book?.data)
-                    ? book.data.find(o => o.tradingsymbol === symbolRef.symbol && o.transactiontype === body.side && String(o.quantity) === String(body.quantity))
-                    : null;
-
-                if (matched) {
-                    logInfo('Order confirmed from order book after network timeout', { orderId: matched.orderid });
-                    return {
-                        ok: true,
-                        orderId: matched.orderid,
-                        reconciled: true,
-                        message: 'Order verified in order book after timeout'
-                    };
-                }
-            } catch {
-                // Ignore secondary order book query failure
-            }
-
             return reply.status(504).send({
                 error: 'Order request timed out. Please check Order History before retrying to prevent duplicate execution.',
                 ambiguous: true
@@ -425,15 +472,25 @@ export async function registerApiRoutes(app, deps) {
 
     // Order Book & Trade Book (cached 15s to protect broker rate limit)
     app.get('/api/trade/orders', async (request) => {
+        const isPaper = deps.brokerRouter ? deps.brokerRouter.isPaperMode() : false;
+        if (isPaper && deps.brokerRouter) {
+            const book = await deps.brokerRouter.getOrderBook();
+            return { ok: true, data: book.data || [] };
+        }
         const now = Date.now();
         const force = request.query?.refresh === 'true';
         if (!force && (now - cachedOrderBook.updatedAt < 15_000)) {
             return { ok: true, data: cachedOrderBook.data, cached: true };
         }
         try {
-            await deps.sessionManager.getValidSession();
-            const sdk = deps.sessionManager.getSdk();
-            const book = await sdk.getOrderBook();
+            let book;
+            if (deps.brokerRouter) {
+                book = await deps.brokerRouter.getOrderBook();
+            } else {
+                await deps.sessionManager.getValidSession();
+                const sdk = deps.sessionManager.getSdk();
+                book = await brokerCall('getOrderBook', () => sdk.getOrderBook(), { retryable: true, dedupeKey: 'orderbook', cacheTtlMs: 5_000 });
+            }
             if (Array.isArray(book?.data)) {
                 cachedOrderBook = { data: book.data, updatedAt: now };
             }
@@ -444,127 +501,24 @@ export async function registerApiRoutes(app, deps) {
     });
 
     app.get('/api/trade/trades', async () => {
+        const isPaper = deps.brokerRouter ? deps.brokerRouter.isPaperMode() : false;
+        if (isPaper && deps.brokerRouter) {
+            const trades = await deps.brokerRouter.getTradeBook();
+            return { ok: true, data: trades.data || [] };
+        }
         try {
-            await deps.sessionManager.getValidSession();
-            const sdk = deps.sessionManager.getSdk();
-            const trades = await sdk.getTradeBook();
+            let trades;
+            if (deps.brokerRouter) {
+                trades = await deps.brokerRouter.getTradeBook();
+            } else {
+                await deps.sessionManager.getValidSession();
+                const sdk = deps.sessionManager.getSdk();
+                trades = await brokerCall('getTradeBook', () => sdk.getTradeBook(), { retryable: true, dedupeKey: 'tradebook', cacheTtlMs: 5_000 });
+            }
             return { ok: true, data: Array.isArray(trades?.data) ? trades.data : [] };
         } catch (err) {
             return { ok: true, data: [] };
         }
-    });
-
-    // Position Guard & Risk Management APIs (Stop Loss & Cost-to-Cost)
-    app.get('/api/trade/guards', async () => {
-        if (!deps.positionGuardService) return { ok: true, data: { active: [], history: [] } };
-        return { ok: true, data: deps.positionGuardService.getAll() };
-    });
-
-    app.post('/api/trade/guards/:id/c2c', async (request, reply) => {
-        const params = z.object({ id: z.string().min(1) }).parse(request.params);
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Position Guard service unavailable' });
-        const guard = deps.positionGuardService.moveToCostToCost(params.id);
-        if (!guard) return reply.status(404).send({ error: 'Guard not found or already closed' });
-        return { ok: true, data: guard, message: 'Stop Loss moved to Cost-to-Cost (entry price)' };
-    });
-
-    app.delete('/api/trade/guards/:id', async (request, reply) => {
-        const params = z.object({ id: z.string().min(1) }).parse(request.params);
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Position Guard service unavailable' });
-        const ok = deps.positionGuardService.cancelGuard(params.id);
-        return { ok };
-    });
-
-    // Risk Management Configuration, Live Status, Logs & Simulation APIs
-    const riskSettingsSchema = z.object({
-        strategyId: z.string().trim().min(1).optional(),
-        paperMode: z.boolean().optional(),
-        slEnabled: z.boolean(),
-        slMode: z.enum(['POINTS', 'PERCENT']),
-        slValue: z.number().positive(),
-        ctcEnabled: z.boolean(),
-        ctcTriggerPoints: z.number().positive(),
-        ctcBufferPoints: z.number().min(0),
-        profitLockEnabled: z.boolean(),
-        profitLockTrigger: z.number().positive(),
-        profitLockAmount: z.number().positive(),
-        profitLockTrailing: z.boolean(),
-        universalExitEnabled: z.boolean(),
-        maxDailyLoss: z.number().positive(),
-        maxDailyProfitEnabled: z.boolean(),
-        maxDailyProfit: z.number().positive(),
-        consecutiveSlEnabled: z.boolean(),
-        maxConsecutiveSlHits: z.number().int().positive(),
-        consecutiveSlResetRule: z.enum(['NON_LOSS', 'STRICT_PROFIT', 'NEXT_DAY_ONLY'])
-    });
-
-    app.get('/api/risk/status', async (request, reply) => {
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
-        return { ok: true, data: deps.positionGuardService.getRiskStatus() };
-    });
-
-    app.get('/api/risk/settings', async (request, reply) => {
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
-        return { ok: true, data: deps.positionGuardService.getSettings() };
-    });
-
-    app.put('/api/risk/settings', async (request, reply) => {
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
-        const parsed = riskSettingsSchema.safeParse(request.body);
-        if (!parsed.success) {
-            return reply.status(400).send({
-                error: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
-            });
-        }
-        const saved = deps.positionGuardService.updateSettings(parsed.data);
-        return { ok: true, data: saved };
-    });
-
-    app.get('/api/risk/logs', async (request, reply) => {
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
-        return { ok: true, data: deps.positionGuardService.getLogs(100) };
-    });
-
-    app.post('/api/risk/override', async (request, reply) => {
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
-        const body = z.object({ confirm: z.literal(true), reason: z.string().optional() }).parse(request.body);
-        const state = deps.positionGuardService.overrideStop(body);
-        return { ok: true, data: state };
-    });
-
-    app.post('/api/risk/paper-trade', async (request, reply) => {
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
-        const gate = deps.positionGuardService.canPlaceNewOrder();
-        if (!gate.allowed) {
-            return reply.status(403).send({ error: gate.reason, rule: gate.rule });
-        }
-        const body = z.object({
-            symbol: z.string().trim().min(1),
-            side: z.enum(['BUY', 'SELL']),
-            quantity: z.number().int().positive(),
-            entryPrice: z.number().positive()
-        }).parse(request.body);
-
-        const guard = deps.positionGuardService.addGuard({
-            symbol: body.symbol.toUpperCase(),
-            side: body.side,
-            quantity: body.quantity,
-            entryPrice: body.entryPrice,
-            orderId: `PAPER-${Date.now()}`,
-            paperMode: true,
-            skipBrokerSl: true
-        });
-        return { ok: true, data: guard };
-    });
-
-    app.post('/api/risk/simulate-tick', async (request, reply) => {
-        if (!deps.positionGuardService) return reply.status(503).send({ error: 'Risk service unavailable' });
-        const body = z.object({
-            symbol: z.string().trim().min(1),
-            ltp: z.number().positive()
-        }).parse(request.body);
-        await deps.positionGuardService.onTick(body.symbol.toUpperCase(), { ltp: body.ltp });
-        return { ok: true, data: deps.positionGuardService.getRiskStatus() };
     });
 
     // Indicator Settings, Presets & Audit Log APIs
@@ -658,6 +612,16 @@ export async function registerApiRoutes(app, deps) {
         const userId = String(request.query?.userId || 'default');
         const strategyId = String(request.query?.strategyId || 'default');
         return { ok: true, data: deps.indicatorSettingsStore.getLogs(userId, strategyId) };
+    });
+
+    // Risk-management status and day reset APIs
+    app.get('/api/risk/status', async () => deps.riskManagementService
+        ? deps.riskManagementService.getStatus()
+        : { ok: false, error: 'Risk management unavailable' });
+
+    app.post('/api/risk/reset-day', async () => {
+        if (deps.riskManagementService) deps.riskManagementService.resetDayIfNeeded();
+        return deps.riskManagementService?.getStatus() || { ok: false, error: 'Risk management unavailable' };
     });
 }
 

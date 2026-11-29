@@ -1,31 +1,114 @@
 /**
- * Stage 1 PaperBroker implementing the unified broker adapter interface.
+ * PaperBroker implementing the unified broker adapter interface.
+ * Simulates orders, positions, and virtual P&L.
  * Never imports or calls Angel One SmartAPI SDK.
  */
 export class PaperBroker {
     orders = [];
     trades = [];
     positions = [];
-    startingBalance = 1_000_000;
+    startingBalance = 10000;
+    virtualBalance = 10000;
+    realizedPnl = 0;
+
+    async reset(startingBalance = 10000) {
+        this.orders = [];
+        this.trades = [];
+        this.positions = [];
+        this.startingBalance = startingBalance;
+        this.virtualBalance = startingBalance;
+        this.realizedPnl = 0;
+        return this.getAccountSummary();
+    }
 
     async placeOrder(params) {
         const orderid = `PAPER-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const ordertype = params.ordertype ? String(params.ordertype).toUpperCase() : 'LIMIT';
+        const side = String(params.transactiontype || 'BUY').toUpperCase();
+        const qty = Number(params.quantity || 0);
+        const price = Number(params.price || 0) || (ordertype === 'MARKET' ? 100 : 0);
+        const isMarket = ordertype === 'MARKET';
+
         const order = {
             orderid,
             tradingsymbol: params.tradingsymbol,
             symboltoken: params.symboltoken,
-            transactiontype: params.transactiontype,
-            exchange: params.exchange,
-            ordertype: params.ordertype,
-            producttype: params.producttype,
-            quantity: Number(params.quantity || 0),
-            price: Number(params.price || 0),
+            transactiontype: side,
+            exchange: params.exchange || 'NSE',
+            ordertype,
+            producttype: params.producttype || 'INTRADAY',
+            quantity: qty,
+            price,
             triggerprice: Number(params.triggerprice || 0),
-            status: 'pending',
+            status: isMarket ? 'complete' : 'trigger pending',
             createdAt: Date.now()
         };
         this.orders.unshift(order);
+
+        if (isMarket) {
+            this.executeFill(order, price);
+        }
+
         return { status: true, data: { orderid }, message: 'Paper order accepted' };
+    }
+
+    executeFill(order, fillPrice) {
+        const tradeid = `TR-${order.orderid}`;
+        const fillValue = fillPrice * order.quantity;
+        const trade = {
+            tradeid,
+            orderid: order.orderid,
+            tradingsymbol: order.tradingsymbol,
+            symboltoken: order.symboltoken,
+            transactiontype: order.transactiontype,
+            exchange: order.exchange,
+            producttype: order.producttype,
+            price: fillPrice,
+            quantity: order.quantity,
+            tradevalue: fillValue,
+            filltime: Date.now()
+        };
+        this.trades.unshift(trade);
+
+        // Update positions
+        let pos = this.positions.find((p) => p.tradingsymbol === order.tradingsymbol && p.producttype === order.producttype);
+        if (!pos) {
+            const netqty = order.transactiontype === 'BUY' ? order.quantity : -order.quantity;
+            pos = {
+                tradingsymbol: order.tradingsymbol,
+                symboltoken: order.symboltoken,
+                exchange: order.exchange,
+                producttype: order.producttype,
+                netqty,
+                quantity: Math.abs(netqty),
+                buyavgprice: order.transactiontype === 'BUY' ? fillPrice : 0,
+                sellavgprice: order.transactiontype === 'SELL' ? fillPrice : 0,
+                ltp: fillPrice,
+                pnl: 0,
+                realizedPnl: 0
+            };
+            this.positions.push(pos);
+        } else {
+            const currentNet = Number(pos.netqty || 0);
+            const orderDelta = order.transactiontype === 'BUY' ? order.quantity : -order.quantity;
+            const nextNet = currentNet + orderDelta;
+
+            // If reducing/closing position, calculate realized P&L
+            if ((currentNet > 0 && orderDelta < 0) || (currentNet < 0 && orderDelta > 0)) {
+                const closedQty = Math.min(Math.abs(currentNet), Math.abs(orderDelta));
+                const entryPrice = currentNet > 0 ? pos.buyavgprice : pos.sellavgprice;
+                const pnl = currentNet > 0 ? (fillPrice - entryPrice) * closedQty : (entryPrice - fillPrice) * closedQty;
+                this.realizedPnl += pnl;
+                pos.realizedPnl = (pos.realizedPnl || 0) + pnl;
+            }
+
+            pos.netqty = nextNet;
+            pos.quantity = Math.abs(nextNet);
+            if (nextNet === 0) {
+                // Closed position
+                this.positions = this.positions.filter((p) => p !== pos);
+            }
+        }
     }
 
     async modifyOrder(params) {
@@ -61,18 +144,47 @@ export class PaperBroker {
     }
 
     async getAccountSummary() {
+        let unrealizedPnl = 0;
+        for (const p of this.positions) {
+            const net = Number(p.netqty || 0);
+            if (net > 0) {
+                unrealizedPnl += ((p.ltp || p.buyavgprice) - p.buyavgprice) * net;
+            } else if (net < 0) {
+                unrealizedPnl += (p.sellavgprice - (p.ltp || p.sellavgprice)) * Math.abs(net);
+            }
+        }
+        const totalPnl = this.realizedPnl + unrealizedPnl;
+        const currentBalance = this.virtualBalance + this.realizedPnl;
+
         return {
             status: true,
             data: {
-                balance: this.startingBalance,
+                currency: 'COINS',
+                isPaper: true,
+                coins: Math.round(currentBalance * 100) / 100,
+                startingCoins: this.startingBalance,
+                balance: Math.round(currentBalance * 100) / 100,
                 usedMargin: 0,
-                availableFunds: this.startingBalance,
-                realizedPnl: 0,
-                unrealizedPnl: 0,
-                dayPnl: 0,
-                totalPnl: 0,
+                availableFunds: Math.round(currentBalance * 100) / 100,
+                realizedPnl: Math.round(this.realizedPnl * 100) / 100,
+                unrealizedPnl: Math.round(unrealizedPnl * 100) / 100,
+                dayPnl: Math.round(totalPnl * 100) / 100,
+                totalPnl: Math.round(totalPnl * 100) / 100,
                 chargesPaid: 0
             }
         };
+    }
+
+    updateLtp(symbol, ltp) {
+        const price = Number(ltp);
+        if (!Number.isFinite(price) || price <= 0) return;
+        const position = this.positions.find((p) => p.tradingsymbol === String(symbol).toUpperCase());
+        if (position) {
+            position.ltp = price;
+            const net = Number(position.netqty || 0);
+            position.pnl = net > 0
+                ? (price - Number(position.buyavgprice || 0)) * net
+                : (Number(position.sellavgprice || 0) - price) * Math.abs(net);
+        }
     }
 }

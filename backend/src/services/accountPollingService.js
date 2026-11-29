@@ -1,8 +1,5 @@
 import { EventEmitter } from 'node:events';
-
-function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
+import { brokerCall } from '../broker/angelRateGate.js';
 
 export class AccountPollingService extends EventEmitter {
     sessionManager;
@@ -60,14 +57,12 @@ export class AccountPollingService extends EventEmitter {
 
             // Stagger broker REST API calls sequentially with a 1-second delay
             // Angel One restricts account/order endpoints to 1 request/second.
-            // Parallel Promise.allSettled bursts immediately trigger 429 Rate Limit.
-            const positions = await sdk.getPosition().catch(() => null);
-            await sleep(1000);
-
-            const holdings = await sdk.getHolding().catch(() => null);
-            await sleep(1000);
-
-            const rms = await sdk.getRMS().catch(() => null);
+            // Parallel Promise.allSettled bursts immediately trigger 403 Rate Limit.
+            // getPosition and getHolding are documented at 1/sec, getRMS at 2/sec.
+            // Excess calls return 403. Spacing is owned by angelRateGate, not by a local sleep.
+            const positions = await brokerCall('getPosition', () => sdk.getPosition(), { retryable: true, dedupeKey: 'account:positions', cacheTtlMs: 5_000 }).catch(() => null);
+            const holdings = await brokerCall('getHolding', () => sdk.getHolding(), { retryable: true, dedupeKey: 'account:holdings', cacheTtlMs: 5_000 }).catch(() => null);
+            const rms = await brokerCall('getRMS', () => sdk.getRMS(), { retryable: true, dedupeKey: 'account:rms', cacheTtlMs: 5_000 }).catch(() => null);
 
             const posValue = positions && positions.status !== false ? positions : this.snapshot.positions;
             const holdingsValue = holdings && holdings.status !== false ? holdings : this.snapshot.holdings;

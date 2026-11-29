@@ -1,13 +1,6 @@
 import { parseExpiryTimestamp } from './instrumentMasterService.js';
 import { logError, logInfo } from '../logger.js';
-
-const SPOT_DEFAULTS = {
-    NIFTY: 24200,
-    BANKNIFTY: 51800,
-    FINNIFTY: 23600,
-    MIDCPNIFTY: 12400,
-    SENSEX: 79500
-};
+import { brokerCall } from '../broker/angelRateGate.js';
 
 function normalCdf(x) {
     const a1 = 0.254829592, a2 = -0.284496736, a3 = 1.421413741, a4 = -1.453152027, a5 = 1.061405429;
@@ -95,9 +88,15 @@ export class OptionChainService {
             }
         }
 
-        const settled = await Promise.allSettled(
-            batches.map((exchangeTokens) => sdk.marketData({ mode: 'FULL', exchangeTokens }))
-        );
+        const settled = [];
+        for (const exchangeTokens of batches) {
+            try {
+                const value = await brokerCall('quote', () => sdk.marketData({ mode: 'FULL', exchangeTokens }), { retryable: true });
+                settled.push({ status: 'fulfilled', value });
+            } catch (reason) {
+                settled.push({ status: 'rejected', reason });
+            }
+        }
 
         for (const entry of settled) {
             if (entry.status !== 'fulfilled') continue;
@@ -171,8 +170,16 @@ export class OptionChainService {
         } else if (sdk) {
             try {
                 const [greeksRes, pcrRes] = await Promise.allSettled([
-                    sdk.optionGreek({ name: targetUnderlying, expirydate: selectedExpiry }),
-                    sdk.putCallRatio()
+                    brokerCall('optionGreek', () => sdk.optionGreek({ name: targetUnderlying, expirydate: selectedExpiry }), {
+                        retryable: true,
+                        dedupeKey: `greek:${cacheKey}`,
+                        cacheTtlMs: 60_000
+                    }),
+                    brokerCall('unspecifiedRead', () => sdk.putCallRatio(), {
+                        retryable: true,
+                        dedupeKey: 'pcr',
+                        cacheTtlMs: 60_000
+                    })
                 ]);
 
                 if (greeksRes.status === 'fulfilled' && Array.isArray(greeksRes.value?.data)) {
@@ -233,10 +240,11 @@ export class OptionChainService {
 
         if (!spotPrice) {
             const uniqueStrikes = Array.from(new Set(rawOptions.map((o) => o.strike).filter(Number.isFinite))).sort((a, b) => a - b);
-            spotPrice = SPOT_DEFAULTS[targetUnderlying] || uniqueStrikes[Math.floor(uniqueStrikes.length / 2)] || 0;
+            spotPrice = uniqueStrikes[Math.floor(uniqueStrikes.length / 2)] || 0;
+            if (spotPrice > 0) spotSource = 'estimated';
         }
 
-        // Group raw options by strike to determine ATM and visible slice before quoting
+        // Group all available raw options by strike. Only live quote availability limits individual contract values.
         const rawStrikeMap = new Map();
         for (const opt of rawOptions) {
             const strike = opt.strike;
@@ -259,12 +267,9 @@ export class OptionChainService {
             }
         }
 
-        const atmIndex = sortedRawStrikes.findIndex((x) => x.strikePrice === atmStrike);
-        const startIndex = Math.max(0, atmIndex - strikeRange);
-        const endIndex = Math.min(sortedRawStrikes.length, atmIndex + strikeRange + 1);
-        const visibleRawStrikes = sortedRawStrikes.slice(startIndex, endIndex);
+        const visibleRawStrikes = sortedRawStrikes;
 
-        // Fetch live FULL marketData quotes for visible contracts if quote cache is stale
+        // Fetch live FULL marketData quotes for every contract that is not already in WebSocket ticks.
         if (!quoteMap && sdk) {
             const toQuote = [];
             if (spotRef) toQuote.push(spotRef);

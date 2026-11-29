@@ -1,0 +1,203 @@
+/**
+ * Single broker REST gate.
+ *
+ * Angel's RateLimit page says excess calls fail with 403, not 429.
+ * The prose only defines a per-second cap. The table also publishes two
+ * unlabeled extra numbers. Those are enforced here as per-minute, per-hour,
+ * and per-day ceilings so neither reading of the extra columns can be exceeded.
+ * Caps are strictly inside the published numbers.
+ */
+
+const SECOND = 1_000;
+const MINUTE = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+
+export const BROKER_LIMITS = {
+    login: { perSecond: 1, perMinute: 1, perHour: 8, perDay: 20 },
+    generateTokens: { perSecond: 1, perMinute: 20, perHour: 100, perDay: 200 },
+    getProfile: { perSecond: 2, perMinute: 30, perHour: 200, perDay: 400 },
+    getRMS: { perSecond: 1, perMinute: 30, perHour: 400, perDay: 800 },
+    getPosition: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
+    getHolding: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
+    getOrderBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
+    getTradeBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
+    getCandleData: { perSecond: 1, perMinute: 30, perHour: 1500, perDay: 1500 },
+    optionGreek: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
+    quote: { perSecond: 8, perMinute: 400, perHour: 4000, perDay: 4000 },
+    orderMutations: { perSecond: 7, perMinute: 400, perHour: 800, perDay: 800 },
+    unspecifiedRead: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 }
+};
+
+function countSince(stamps, now, windowMs) {
+    let count = 0;
+    for (let i = stamps.length - 1; i >= 0; i -= 1) {
+        if (now - stamps[i] >= windowMs) break;
+        count += 1;
+    }
+    return count;
+}
+
+export function isBrokerRateLimit(error) {
+    if (!error) return false;
+    if (error.rateLimited) return true;
+    const status = error.status || error.statusCode || error.response?.status;
+    if (status === 403 || status === 429) return true;
+    const message = String(error.message || '');
+    return /rate|access denied/i.test(message);
+}
+
+export function retryDelayMs(error, attempt) {
+    const header = error?.retryAfter ?? error?.response?.headers?.['retry-after'];
+    const parsed = Number(header);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+        return Math.min(60_000, parsed > 1000 ? parsed : parsed * 1000);
+    }
+    return Math.min(60_000, 1_000 * (2 ** attempt));
+}
+
+export class AngelRateGate {
+    constructor({ now = () => Date.now(), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+        this.now = now;
+        this.sleep = sleep;
+        this.history = new Map();
+        this.pausedUntil = new Map();
+        this.queue = [];
+        this.pumping = false;
+        this.inflight = new Map();
+        this.cache = new Map();
+    }
+
+    delayFor(bucket, now = this.now()) {
+        const limits = BROKER_LIMITS[bucket] || BROKER_LIMITS.unspecifiedRead;
+        const paused = this.pausedUntil.get(bucket) || 0;
+        if (paused > now) return paused - now;
+        const stamps = this.history.get(bucket) || [];
+        const checks = [
+            [limits.perSecond, SECOND],
+            [limits.perMinute, MINUTE],
+            [limits.perHour, HOUR],
+            [limits.perDay, DAY]
+        ];
+        for (const [max, windowMs] of checks) {
+            if (countSince(stamps, now, windowMs) < max) continue;
+            const oldest = stamps[stamps.length - countSince(stamps, now, windowMs)];
+            return Math.max(50, oldest + windowMs - now + 50);
+        }
+        const last = stamps[stamps.length - 1];
+        if (limits.perSecond <= 1 && last !== undefined && now - last < 1_100) {
+            return 1_100 - (now - last);
+        }
+        return 0;
+    }
+
+    mark(bucket, now = this.now()) {
+        const stamps = this.history.get(bucket) || [];
+        const kept = stamps.filter((stamp) => now - stamp < DAY);
+        kept.push(now);
+        this.history.set(bucket, kept);
+    }
+
+    pause(bucket, until) {
+        const current = this.pausedUntil.get(bucket) || 0;
+        this.pausedUntil.set(bucket, Math.max(current, until));
+    }
+
+    schedule({ bucket, run, dedupeKey = null, cacheTtlMs = 0, retryable = false }) {
+        if (!bucket || typeof run !== 'function') {
+            return Promise.reject(new Error('broker schedule requires bucket and run'));
+        }
+        if (dedupeKey) {
+            const cached = this.cache.get(dedupeKey);
+            if (cached && this.now() - cached.at < cached.ttl) return Promise.resolve(cached.value);
+            const pending = this.inflight.get(dedupeKey);
+            if (pending) return pending;
+        }
+
+        let settle;
+        const promise = new Promise((resolve, reject) => {
+            settle = { resolve, reject };
+        });
+        if (dedupeKey) this.inflight.set(dedupeKey, promise);
+        this.queue.push({
+            bucket,
+            run,
+            dedupeKey,
+            cacheTtlMs,
+            retryable,
+            attempt: 0,
+            notBefore: 0,
+            ...settle
+        });
+        void this.pump();
+        return promise.finally(() => {
+            if (dedupeKey && this.inflight.get(dedupeKey) === promise) this.inflight.delete(dedupeKey);
+        });
+    }
+
+    async pump() {
+        if (this.pumping) return;
+        this.pumping = true;
+        try {
+            while (this.queue.length > 0) {
+                const now = this.now();
+                let readyIndex = -1;
+                let wait = 250;
+                for (let i = 0; i < this.queue.length; i += 1) {
+                    const item = this.queue[i];
+                    const notBeforeDelay = Math.max(0, (item.notBefore || 0) - now);
+                    const bucketDelay = this.delayFor(item.bucket, now);
+                    const delay = Math.max(notBeforeDelay, bucketDelay);
+                    if (delay === 0) {
+                        readyIndex = i;
+                        break;
+                    }
+                    wait = Math.min(wait, delay);
+                }
+                if (readyIndex === -1) {
+                    await this.sleep(wait);
+                    continue;
+                }
+                const item = this.queue.splice(readyIndex, 1)[0];
+                this.mark(item.bucket, this.now());
+                void this.finish(item);
+            }
+        } finally {
+            this.pumping = false;
+            if (this.queue.length > 0) void this.pump();
+        }
+    }
+
+    async finish(item) {
+        try {
+            const value = await item.run();
+            if (item.dedupeKey && item.cacheTtlMs > 0) {
+                this.cache.set(item.dedupeKey, { at: this.now(), ttl: item.cacheTtlMs, value });
+            }
+            item.resolve(value);
+        } catch (error) {
+            if (item.retryable && item.attempt < 2 && isBrokerRateLimit(error)) {
+                item.attempt += 1;
+                const delay = retryDelayMs(error, item.attempt);
+                item.notBefore = this.now() + delay;
+                this.pause(item.bucket, item.notBefore);
+                this.queue.push(item);
+                void this.pump();
+                return;
+            }
+            item.reject(error);
+        }
+    }
+}
+
+export const angelRateGate = new AngelRateGate();
+
+export function brokerCall(bucket, run, options = {}) {
+    return angelRateGate.schedule({
+        bucket,
+        run,
+        dedupeKey: options.dedupeKey || null,
+        cacheTtlMs: options.cacheTtlMs || 0,
+        retryable: Boolean(options.retryable)
+    });
+}

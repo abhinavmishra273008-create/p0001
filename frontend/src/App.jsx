@@ -7,16 +7,14 @@ import { SymbolDetail } from './components/SymbolDetail';
 import { AccountPanel } from './components/AccountPanel';
 import { CandleChart } from './components/CandleChart';
 import { TradingPanel } from './components/TradingPanel';
-import { IpoPanel } from './components/IpoPanel';
 import { OptionChain } from './components/OptionChain';
-import { RiskManagementPanel } from './components/RiskManagementPanel';
 
 function App() {
     const [password, setPassword] = useState('');
     const [authenticated, setAuthenticated] = useState(false);
     const [authResolved, setAuthResolved] = useState(false);
     const [error, setError] = useState(null);
-    const [activeNav, setActiveNav] = useState(() => localStorage.getItem('activeNav') || 'terminal'); // 'terminal' | 'portfolio' | 'orders' | 'ipos'
+    const [activeNav, setActiveNav] = useState(() => localStorage.getItem('activeNav') || 'terminal'); // 'terminal' | 'portfolio' | 'orders'
     const [selectedSymbol, setSelectedSymbol] = useState(null);
     const [accountSnapshot, setAccountSnapshot] = useState(null);
     const [candles, setCandles] = useState([]);
@@ -24,6 +22,9 @@ function App() {
     const [liveCandle, setLiveCandle] = useState(null);
     const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
     const [marketHours, setMarketHours] = useState(null);
+    const [brokerMode, setBrokerMode] = useState('PAPER');
+    const [showLiveConfirmModal, setShowLiveConfirmModal] = useState(false);
+    const [modeError, setModeError] = useState(null);
 
     const {
         connectionState,
@@ -31,10 +32,6 @@ function App() {
         watchlist,
         ticks,
         accountSnapshot: socketSnapshot,
-        riskStatus,
-        riskLogs,
-        riskAlert,
-        clearRiskAlert,
         send,
         subscribeChart,
         unsubscribeChart,
@@ -90,10 +87,63 @@ function App() {
         }
     };
 
+    // Fetch initial Broker Mode
+    const fetchBrokerMode = async () => {
+        try {
+            const res = await apiGet('/api/broker/mode');
+            if (res.ok && res.mode) {
+                setBrokerMode(res.mode);
+            }
+        } catch {
+            // silent fail
+        }
+    };
+
     useEffect(() => {
         if (!authenticated) return;
         void fetchAccount();
+        void fetchBrokerMode();
     }, [authenticated]);
+
+    const handleToggleMode = async (targetMode) => {
+        setModeError(null);
+        if (targetMode === 'LIVE') {
+            setShowLiveConfirmModal(true);
+            return;
+        }
+        try {
+            const res = await apiPost('/api/broker/mode', { mode: 'PAPER' });
+            if (res.ok) {
+                setBrokerMode('PAPER');
+                void fetchAccount();
+            }
+        } catch (err) {
+            setModeError(err instanceof Error ? err.message : 'Failed to switch to Paper mode');
+        }
+    };
+
+    const confirmSwitchToLive = async () => {
+        setModeError(null);
+        try {
+            const res = await apiPost('/api/broker/mode', { mode: 'LIVE', confirmLive: true });
+            if (res.ok) {
+                setBrokerMode('LIVE');
+                setShowLiveConfirmModal(false);
+                void fetchAccount();
+            }
+        } catch (err) {
+            setModeError(err instanceof Error ? err.message : 'Failed to switch to Real Trading');
+        }
+    };
+
+    const handleResetPaperCoins = async () => {
+        try {
+            await apiPost('/api/broker/reset-paper', {});
+            void fetchAccount();
+        } catch {
+            // silent fail
+        }
+    };
 
     // Market status polling
     useEffect(() => {
@@ -263,7 +313,7 @@ function App() {
                         <h1 className="text-xl font-bold text-slate-100">Angel One Live Workstation</h1>
                     </div>
                     <p className="text-xs text-slate-400">
-                        Enter your dashboard password to access live trading, real-time wallet & P&L, and IPOs.
+                        Enter your dashboard password to access live trading, real-time wallet & P&L.
                     </p>
                     <form
                         className="mt-5 space-y-3"
@@ -319,19 +369,51 @@ function App() {
                     </div>
                 </div>
 
-                {/* Right quick badges: Wallet, P&L, Market & Stream Status */}
+                {/* Right quick badges: Mode Toggle, Wallet, P&L, Market & Stream Status */}
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs">
+                    {/* Mode Toggle Switch: Paper vs Real */}
+                    <div className="flex items-center rounded-lg bg-slate-900 border border-slate-800 p-0.5">
+                        <button
+                            type="button"
+                            onClick={() => handleToggleMode('PAPER')}
+                            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+                                brokerMode === 'PAPER'
+                                    ? 'bg-amber-500 text-slate-950 shadow-md shadow-amber-500/20'
+                                    : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                        >
+                            <span>📝 Paper</span>
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => handleToggleMode('LIVE')}
+                            className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-md transition-all ${
+                                brokerMode === 'LIVE'
+                                    ? 'bg-emerald-500 text-slate-950 shadow-md shadow-emerald-500/20'
+                                    : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                        >
+                            <span>🟢 Real</span>
+                        </button>
+                    </div>
+
                     <div className="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1">
-                        <span className="text-[10px] text-slate-400 block leading-tight">Cash Balance</span>
-                        <strong className="text-emerald-400 text-xs">
-                            ₹{availableCash.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        <span className="text-[10px] text-slate-400 block leading-tight">
+                            {brokerMode === 'PAPER' ? '🪙 Virtual Coins' : 'Cash Balance'}
+                        </span>
+                        <strong className={`text-xs ${brokerMode === 'PAPER' ? 'text-amber-300 font-mono' : 'text-emerald-400'}`}>
+                            {brokerMode === 'PAPER'
+                                ? `🪙 ${(accountSnapshot?.coins ?? availableCash ?? 10000).toLocaleString()} Coins`
+                                : `₹${availableCash.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
                         </strong>
                     </div>
 
                     <div className="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1">
-                        <span className="text-[10px] text-slate-400 block leading-tight">Day P&L</span>
+                        <span className="text-[10px] text-slate-400 block leading-tight">
+                            {brokerMode === 'PAPER' ? 'Paper P&L' : 'Day P&L'}
+                        </span>
                         <strong className={`text-xs ${dayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            {dayPnl >= 0 ? '+' : ''}₹{dayPnl.toFixed(2)}
+                            {dayPnl >= 0 ? '+' : ''}{brokerMode === 'PAPER' ? `${dayPnl.toFixed(2)} Coins` : `₹${dayPnl.toFixed(2)}`}
                         </strong>
                     </div>
 
@@ -343,14 +425,55 @@ function App() {
                 </div>
             </header>
 
+            {/* Mode Banner */}
+            {brokerMode === 'PAPER' ? (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-950/40 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+                    <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-amber-400">📝 PAPER TRADING ACTIVE:</span>
+                        <span className="text-amber-300/90">
+                            Trading with <strong className="text-amber-300 font-mono font-bold">🪙 {(accountSnapshot?.coins ?? 10000).toLocaleString()} Fake Coins</strong>. No real money is used in this mode.
+                        </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <button
+                            type="button"
+                            onClick={handleResetPaperCoins}
+                            className="px-2.5 py-1 text-[11px] font-bold rounded bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/30 transition-colors"
+                            title="Reset balance to 10,000 Coins"
+                        >
+                            🔄 Reset (10,000 Coins)
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => handleToggleMode('LIVE')}
+                            className="px-2.5 py-1 text-[11px] font-bold rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 transition-colors"
+                        >
+                            Switch to Real Trade ⚡
+                        </button>
+                    </div>
+                </div>
+            ) : (
+                <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/40 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-200">
+                    <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-emerald-400">🟢 REAL TRADING MODE ACTIVE:</span>
+                        <span className="text-emerald-300/90">Connected to Angel One. Live market orders executed with real money.</span>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={() => handleToggleMode('PAPER')}
+                        className="px-2.5 py-1 text-[11px] font-bold rounded bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 transition-colors"
+                    >
+                        Switch to Paper Trade 📝
+                    </button>
+                </div>
+            )}
+
             {/* Navigation Tabs */}
             <nav className="flex items-center gap-2 border-b border-slate-800 pb-2">
                 {[
                     { id: 'terminal', label: 'Live Terminal & Trading' },
                     { id: 'options', label: 'Option Chain & Charts' },
-                    { id: 'risk', label: 'Risk Management' },
                     { id: 'portfolio', label: 'Wallet & Portfolio' },
-                    { id: 'ipos', label: 'IPO Hub' },
                     { id: 'orders', label: 'Order History' }
                 ].map((tab) => (
                     <button
@@ -366,22 +489,6 @@ function App() {
                     </button>
                 ))}
             </nav>
-
-            {/* Global Kill-Switch Banner */}
-            {riskStatus?.algoState === 'STOPPED' && activeNav !== 'risk' && (
-                <div className="rounded-xl border border-rose-500/60 bg-rose-950/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="text-rose-200">
-                        <strong className="text-rose-300 uppercase">ALGO STOPPED ({riskStatus.stopRule}):</strong> {riskStatus.stopReason}
-                    </span>
-                    <button
-                        type="button"
-                        onClick={() => setActiveNav('risk')}
-                        className="rounded bg-rose-500 px-2.5 py-1 text-[11px] font-bold text-slate-950"
-                    >
-                        Open Risk Management
-                    </button>
-                </div>
-            )}
 
             {/* View 1: Live Terminal */}
             {activeNav === 'terminal' && (
@@ -414,6 +521,7 @@ function App() {
                             <TradingPanel
                                 selectedSymbol={selectedSymbol}
                                 ticks={ticks}
+                                brokerMode={brokerMode}
                                 onOrderPlaced={() => void fetchAccount()}
                             />
                         </div>
@@ -445,16 +553,6 @@ function App() {
                 />
             )}
 
-            {/* View 2.5: Risk Management */}
-            {activeNav === 'risk' && (
-                <RiskManagementPanel
-                    liveStatus={riskStatus}
-                    liveLogs={riskLogs}
-                    riskAlert={riskAlert}
-                    onClearAlert={clearRiskAlert}
-                />
-            )}
-
             {/* View 3: Portfolio & Wallet */}
             {activeNav === 'portfolio' && (
                 <AccountPanel
@@ -463,19 +561,60 @@ function App() {
                 />
             )}
 
-            {/* View 3: IPO Hub */}
-            {activeNav === 'ipos' && (
-                <IpoPanel />
-            )}
-
             {/* View 4: Order History */}
             {activeNav === 'orders' && (
                 <div className="max-w-4xl mx-auto">
                     <TradingPanel
                         selectedSymbol={selectedSymbol}
                         ticks={ticks}
+                        brokerMode={brokerMode}
                         onOrderPlaced={() => void fetchAccount()}
                     />
+                </div>
+            )}
+
+            {/* Confirmation Modal for Switching to Real Mode */}
+            {showLiveConfirmModal && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+                    <div className="panel max-w-md w-full border border-emerald-500/50 shadow-2xl p-5 space-y-4">
+                        <div className="flex items-center gap-2 text-emerald-400">
+                            <span className="text-xl">⚠️</span>
+                            <h2 className="text-base font-bold text-slate-100">Confirm Switch to Real Trading</h2>
+                        </div>
+                        <p className="text-xs text-slate-300 leading-relaxed">
+                            You are switching to <strong>REAL TRADING MODE</strong>. Trades placed from this point forward will be sent to <strong>Angel One SmartAPI</strong> and will execute with real money.
+                        </p>
+                        <div className="rounded-lg bg-slate-900 border border-slate-800 p-3 text-[11px] text-slate-400 space-y-1">
+                            <div className="text-slate-300 font-semibold">Safety checks before switching:</div>
+                            <div>• All open positions and pending orders in Paper mode must be cleared.</div>
+                        </div>
+
+                        {modeError && (
+                            <div className="rounded-lg bg-rose-950/60 border border-rose-500/50 p-2.5 text-xs text-rose-300">
+                                {modeError}
+                            </div>
+                        )}
+
+                        <div className="flex justify-end gap-2 pt-2">
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setShowLiveConfirmModal(false);
+                                    setModeError(null);
+                                }}
+                                className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 transition-colors"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                onClick={confirmSwitchToLive}
+                                className="px-4 py-1.5 text-xs font-bold rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/20 transition-all"
+                            >
+                                Yes, Switch to Real Trading
+                            </button>
+                        </div>
+                    </div>
                 </div>
             )}
         </main>
