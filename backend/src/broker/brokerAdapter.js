@@ -103,4 +103,11 @@ export class BrokerRouter {
         }
         return null;
     }
+
+    getClosedPositions() {
+        if (typeof this.paperBroker?.getClosedPositions === 'function' && this.isPaperMode()) {
+            return this.paperBroker.getClosedPositions();
+        }
+        return Promise.resolve({ status: true, data: [] });
+    }
 }

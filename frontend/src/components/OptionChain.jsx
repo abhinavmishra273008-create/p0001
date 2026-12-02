@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { apiGet, apiPost } from '../lib/api';
+import { apiGet } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
 
@@ -130,54 +130,13 @@ export function OptionChain({
         };
     }, [underlying, selectedExpiry, refreshKey]);
 
-    // Fetch historical candles when an option contract is selected for Put/Call chart
     useEffect(() => {
-        if (!selectedContract) return;
-        let active = true;
+        if (viewMode !== 'chart' || !selectedContract?.symbol || !subscribeChart || !addCandleListener) return undefined;
+        const symbol = selectedContract.symbol;
         setOptionCandles([]);
         setOptionLive(null);
-        setChartNotice('');
-
-        const fetchOptionCandles = async () => {
-            try {
-                setChartLoading(true);
-                const res = await apiPost('/api/candles', {
-                    exchange: selectedContract.exchange || 'NFO',
-                    symboltoken: selectedContract.token,
-                    interval: candleInterval,
-                    symbol: selectedContract.symbol
-                });
-
-                if (!active) return;
-                const raw = Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
-                if (raw.length > 0) {
-                    setOptionCandles(sanitizeCandles(raw));
-                    setChartNotice(res.stale ? (res.message || 'Showing cached candles') : '');
-                } else {
-                    setOptionCandles([]);
-                    setChartNotice(res.message || 'No historical candle data available for this option contract');
-                }
-            } catch (err) {
-                if (!active) return;
-                const rawMsg = err instanceof Error ? err.message : '';
-                try {
-                    const parsed = JSON.parse(rawMsg);
-                    setChartNotice(parsed.message || parsed.error || 'Historical candles unavailable for this contract');
-                } catch {
-                    setChartNotice(rawMsg || 'Historical candles unavailable for this contract');
-                }
-            } finally {
-                if (active) setChartLoading(false);
-            }
-        };
-
-        void fetchOptionCandles();
-        return () => { active = false; };
-    }, [selectedContract?.symbol, selectedContract?.token, candleInterval]);
-
-    useEffect(() => {
-        if (!selectedContract?.symbol || !subscribeChart || !addCandleListener) return undefined;
-        const symbol = selectedContract.symbol;
+        setChartLoading(true);
+        setChartNotice('Purani candles load ho rahi hain. Live update WebSocket se chalega.');
         subscribeChart(symbol, candleInterval, {
             exchange: selectedContract.exchange || 'NFO',
             symboltoken: selectedContract.token
@@ -189,11 +148,16 @@ export function OptionChain({
             if (event.type === 'candle:final') {
                 setOptionCandles((prev) => mergeLiveCandle(prev, event.candle, INTERVAL_SECONDS[candleInterval] || 60));
                 setOptionLive(event.candle);
-            } else if (event.type === 'candle:update') {
+                setChartNotice('');
+            } else if (event.type === 'candle:update' || event.type === 'chart:update') {
                 setOptionLive(event.candle);
-            } else if ((event.type === 'chart:init' || event.type === 'chart:reconciled') && Array.isArray(event.candles) && event.candles.length > 0) {
-                setOptionCandles(sanitizeCandles(event.candles));
-                if (event.stale && event.message) setChartNotice(event.message);
+                setChartNotice('');
+            } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
+                if (Array.isArray(event.candles) && event.candles.length > 0) {
+                    setOptionCandles(sanitizeCandles(event.candles));
+                }
+                setChartNotice(event.message || '');
+                setChartLoading(false);
             }
         });
 
@@ -201,7 +165,7 @@ export function OptionChain({
             unsubscribeChart?.(symbol, candleInterval);
             removeListener();
         };
-    }, [selectedContract?.symbol, selectedContract?.token, selectedContract?.exchange, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
+    }, [viewMode, selectedContract?.symbol, selectedContract?.token, selectedContract?.exchange, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
 
     useEffect(() => {
         if (!selectedContract?.symbol) return;
@@ -444,12 +408,8 @@ export function OptionChain({
                                         <h3 className="font-bold text-slate-100 text-sm">
                                             {activeContract.symbol}
                                         </h3>
-                                        <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                                            activeContract.symbol.endsWith('PE')
-                                                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
-                                                : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                                        }`}>
-                                            {activeContract.symbol.endsWith('PE') ? 'PUT OPTION (PE)' : 'CALL OPTION (CE)'}
+                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 animate-pulse">
+                                            ● LIVE
                                         </span>
                                         {activeContract.moneyness && (
                                             <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
@@ -497,7 +457,7 @@ export function OptionChain({
                                             >
                                                 Put (PE)
                                             </button>
-                                        </div>
+                                            </div>
                                     )}
                                     {onTradeOption && (
                                         <button

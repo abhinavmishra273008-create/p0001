@@ -14,6 +14,7 @@ const envSchema = z.object({
     ANGELONE_CLIENT_CODE: z.string().min(1),
     ANGELONE_PIN: z.string().min(1),
     ANGELONE_TOTP_SECRET: z.string().min(1),
+    ACCOUNT_ENCRYPTION_KEY: z.string().min(32).optional(),
     ENABLE_TRADING: z.string().default('false'),
     MAX_ORDER_QTY: z.coerce.number().int().positive().default(50),
     MAX_ORDER_VALUE: z.coerce.number().positive().default(500000),

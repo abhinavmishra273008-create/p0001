@@ -4,6 +4,7 @@ import path from 'node:path';
 
 export const INTERVAL_SECONDS = {
     ONE_MINUTE: 60,
+    THREE_MINUTE: 180,
     FIVE_MINUTE: 300,
     FIFTEEN_MINUTE: 900,
     ONE_HOUR: 3600,
@@ -219,9 +220,9 @@ export class CandleAggregator extends EventEmitter {
             history.sort((a, b) => a.time - b.time);
         }
 
-        // Keep buffer size bounded to 1000 items
-        if (history.length > 1000) {
-            history.shift();
+        // Keep enough bars for several sessions. One-minute history is about 375 bars per day.
+        if (history.length > 2500) {
+            history.splice(0, history.length - 2500);
         }
     }
 
@@ -274,7 +275,7 @@ export class CandleAggregator extends EventEmitter {
 
         // Reconstruct sorted history
         const merged = Array.from(historyMap.values()).sort((a, b) => a.time - b.time);
-        this.candleHistory.set(key, merged.slice(-1000));
+        this.candleHistory.set(key, merged.slice(-2500));
 
         this.emit('reconciled', { symbol, interval, count: updatedCount });
     }

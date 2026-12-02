@@ -30,6 +30,18 @@ function buildHeaders(customHeaders = {}) {
     return headers;
 }
 
+async function readError(response) {
+    const text = await response.text();
+    try {
+        const body = JSON.parse(text);
+        if (body?.error) return String(body.error);
+        if (body?.message) return String(body.message);
+    } catch {
+        // Response was not JSON.
+    }
+    return text || `${response.status} ${response.statusText}`;
+}
+
 export async function apiGet(path) {
     const normalizedPath = path.startsWith('/') ? path : `/${path}`;
     const response = await fetch(`${backendHttp}${normalizedPath}`, {
@@ -37,7 +49,7 @@ export async function apiGet(path) {
         headers: buildHeaders()
     });
     if (!response.ok) {
-        throw new Error(`${response.status} ${response.statusText}`);
+        throw new Error(await readError(response));
     }
     return (await response.json());
 }
@@ -53,8 +65,8 @@ export async function apiPost(path, body) {
         body: JSON.stringify(body)
     });
     if (!response.ok) {
-        const text = await response.text();
-        throw new Error(text || `${response.status} ${response.statusText}`);
+        const errorMessage = await readError(response);
+        throw new Error(errorMessage);
     }
     return (await response.json());
 }
@@ -70,8 +82,8 @@ export async function apiPut(path, body) {
         body: JSON.stringify(body)
     });
     if (!response.ok) {
-        const text = await response.text();
-        throw new Error(text || `${response.status} ${response.statusText}`);
+        const errorMessage = await readError(response);
+        throw new Error(errorMessage);
     }
     return (await response.json());
 }
@@ -84,7 +96,7 @@ export async function apiDelete(path) {
         headers: buildHeaders()
     });
     if (!response.ok) {
-        throw new Error(`${response.status} ${response.statusText}`);
+        throw new Error(await readError(response));
     }
     return (await response.json());
 }

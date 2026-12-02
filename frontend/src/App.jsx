@@ -8,13 +8,18 @@ import { AccountPanel } from './components/AccountPanel';
 import { CandleChart } from './components/CandleChart';
 import { TradingPanel } from './components/TradingPanel';
 import { OptionChain } from './components/OptionChain';
+import { MultiAccountPanel } from './components/MultiAccountPanel';
+import { ProfileSettings } from './components/ProfileSettings';
 
 function App() {
     const [password, setPassword] = useState('');
     const [authenticated, setAuthenticated] = useState(false);
     const [authResolved, setAuthResolved] = useState(false);
     const [error, setError] = useState(null);
-    const [activeNav, setActiveNav] = useState(() => localStorage.getItem('activeNav') || 'terminal'); // 'terminal' | 'portfolio' | 'orders'
+    const [activeNav, setActiveNav] = useState(() => {
+        const savedNav = localStorage.getItem('activeNav') || 'terminal';
+        return ['terminal', 'options', 'positions', 'accounts', 'orders', 'profile'].includes(savedNav) ? savedNav : 'terminal';
+    }); // 'terminal' | 'options' | 'positions' | 'orders' | 'profile'
     const [selectedSymbol, setSelectedSymbol] = useState(null);
     const [accountSnapshot, setAccountSnapshot] = useState(null);
     const [candles, setCandles] = useState([]);
@@ -25,6 +30,7 @@ function App() {
     const [brokerMode, setBrokerMode] = useState('PAPER');
     const [showLiveConfirmModal, setShowLiveConfirmModal] = useState(false);
     const [modeError, setModeError] = useState(null);
+    const [navHistory, setNavHistory] = useState([]);
 
     const {
         connectionState,
@@ -180,46 +186,15 @@ function App() {
             return undefined;
         }
 
-        const reqPayload = {
-            symbol: selectedSymbol,
-            interval: candleInterval
-        };
-        if (selected?.exchange && selected?.token) {
-            reqPayload.exchange = selected.exchange;
-            reqPayload.symboltoken = selected.token;
-        }
-
-        // Subscribe to live chart feed
         subscribeChart(selectedSymbol, candleInterval, {
             exchange: selected?.exchange,
             symboltoken: selected?.token
         });
+        setCandles([]);
         setLiveCandle(null);
-        setCandleNotice('');
+        setCandleNotice('Purani candles load ho rahi hain. Live update WebSocket se chalega.');
 
-        // Fetch normalized historical candles
         let active = true;
-        void apiPost('/api/candles', reqPayload)
-            .then((res) => {
-                if (!active) return;
-                const rows = Array.isArray(res.data) ? res.data : (res.data?.data ?? []);
-                if (rows.length > 0) {
-                    setCandles(rows);
-                    setCandleNotice(res.stale ? (res.message || 'Saved candles dikha rahe hain') : '');
-                    return;
-                }
-                setCandleNotice(res.message || 'Historical candles nahi aaye');
-            })
-            .catch((error) => {
-                if (!active) return;
-                const raw = error instanceof Error ? error.message : '';
-                try {
-                    const parsed = JSON.parse(raw);
-                    setCandleNotice(parsed.message || parsed.error || 'Historical candles nahi aaye');
-                } catch {
-                    setCandleNotice(raw || 'Historical candles nahi aaye');
-                }
-            });
 
         // Register live candle update listener
         const pendingCandle = { current: null };
@@ -227,7 +202,8 @@ function App() {
         const removeListener = addCandleListener((event) => {
             if (!sameSymbol(event.symbol, selectedSymbol) || event.interval !== candleInterval) return;
 
-            if (event.type === 'candle:update' || event.type === 'candle:final') {
+            if (event.type === 'candle:update' || event.type === 'candle:final' || event.type === 'chart:update') {
+                setCandleNotice('');
                 if (event.type === 'candle:final') {
                     setCandles((prev) => mergeLiveCandle(prev, event.candle, INTERVAL_SECONDS[candleInterval] || 60));
                 }
@@ -289,8 +265,21 @@ function App() {
     }, [connectionState]);
 
     // Handle Square Off or Quick Trade from Account/Positions table
-    const handleTradeFromPosition = (symbol) => {
+    const handleTradeFromPosition = async (symbol, side = 'SELL', quantity = 1) => {
         setSelectedSymbol(symbol);
+        try {
+            await apiPost('/api/trade/order', {
+                confirm: true,
+                symbol,
+                side,
+                orderType: 'MARKET',
+                productType: 'INTRADAY',
+                quantity: Math.abs(quantity)
+            });
+            await fetchAccount();
+        } catch (err) {
+            setModeError(err instanceof Error ? err.message : 'Failed to square off position');
+        }
         setActiveNav('terminal');
     };
 
@@ -298,6 +287,36 @@ function App() {
     const handleTradeOption = (symbol) => {
         setSelectedSymbol(symbol);
         setActiveNav('terminal');
+    };
+
+    // Navigation helpers
+    const navigateTo = (nextNav) => {
+        if (nextNav === activeNav) return;
+        setNavHistory((history) => [...history, activeNav]);
+        setActiveNav(nextNav);
+    };
+
+    const navigateBack = () => {
+        setNavHistory((history) => {
+            const previousNav = history.at(-1);
+            if (previousNav) {
+                setActiveNav(previousNav);
+                return history.slice(0, -1);
+            }
+            setActiveNav('terminal');
+            return [];
+        });
+    };
+
+    // Navigation history back handler
+    const handleBack = () => {
+        setNavHistory((prev) => {
+            const newHistory = [...prev];
+            newHistory.pop();
+            const lastNav = newHistory[newHistory.length - 1] || 'terminal';
+            setActiveNav(lastNav);
+            return newHistory;
+        });
     };
 
     if (!authResolved) {
@@ -313,7 +332,7 @@ function App() {
                         <h1 className="text-xl font-bold text-slate-100">Angel One Live Workstation</h1>
                     </div>
                     <p className="text-xs text-slate-400">
-                        Enter your dashboard password to access live trading, real-time wallet & P&L.
+                        Enter your dashboard password to access live trading and real-time P&L.
                     </p>
                     <form
                         className="mt-5 space-y-3"
@@ -348,7 +367,6 @@ function App() {
         );
     }
 
-    const availableCash = accountSnapshot?.margin?.availableCash ?? 0;
     const dayPnl = accountSnapshot?.dayPnl ?? 0;
 
     return (
@@ -369,7 +387,7 @@ function App() {
                     </div>
                 </div>
 
-                {/* Right quick badges: Mode Toggle, Wallet, P&L, Market & Stream Status */}
+                {/* Right quick badges: Mode Toggle, P&L, Market & Stream Status */}
                 <div className="flex flex-wrap items-center gap-2 sm:gap-3 text-xs">
                     {/* Mode Toggle Switch: Paper vs Real */}
                     <div className="flex items-center rounded-lg bg-slate-900 border border-slate-800 p-0.5">
@@ -397,26 +415,6 @@ function App() {
                         </button>
                     </div>
 
-                    <div className="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1">
-                        <span className="text-[10px] text-slate-400 block leading-tight">
-                            {brokerMode === 'PAPER' ? '🪙 Virtual Coins' : 'Cash Balance'}
-                        </span>
-                        <strong className={`text-xs ${brokerMode === 'PAPER' ? 'text-amber-300 font-mono' : 'text-emerald-400'}`}>
-                            {brokerMode === 'PAPER'
-                                ? `🪙 ${(accountSnapshot?.coins ?? availableCash ?? 10000).toLocaleString()} Coins`
-                                : `₹${availableCash.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
-                        </strong>
-                    </div>
-
-                    <div className="rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1">
-                        <span className="text-[10px] text-slate-400 block leading-tight">
-                            {brokerMode === 'PAPER' ? 'Paper P&L' : 'Day P&L'}
-                        </span>
-                        <strong className={`text-xs ${dayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            {dayPnl >= 0 ? '+' : ''}{brokerMode === 'PAPER' ? `${dayPnl.toFixed(2)} Coins` : `₹${dayPnl.toFixed(2)}`}
-                        </strong>
-                    </div>
-
                     <span className={connectionBadgeClass}>{connectionState}</span>
 
                     <span className={`badge ${marketHours?.open ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}`}>
@@ -431,7 +429,7 @@ function App() {
                     <div className="flex items-center gap-2">
                         <span className="text-sm font-bold text-amber-400">📝 PAPER TRADING ACTIVE:</span>
                         <span className="text-amber-300/90">
-                            Trading with <strong className="text-amber-300 font-mono font-bold">🪙 {(accountSnapshot?.coins ?? 10000).toLocaleString()} Fake Coins</strong>. No real money is used in this mode.
+                            Trading with <strong className="text-amber-300 font-mono font-bold">₹{(accountSnapshot?.coins ?? 10000).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} virtual balance</strong>. No real money is used in this mode.
                         </span>
                     </div>
                     <div className="flex items-center gap-2">
@@ -439,9 +437,9 @@ function App() {
                             type="button"
                             onClick={handleResetPaperCoins}
                             className="px-2.5 py-1 text-[11px] font-bold rounded bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/30 transition-colors"
-                            title="Reset balance to 10,000 Coins"
+                            title="Reset balance to ₹10,000"
                         >
-                            🔄 Reset (10,000 Coins)
+                            🔄 Reset (₹10,000)
                         </button>
                         <button
                             type="button"
@@ -469,16 +467,28 @@ function App() {
             )}
 
             {/* Navigation Tabs */}
-            <nav className="flex items-center gap-2 border-b border-slate-800 pb-2">
+            <nav className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2">
+                {activeNav !== 'terminal' && (
+                    <button
+                        type="button"
+                        onClick={navigateBack}
+                        className="px-3.5 py-1.5 text-xs font-bold rounded-lg bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700 transition-colors"
+                        title="Go back to previous section"
+                    >
+                        ← Back
+                    </button>
+                )}
                 {[
                     { id: 'terminal', label: 'Live Terminal & Trading' },
                     { id: 'options', label: 'Option Chain & Charts' },
-                    { id: 'portfolio', label: 'Wallet & Portfolio' },
-                    { id: 'orders', label: 'Order History' }
+                    { id: 'positions', label: 'Positions' },
+                    { id: 'accounts', label: 'Trading Accounts' },
+                    { id: 'orders', label: 'Order History' },
+                    { id: 'profile', label: 'Profile Settings' }
                 ].map((tab) => (
                     <button
                         key={tab.id}
-                        onClick={() => setActiveNav(tab.id)}
+                        onClick={() => navigateTo(tab.id)}
                         className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors ${
                             activeNav === tab.id
                                 ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20'
@@ -553,11 +563,13 @@ function App() {
                 />
             )}
 
-            {/* View 3: Portfolio & Wallet */}
-            {activeNav === 'portfolio' && (
+            {/* View 3: Positions */}
+            {activeNav === 'positions' && (
                 <AccountPanel
                     snapshot={accountSnapshot}
+                    brokerMode={brokerMode}
                     onTradeSymbol={handleTradeFromPosition}
+                    initialSubTab="positions"
                 />
             )}
 
@@ -571,6 +583,16 @@ function App() {
                         onOrderPlaced={() => void fetchAccount()}
                     />
                 </div>
+            )}
+
+            {/* View: Trading Accounts */}
+            {activeNav === 'accounts' && (
+                <MultiAccountPanel selectedSymbol={selectedSymbol} />
+            )}
+
+            {/* View: Profile Settings */}
+            {activeNav === 'profile' && (
+                <ProfileSettings />
             )}
 
             {/* Confirmation Modal for Switching to Real Mode */}

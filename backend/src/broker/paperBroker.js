@@ -7,6 +7,7 @@ export class PaperBroker {
     orders = [];
     trades = [];
     positions = [];
+    closedPositions = [];
     startingBalance = 10000;
     virtualBalance = 10000;
     realizedPnl = 0;
@@ -15,6 +16,7 @@ export class PaperBroker {
         this.orders = [];
         this.trades = [];
         this.positions = [];
+        this.closedPositions = [];
         this.startingBalance = startingBalance;
         this.virtualBalance = startingBalance;
         this.realizedPnl = 0;
@@ -40,6 +42,11 @@ export class PaperBroker {
             quantity: qty,
             price,
             triggerprice: Number(params.triggerprice || 0),
+            name: params.name || params.tradingsymbol,
+            instrumentType: params.instrumentType || '',
+            strikePrice: params.strikePrice ?? null,
+            expiryDate: params.expiryDate || null,
+            optionType: params.optionType || '-',
             status: isMarket ? 'complete' : 'trigger pending',
             createdAt: Date.now()
         };
@@ -73,19 +80,28 @@ export class PaperBroker {
         // Update positions
         let pos = this.positions.find((p) => p.tradingsymbol === order.tradingsymbol && p.producttype === order.producttype);
         if (!pos) {
-            const netqty = order.transactiontype === 'BUY' ? order.quantity : -order.quantity;
+            const symbolText = String(order.tradingsymbol || '').toUpperCase();
+            const optionType = order.optionType || (symbolText.endsWith('CE') ? 'CE' : symbolText.endsWith('PE') ? 'PE' : '-');
             pos = {
                 tradingsymbol: order.tradingsymbol,
+                symbolname: order.name || order.tradingsymbol,
+                stockName: order.name || order.tradingsymbol,
                 symboltoken: order.symboltoken,
                 exchange: order.exchange,
                 producttype: order.producttype,
-                netqty,
-                quantity: Math.abs(netqty),
+                instrumentType: order.instrumentType || '',
+                strikePrice: order.strikePrice ?? null,
+                expiryDate: order.expiryDate || null,
+                optionType: order.optionType || '-',
                 buyavgprice: order.transactiontype === 'BUY' ? fillPrice : 0,
                 sellavgprice: order.transactiontype === 'SELL' ? fillPrice : 0,
                 ltp: fillPrice,
+                netqty: order.transactiontype === 'BUY' ? order.quantity : -order.quantity,
+                quantity: order.quantity,
                 pnl: 0,
-                realizedPnl: 0
+                realizedPnl: 0,
+                status: 'Open',
+                openedAt: Date.now()
             };
             this.positions.push(pos);
         } else {
@@ -105,7 +121,14 @@ export class PaperBroker {
             pos.netqty = nextNet;
             pos.quantity = Math.abs(nextNet);
             if (nextNet === 0) {
-                // Closed position
+                // Closed position: retain it in position history
+                pos.status = 'Closed';
+                pos.quantity = Math.abs(currentNet);
+                pos.ltp = fillPrice;
+                pos.exitPrice = fillPrice;
+                pos.closedAt = Date.now();
+                pos.pnl = pos.realizedPnl || 0;
+                this.closedPositions.unshift({ ...pos });
                 this.positions = this.positions.filter((p) => p !== pos);
             }
         }
@@ -143,6 +166,10 @@ export class PaperBroker {
         return { status: true, data: [...this.positions] };
     }
 
+    async getClosedPositions() {
+        return { status: true, data: [...this.closedPositions] };
+    }
+
     async getAccountSummary() {
         let unrealizedPnl = 0;
         for (const p of this.positions) {
@@ -159,7 +186,7 @@ export class PaperBroker {
         return {
             status: true,
             data: {
-                currency: 'COINS',
+                currency: 'INR',
                 isPaper: true,
                 coins: Math.round(currentBalance * 100) / 100,
                 startingCoins: this.startingBalance,

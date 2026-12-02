@@ -18,8 +18,14 @@ export class SessionManager {
     inflight = null;
     currentRoot = CANDIDATE_ROOTS[0];
 
-    constructor() {
-        this.sdk = createSmartApiSdk(env.ANGELONE_API_KEY, this.currentRoot);
+    constructor(credentials = {}) {
+        this.credentials = {
+            apiKey: credentials.apiKey || env.ANGELONE_API_KEY,
+            clientCode: credentials.clientCode || env.ANGELONE_CLIENT_CODE,
+            pin: credentials.pin || env.ANGELONE_PIN,
+            totpSecret: credentials.totpSecret || env.ANGELONE_TOTP_SECRET
+        };
+        this.sdk = createSmartApiSdk(this.credentials.apiKey, this.currentRoot);
         this.bindExpiryHook(this.sdk);
     }
 
@@ -116,13 +122,13 @@ export class SessionManager {
         for (const root of CANDIDATE_ROOTS) {
             try {
                 this.currentRoot = root;
-                this.sdk = createSmartApiSdk(env.ANGELONE_API_KEY, root);
+                this.sdk = createSmartApiSdk(this.credentials.apiKey, root);
                 this.bindExpiryHook(this.sdk);
-                const totp = authenticator.generate(env.ANGELONE_TOTP_SECRET);
+                const totp = authenticator.generate(this.credentials.totpSecret);
                 logInfo(`Attempting SmartAPI login via ${root}...`);
                 const response = await brokerCall('login', () => this.sdk.generateSession(
-                    env.ANGELONE_CLIENT_CODE,
-                    env.ANGELONE_PIN,
+                    this.credentials.clientCode,
+                    this.credentials.pin,
                     totp
                 ), { retryable: false });
 
@@ -155,7 +161,7 @@ export class SessionManager {
             status: lastResponse?.status,
             errorCode: lastResponse?.errorcode,
             message: lastResponse?.message,
-            clientCode: env.ANGELONE_CLIENT_CODE
+            clientCode: this.credentials.clientCode
         }));
         throw new Error(`SmartAPI login failed: ${reason}`);
     }

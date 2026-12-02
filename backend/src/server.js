@@ -4,6 +4,7 @@ import websocket from '@fastify/websocket';
 import cookie from '@fastify/cookie';
 import crypto from 'node:crypto';
 import { env, allowedOrigins } from './config.js';
+import { hashDashboardPassword, loadDashboardAuth, saveDashboardAuth, verifyDashboardPassword } from './auth/dashboardAuthStore.js';
 import { SessionManager } from './auth/sessionManager.js';
 import { InstrumentMasterService } from './services/instrumentMasterService.js';
 import { AccountPollingService } from './services/accountPollingService.js';
@@ -12,22 +13,37 @@ import { SmartStreamClient } from './stream/smartStreamClient.js';
 import { registerApiRoutes } from './routes/apiRoutes.js';
 import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
-import { HistoricalCandleService } from './services/historicalCandleService.js';
+import { HistoricalCandleService, chartCandleLimit } from './services/historicalCandleService.js';
 import { FeedHealthManager } from './stream/feedHealthManager.js';
 import { IndicatorSettingsStore } from './services/indicatorSettingsStore.js';
 import { BrokerRouter, BROKER_MODES } from './broker/brokerAdapter.js';
 import { LiveBroker } from './broker/liveBroker.js';
 import { PaperBroker } from './broker/paperBroker.js';
 import { RiskManagementService } from './services/riskManagementService.js';
+import { SecureAccountStore } from './accounts/secureAccountStore.js';
+import { MultiAccountManager } from './accounts/multiAccountManager.js';
+import { CentralSignalManager } from './accounts/signalManager.js';
 
-const app = Fastify({ logger: false });
+const app = Fastify({
+    logger: false,
+    trustProxy: true,
+    bodyLimit: 1_000_000
+});
 const sessionManager = new SessionManager();
+const accountStore = new SecureAccountStore({
+    encryptionKey: env.ACCOUNT_ENCRYPTION_KEY || crypto.createHash('sha256').update(env.COOKIE_SECRET).digest('hex')
+});
+const accountManager = new MultiAccountManager({ store: accountStore, initialMode: 'PAPER' });
 const instrumentService = new InstrumentMasterService();
 const accountService = new AccountPollingService(sessionManager);
 
 const paperBroker = new PaperBroker();
 let brokerRouter;
-const liveBroker = new LiveBroker(sessionManager, () => brokerRouter?.isPaperMode?.() ?? true);
+const liveBroker = new LiveBroker(
+    sessionManager,
+    () => brokerRouter?.isPaperMode?.() ?? true,
+    () => env.ENABLE_TRADING
+);
 brokerRouter = new BrokerRouter({
     paperBroker,
     liveBroker,
@@ -50,6 +66,12 @@ function getLatestTickRecord() {
     return Object.fromEntries(latestTicks.entries());
 }
 
+const signalManager = new CentralSignalManager({
+    accountManager,
+    instrumentService,
+    getLatestTicks: getLatestTickRecord
+});
+
 const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const dashboardSessions = new Map();
@@ -69,6 +91,8 @@ const streamClient = new SmartStreamClient(sessionManager, {
         if (Number(tick?.ltp) > 0) {
             void riskManagementService.processTick(symbol.symbol, Number(tick.ltp));
         }
+
+        broadcastChartTick(symbol.symbol);
     },
     onStatus: (state) => {
         streamState = state;
@@ -82,6 +106,101 @@ const streamClient = new SmartStreamClient(sessionManager, {
 const wsClients = new Set();
 // Map of WebSocket client -> Set of "SYMBOL:INTERVAL" subscription keys
 const clientChartSubscriptions = new Map();
+const chartBroadcastAt = new Map();
+const dashboardAuth = { record: null };
+
+function localChartCandles(symbol, interval) {
+    const history = candleAggregator.getHistory(symbol, interval) || [];
+    const active = candleAggregator.getActiveCandle(symbol, interval);
+    const merged = active ? [...history, active] : history;
+    return merged.slice(-chartCandleLimit(interval));
+}
+
+function broadcastChartTick(symbolName) {
+    const now = Date.now();
+    const wanted = symbolName.toUpperCase();
+    const intervals = new Set();
+    for (const subs of clientChartSubscriptions.values()) {
+        for (const sub of subs) {
+            const splitAt = sub.lastIndexOf(':');
+            if (splitAt <= 0) continue;
+            const name = sub.slice(0, splitAt);
+            const interval = sub.slice(splitAt + 1);
+            if (name.toUpperCase() === wanted) intervals.add(interval);
+        }
+    }
+
+    for (const interval of intervals) {
+        const key = `${symbolName}:${interval}`;
+        const lastSent = chartBroadcastAt.get(key) || 0;
+        if (now - lastSent < 300) continue;
+        const candle = candleAggregator.getActiveCandle(symbolName, interval)
+            || candleAggregator.getHistory(symbolName, interval).at(-1);
+        if (!candle) continue;
+        chartBroadcastAt.set(key, now);
+        const payload = JSON.stringify({
+            type: 'chart:update',
+            symbol: symbolName,
+            interval,
+            candle
+        });
+        for (const [socket, subs] of clientChartSubscriptions) {
+            if (socket.readyState !== 1 || socket.bufferedAmount > 256_000) continue;
+            if (!subs.has(key)) continue;
+            socket.send(payload);
+        }
+    }
+}
+
+function publishChart(socket, symbolRef, interval, canonical, { allowBroker = true } = {}) {
+    const send = (payload) => {
+        if (socket.readyState === 1) socket.send(JSON.stringify(payload));
+    };
+    const local = localChartCandles(canonical, interval);
+    if (local.length > 0) {
+        send({
+            type: 'chart:init',
+            symbol: canonical,
+            interval,
+            candles: local,
+            stale: false,
+            source: 'websocket',
+            message: null
+        });
+    }
+    return historicalCandleService.getCandles({
+        exchange: symbolRef?.exchange,
+        symboltoken: symbolRef?.token,
+        interval,
+        symbol: canonical,
+        allowBroker
+    }).then((result) => {
+        const candles = Array.isArray(result?.candles) ? result.candles.slice(-chartCandleLimit(interval)) : [];
+        if (candles.length > 0 && (candles.length > local.length || result.source === 'broker-once' || result.source === 'disk')) {
+            send({
+                type: 'chart:init',
+                symbol: canonical,
+                interval,
+                candles,
+                stale: Boolean(result.stale),
+                source: result.source || 'disk',
+                message: result.message || null
+            });
+            return;
+        }
+        if (local.length === 0) {
+            send({
+                type: 'chart:init',
+                symbol: canonical,
+                interval,
+                candles: [],
+                stale: true,
+                source: 'websocket',
+                message: result?.message || 'Historical cache nahi mila. Live ticks se candle banegi.'
+            });
+        }
+    });
+}
 
 function hasDashboardSession(id) {
     if (!id) return false;
@@ -193,19 +312,17 @@ candleAggregator.on('candle:update', ({ symbol, interval, candle }) => {
     }
 });
 
-candleAggregator.on('candle:final', ({ symbol, interval, candle }) => {
-    const key = `${symbol}:${interval}`;
+candleAggregator.on('candle:final', (event) => {
+    void historicalCandleService.appendLiveCandle(event.symbol, event.interval, event.candle);
+    const key = `${event.symbol}:${event.interval}`;
     const payload = JSON.stringify({
         type: 'candle:final',
-        symbol,
-        interval,
-        candle
+        symbol: event.symbol,
+        interval: event.interval,
+        candle: event.candle
     });
-
     for (const [client, subs] of clientChartSubscriptions.entries()) {
-        if (client.readyState === 1 && subs.has(key)) {
-            client.send(payload);
-        }
+        if (client.readyState === 1 && subs.has(key)) client.send(payload);
     }
 });
 
@@ -237,43 +354,16 @@ accountService.on('snapshot', (snapshot) => {
 });
 
 // Gap reconciliation on broker reconnect
-feedHealthManager.on('reconnected', async () => {
-    const activeSubKeys = new Set();
-    for (const subs of clientChartSubscriptions.values()) {
-        for (const sub of subs) {
-            activeSubKeys.add(sub);
-        }
-    }
-
-    for (const subKey of activeSubKeys) {
-        const [symbol, interval] = subKey.split(':');
-        const symbolRef = instrumentService.getBySymbol(symbol);
-        if (!symbolRef) continue;
-
-        try {
-            const result = await historicalCandleService.getCandles({
-                exchange: symbolRef.exchange,
-                symboltoken: symbolRef.token,
-                interval,
-                symbol
-            });
-
-            if (result.ok && Array.isArray(result.candles)) {
-                const payload = JSON.stringify({
-                    type: 'chart:reconciled',
-                    symbol,
-                    interval,
-                    candles: result.candles
-                });
-
-                for (const [client, subs] of clientChartSubscriptions.entries()) {
-                    if (client.readyState === 1 && subs.has(subKey)) {
-                        client.send(payload);
-                    }
-                }
-            }
-        } catch (err) {
-            logError('Reconciliation candle fetch failed', { symbol, interval, err });
+feedHealthManager.on('reconnected', () => {
+    for (const [client, subs] of clientChartSubscriptions.entries()) {
+        if (client.readyState !== 1) continue;
+        for (const subKey of subs) {
+            const splitAt = subKey.lastIndexOf(':');
+            if (splitAt <= 0) continue;
+            const symbol = subKey.slice(0, splitAt);
+            const interval = subKey.slice(splitAt + 1);
+            const symbolRef = instrumentService.getBySymbol(symbol);
+            void publishChart(client, symbolRef, interval, symbol, { allowBroker: false });
         }
     }
 });
@@ -281,22 +371,32 @@ feedHealthManager.on('reconnected', async () => {
 function isOriginAllowed(origin) {
     if (!origin) return true;
     const clean = origin.trim().replace(/\/+$/, '');
-    if (allowedOrigins.includes(clean) || allowedOrigins.includes('*')) {
-        return true;
-    }
-    if (/^https?:\/\/localhost(:\d+)?$/i.test(clean)) return true;
-    if (/^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(clean)) return true;
-    if (clean === 'https://p001-78zy.vercel.app') {
-        return true;
-    }
+    if (env.NODE_ENV !== 'production' && allowedOrigins.includes('*')) return true;
+    if (allowedOrigins.includes(clean)) return true;
+    if (env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(clean)) return true;
+    if (clean === 'https://p001-78zy.vercel.app') return true;
     return false;
 }
 
 async function bootstrap() {
+    dashboardAuth.record = await loadDashboardAuth(env.DASHBOARD_PASSWORD);
+    if (!env.ACCOUNT_ENCRYPTION_KEY) {
+        logError('ACCOUNT_ENCRYPTION_KEY is missing. Set a dedicated 32+ character key before giving this to a client.');
+    }
+    if (!env.ENABLE_TRADING) {
+        logInfo('Live trading is disabled. Paper mode only until ENABLE_TRADING=true.');
+    }
     await candleAggregator.init();
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
+        reply.header('X-Content-Type-Options', 'nosniff');
+        reply.header('X-Frame-Options', 'DENY');
+        reply.header('Referrer-Policy', 'no-referrer');
+        reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+        if (env.NODE_ENV === 'production') {
+            reply.header('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+        }
         if (request.headers['access-control-request-private-network']) {
             reply.header('Access-Control-Allow-Private-Network', 'true');
         }
@@ -318,6 +418,19 @@ async function bootstrap() {
     await app.register(websocket);
     await app.register(cookie, {
         secret: env.COOKIE_SECRET
+    });
+
+    app.setErrorHandler((error, request, reply) => {
+        const isValidation = error?.name === 'ZodError';
+        const status = isValidation ? 400 : (error.statusCode || 500);
+        if (status >= 500) {
+            logError('request failed', { url: request.url, message: error.message });
+        }
+        reply.status(status).send({
+            error: isValidation
+                ? (error.issues?.map((issue) => issue.message).filter(Boolean).join(', ') || 'Invalid request. Please check the form and try again.')
+                : (status >= 500 ? 'Something went wrong. Please try again.' : (error.message || 'Request failed'))
+        });
     });
 
     app.addHook('preHandler', async (request, reply) => {
@@ -351,11 +464,13 @@ async function bootstrap() {
         candleAggregator,
         feedHealthManager,
         indicatorSettingsStore,
+        accountManager,
+        signalManager,
         riskManagementService,
-        verifyDashboardPassword: (password) => {
-            const a = crypto.createHash('sha256').update(String(password)).digest();
-            const b = crypto.createHash('sha256').update(String(env.DASHBOARD_PASSWORD || '')).digest();
-            return crypto.timingSafeEqual(a, b);
+        verifyDashboardPassword: (password) => verifyDashboardPassword(password, dashboardAuth.record),
+        updateDashboardPassword: async (newPassword) => {
+            dashboardAuth.record = hashDashboardPassword(newPassword);
+            await saveDashboardAuth(dashboardAuth.record);
         },
         createDashboardSession: () => {
             const sessionId = crypto.randomUUID();
@@ -445,23 +560,27 @@ async function bootstrap() {
 
     feedHealthManager.start();
     await instrumentService.init();
-
-    // Pre-populate popular liquid stocks in watchlist so chart immediately opens with data
-    const defaultSymbols = ['SBIN-EQ', 'INFY-EQ', 'RELIANCE-EQ', 'TCS-EQ', 'HDFCBANK-EQ'];
-    for (const sym of defaultSymbols) {
-        const ref = instrumentService.getBySymbol(sym);
-        if (ref) {
-            watchlist.set(ref.symbol, ref);
-            void streamClient.upsertSubscription(ref, 3);
-        }
-    }
+    await accountManager.init();
+    accountManager.startPolling(30_000);
 
     await sessionManager.getValidSession();
     streamClient.start();
     accountService.start(30_000);
 
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
-    logInfo(`Backend listening on ${env.PORT}`);
+    logInfo(`Backend listening on ${env.PORT}`, { mode: brokerRouter.getMode(), liveTrading: env.ENABLE_TRADING });
+
+    const shutdown = async (signal) => {
+        logInfo(`Shutting down (${signal})`);
+        accountManager.stopPolling();
+        accountService.stop();
+        feedHealthManager.stop();
+        streamClient.stop();
+        await app.close();
+        process.exit(0);
+    };
+    process.once('SIGINT', () => void shutdown('SIGINT'));
+    process.once('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
 async function handleClientMessage(socket, raw) {
@@ -475,6 +594,16 @@ async function handleClientMessage(socket, raw) {
             let symbolRef = requested ? instrumentService.getBySymbol(requested) : null;
             if (!symbolRef && message.symboltoken) {
                 symbolRef = instrumentService.getByExchangeToken(message.exchange, message.symboltoken);
+            }
+            if (!symbolRef && requested && message.symboltoken) {
+                symbolRef = {
+                    symbol: requested.toUpperCase(),
+                    token: String(message.symboltoken),
+                    exchange: String(message.exchange || 'NFO').toUpperCase(),
+                    exchangeType: String(message.exchange || 'NFO').toUpperCase() === 'BFO' ? 4 : 2,
+                    name: requested,
+                    instrumentType: requested.endsWith('CE') ? 'OPTIDX' : 'OPTSTK'
+                };
             }
             if (!symbolRef) return;
 
@@ -490,24 +619,9 @@ async function handleClientMessage(socket, raw) {
             }
 
             void streamClient.upsertSubscription(symbolRef, 3);
-
-            const result = await historicalCandleService.getCandles({
-                exchange: symbolRef.exchange,
-                symboltoken: symbolRef.token,
-                interval,
-                symbol: canonical
+            void publishChart(socket, symbolRef, interval, canonical).catch((error) => {
+                logError('Chart history seed failed', { symbol: canonical, interval, error: error instanceof Error ? error.message : String(error) });
             });
-
-            if (socket.readyState === 1) {
-                socket.send(JSON.stringify({
-                    type: 'chart:init',
-                    symbol: canonical,
-                    interval,
-                    candles: result.candles || [],
-                    message: result.message || null,
-                    stale: result.stale ?? false
-                }));
-            }
             return;
         }
 
@@ -567,5 +681,5 @@ process.on('unhandledRejection', (reason) => {
 
 void bootstrap().catch((error) => {
     logError('Fatal bootstrap error', error);
-    process.exitCode = 1;
+    process.exit(1);
 });

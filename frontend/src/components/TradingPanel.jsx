@@ -276,10 +276,10 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                     {/* Estimated Value Bar */}
                     <div className="flex items-center justify-between rounded-lg bg-slate-950/70 p-2.5 text-xs border border-slate-800">
                         <span className="text-slate-400">
-                            {brokerMode === 'PAPER' ? 'Est. Order Value (Coins):' : 'Est. Order Value:'}
+                            {brokerMode === 'PAPER' ? 'Est. Order Value (₹):' : 'Est. Order Value:'}
                         </span>
                         <span className="font-semibold text-cyan-300 font-mono">
-                            {brokerMode === 'PAPER' ? `🪙 ${estimatedValue.toFixed(2)} Coins` : `₹${estimatedValue.toFixed(2)}`}
+                            {brokerMode === 'PAPER' ? `₹${estimatedValue.toFixed(2)}` : `₹${estimatedValue.toFixed(2)}`}
                         </span>
                     </div>
 

@@ -22,7 +22,9 @@ import {
 
 const INTERVALS = [
     { label: '1m', value: 'ONE_MINUTE' },
+    { label: '3m', value: 'THREE_MINUTE' },
     { label: '5m', value: 'FIVE_MINUTE' },
+    { label: '10m', value: 'TEN_MINUTE' },
     { label: '15m', value: 'FIFTEEN_MINUTE' },
     { label: '1h', value: 'ONE_HOUR' },
     { label: '1D', value: 'ONE_DAY' }
@@ -85,6 +87,39 @@ const DEFAULT_PARAMS = {
     stMult: 3
 };
 
+const INDICATOR_PARAM_FIELDS = {
+    sma: [{ key: 'sma', label: 'SMA Period', min: 2 }],
+    ema: [{ key: 'ema', label: 'EMA Period', min: 2 }],
+    bb: [{ key: 'bbPeriod', label: 'Period', min: 2 }, { key: 'bbMult', label: 'Standard Deviation', min: 0.1, step: 0.1 }],
+    rsi: [{ key: 'rsi', label: 'RSI Period', min: 2 }],
+    macd: [{ key: 'macdFast', label: 'Fast Period', min: 2 }, { key: 'macdSlow', label: 'Slow Period', min: 3 }, { key: 'macdSignal', label: 'Signal Period', min: 2 }],
+    stoch: [{ key: 'stochK', label: 'K Period', min: 2 }, { key: 'stochD', label: 'D Period', min: 2 }],
+    atr: [{ key: 'atr', label: 'ATR Period', min: 2 }],
+    supertrend: [{ key: 'stPeriod', label: 'ATR Period', min: 2 }, { key: 'stMult', label: 'Multiplier', min: 0.1, step: 0.1 }]
+};
+
+const DEFAULT_INDICATOR_STYLES = {
+    sma: '#38bdf8', ema: '#f59e0b', bb: '#a78bfa', vwap: '#e879f9',
+    supertrendUp: '#22c55e', supertrendDown: '#f43f5e', rsi: '#fbbf24',
+    macd: '#22d3ee', macdSignal: '#fb7185', stoch: '#67e8f9',
+    atr: '#94a3b8', obv: '#a3e635', volume: '#38bdf8', ichimoku: '#fb7185'
+};
+
+const INDICATOR_STYLE_FIELDS = {
+    volume: [{ key: 'volume', label: 'Volume Color' }],
+    sma: [{ key: 'sma', label: 'SMA Color' }],
+    ema: [{ key: 'ema', label: 'EMA Color' }],
+    bb: [{ key: 'bb', label: 'Band Color' }],
+    vwap: [{ key: 'vwap', label: 'VWAP Color' }],
+    supertrend: [{ key: 'supertrendUp', label: 'Up Color' }, { key: 'supertrendDown', label: 'Down Color' }],
+    ichimoku: [{ key: 'ichimoku', label: 'Ichimoku Color' }],
+    rsi: [{ key: 'rsi', label: 'RSI Color' }],
+    macd: [{ key: 'macd', label: 'MACD Line' }, { key: 'macdSignal', label: 'Signal Line' }],
+    stoch: [{ key: 'stoch', label: 'Stochastic K' }],
+    atr: [{ key: 'atr', label: 'ATR Color' }],
+    obv: [{ key: 'obv', label: 'OBV Color' }]
+};
+
 function loadPrefs() {
     try {
         const raw = localStorage.getItem(PREF_KEY);
@@ -94,7 +129,8 @@ function loadPrefs() {
         return {
             chartType,
             enabled: { ...DEFAULT_ENABLED, ...(parsed.enabled || {}) },
-            params: { ...DEFAULT_PARAMS, ...(parsed.params || {}) }
+            params: { ...DEFAULT_PARAMS, ...(parsed.params || {}) },
+            styles: { ...DEFAULT_INDICATOR_STYLES, ...(parsed.styles || {}) }
         };
     } catch {
         return null;
@@ -122,8 +158,12 @@ export function CandleChart({
     const [chartType, setChartType] = useState(saved?.chartType || 'candle');
     const [enabled, setEnabled] = useState(saved?.enabled || DEFAULT_ENABLED);
     const [params, setParams] = useState(saved?.params || DEFAULT_PARAMS);
+    const [indicatorStyles, setIndicatorStyles] = useState(saved?.styles || DEFAULT_INDICATOR_STYLES);
     const [chartReady, setChartReady] = useState(0);
     const [hover, setHover] = useState(null);
+    const [indicatorSettingsOpen, setIndicatorSettingsOpen] = useState(false);
+    const [settingsIndicator, setSettingsIndicator] = useState('supertrend');
+    const [settingsTab, setSettingsTab] = useState('inputs');
 
     const data = useMemo(
         () => mergeLiveCandle(candles, liveCandle, INTERVAL_SECONDS[interval] || 60),
@@ -147,8 +187,8 @@ export function CandleChart({
     }), [data, enabled, params, volumeAvailable]);
 
     useEffect(() => {
-        localStorage.setItem(PREF_KEY, JSON.stringify({ chartType, enabled, params }));
-    }, [chartType, enabled, params]);
+        localStorage.setItem(PREF_KEY, JSON.stringify({ chartType, enabled, params, styles: indicatorStyles }));
+    }, [chartType, enabled, params, indicatorStyles]);
 
     useEffect(() => {
         if (!hostRef.current) return undefined;
@@ -252,24 +292,24 @@ export function CandleChart({
         safeApplySeries(bag.price, pricePoints, canLivePatch);
 
         const wanted = new Map();
-        if (enabled.sma) wanted.set('sma', lineSpec('#38bdf8', studies.sma));
-        if (enabled.ema) wanted.set('ema', lineSpec('#f59e0b', studies.ema));
+        if (enabled.sma) wanted.set('sma', lineSpec(indicatorStyles.sma, studies.sma));
+        if (enabled.ema) wanted.set('ema', lineSpec(indicatorStyles.ema, studies.ema));
         if (enabled.bb && studies.bb) {
-            wanted.set('bbU', lineSpec('#a78bfa', studies.bb.upper));
-            wanted.set('bbM', lineSpec('#c4b5fd', studies.bb.middle, LineStyle.Dashed));
-            wanted.set('bbL', lineSpec('#a78bfa', studies.bb.lower));
+            wanted.set('bbU', lineSpec(indicatorStyles.bb, studies.bb.upper));
+            wanted.set('bbM', lineSpec(indicatorStyles.bb, studies.bb.middle, LineStyle.Dashed));
+            wanted.set('bbL', lineSpec(indicatorStyles.bb, studies.bb.lower));
         }
-        if (enabled.vwap) wanted.set('vwap', lineSpec('#e879f9', studies.vwap));
+        if (enabled.vwap) wanted.set('vwap', lineSpec(indicatorStyles.vwap, studies.vwap));
         if (enabled.supertrend && studies.supertrend) {
-            wanted.set('stUp', lineSpec('#22c55e', studies.supertrend.up));
-            wanted.set('stDn', lineSpec('#f43f5e', studies.supertrend.down));
+            wanted.set('stUp', lineSpec(indicatorStyles.supertrendUp, studies.supertrend.up));
+            wanted.set('stDn', lineSpec(indicatorStyles.supertrendDown, studies.supertrend.down));
         }
         if (enabled.ichimoku && studies.ichimoku) {
-            wanted.set('tenkan', lineSpec('#fb7185', studies.ichimoku.tenkan, LineStyle.Solid, 1));
-            wanted.set('kijun', lineSpec('#38bdf8', studies.ichimoku.kijun, LineStyle.Solid, 1));
-            wanted.set('spanA', lineSpec('#34d399', studies.ichimoku.spanA, LineStyle.Solid, 1));
-            wanted.set('spanB', lineSpec('#f87171', studies.ichimoku.spanB, LineStyle.Solid, 1));
-            wanted.set('chikou', lineSpec('#facc15', studies.ichimoku.chikou, LineStyle.Dashed, 1));
+            wanted.set('tenkan', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.tenkan, LineStyle.Solid, 1));
+            wanted.set('kijun', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.kijun, LineStyle.Solid, 1));
+            wanted.set('spanA', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.spanA, LineStyle.Solid, 1));
+            wanted.set('spanB', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.spanB, LineStyle.Solid, 1));
+            wanted.set('chikou', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.chikou, LineStyle.Dashed, 1));
         }
 
         const panes = [];
@@ -283,38 +323,38 @@ export function CandleChart({
         if (enabled.volume) {
             wanted.set('volume', {
                 type: 'hist',
-                options: { priceScaleId: 'volume', priceLineVisible: false, lastValueVisible: false },
+                options: { color: indicatorStyles.volume, priceScaleId: 'volume', priceLineVisible: false, lastValueVisible: false },
                 data: studies.volume
             });
         }
         if (enabled.rsi) {
             wanted.set('rsi', {
                 type: 'line',
-                options: { color: '#fbbf24', lineWidth: 2, priceScaleId: 'rsi', priceLineVisible: false },
+                options: { color: indicatorStyles.rsi, lineWidth: 2, priceScaleId: 'rsi', priceLineVisible: false },
                 data: studies.rsi,
                 guides: [30, 70]
             });
         }
         if (enabled.macd && studies.macd) {
-            wanted.set('macdHist', { type: 'hist', options: { priceScaleId: 'macd', priceLineVisible: false, lastValueVisible: false }, data: studies.macd.histogram });
-            wanted.set('macd', { type: 'line', options: { color: '#22d3ee', lineWidth: 2, priceScaleId: 'macd', priceLineVisible: false, lastValueVisible: false }, data: studies.macd.line });
-            wanted.set('macdSig', { type: 'line', options: { color: '#fb7185', lineWidth: 1, priceScaleId: 'macd', priceLineVisible: false, lastValueVisible: false }, data: studies.macd.signal });
+            wanted.set('macdHist', { type: 'hist', options: { color: indicatorStyles.macd, priceScaleId: 'macd', priceLineVisible: false, lastValueVisible: false }, data: studies.macd.histogram });
+            wanted.set('macd', { type: 'line', options: { color: indicatorStyles.macd, lineWidth: 2, priceScaleId: 'macd', priceLineVisible: false, lastValueVisible: false }, data: studies.macd.line });
+            wanted.set('macdSig', { type: 'line', options: { color: indicatorStyles.macdSignal, lineWidth: 1, priceScaleId: 'macd', priceLineVisible: false, lastValueVisible: false }, data: studies.macd.signal });
         }
         if (enabled.stoch && studies.stoch) {
-            wanted.set('stochK', { type: 'line', options: { color: '#67e8f9', lineWidth: 2, priceScaleId: 'stoch', priceLineVisible: false, lastValueVisible: false }, data: studies.stoch.k });
+            wanted.set('stochK', { type: 'line', options: { color: indicatorStyles.stoch, lineWidth: 2, priceScaleId: 'stoch', priceLineVisible: false, lastValueVisible: false }, data: studies.stoch.k });
             wanted.set('stochD', { type: 'line', options: { color: '#f9a8d4', lineWidth: 1, priceScaleId: 'stoch', priceLineVisible: false, lastValueVisible: false }, data: studies.stoch.d });
         }
         if (enabled.atr) {
             wanted.set('atr', {
                 type: 'line',
-                options: { color: '#94a3b8', lineWidth: 2, priceScaleId: 'atr', priceLineVisible: false },
+                options: { color: indicatorStyles.atr, lineWidth: 2, priceScaleId: 'atr', priceLineVisible: false },
                 data: studies.atr
             });
         }
         if (enabled.obv) {
             wanted.set('obv', {
                 type: 'line',
-                options: { color: '#a3e635', lineWidth: 2, priceScaleId: 'obv', priceLineVisible: false },
+                options: { color: indicatorStyles.obv, lineWidth: 2, priceScaleId: 'obv', priceLineVisible: false },
                 data: studies.obv
             });
         }
@@ -372,10 +412,15 @@ export function CandleChart({
         syncRef.current = { key: structureKey, length: data.length, lastTime };
         const fitKey = `${symbol}|${interval}|${data[0]?.time || 0}`;
         if (data.length && fitKeyRef.current !== fitKey) {
-            chart.timeScale().fitContent();
+            const last = data.length - 1;
+            const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
+            chart.timeScale().setVisibleLogicalRange({
+                from: Math.max(0, last - visibleBars),
+                to: last + 3
+            });
             fitKeyRef.current = fitKey;
         }
-    }, [chartReady, chartType, data, enabled, studies, symbol, interval]);
+    }, [chartReady, chartType, data, enabled, studies, symbol, interval, indicatorStyles]);
 
     const feedStatus = useMemo(() => {
         const state = feedState?.state || 'DISCONNECTED';
@@ -476,47 +521,48 @@ export function CandleChart({
                 >
                     Reset
                 </button>
+                <button
+                    type="button"
+                    onClick={() => {
+                        setSettingsIndicator('supertrend');
+                        setSettingsTab('inputs');
+                        setIndicatorSettingsOpen(true);
+                    }}
+                    className="rounded bg-cyan-500/15 border border-cyan-500/30 px-2 py-0.5 text-[11px] font-bold text-cyan-300"
+                >
+                    ⚙ Indicator Settings
+                </button>
             </div>
 
             <div className="flex flex-wrap gap-1">
                 {INDICATORS.map((item) => (
-                    <button
+                    <div
                         key={item.id}
-                        type="button"
-                        onClick={() => setEnabled((current) => ({ ...current, [item.id]: !current[item.id] }))}
-                        className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
-                            enabled[item.id]
-                                ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
-                                : 'border-slate-700 bg-slate-900 text-slate-500'
-                        }`}
+                        className={`flex items-center rounded-full border ${enabled[item.id] ? 'border-cyan-500/40 bg-cyan-500/15' : 'border-slate-700 bg-slate-900'}`}
                     >
-                        {item.label}
-                    </button>
+                        <button
+                            key={`${item.id}-toggle`}
+                            type="button"
+                            onClick={() => setEnabled((current) => ({ ...current, [item.id]: !current[item.id] }))}
+                            className={`px-2 py-0.5 text-[10px] font-bold ${enabled[item.id] ? 'text-cyan-200' : 'text-slate-500'}`}
+                        >
+                            {item.label}
+                        </button>
+                        <button
+                            key={`${item.id}-settings`}
+                            type="button"
+                            onClick={() => {
+                                setSettingsIndicator(item.id);
+                                setSettingsTab('inputs');
+                                setIndicatorSettingsOpen(true);
+                            }}
+                            className="px-1.5 py-0.5 text-[11px] text-slate-400 hover:text-cyan-300"
+                            title={`Configure ${item.label}`}
+                        >
+                            ⚙
+                        </button>
+                    </div>
                 ))}
-            </div>
-
-            <details className="text-[10px] text-slate-400">
-                <summary className="cursor-pointer select-none text-slate-500">Periods — overlays price scale pe, oscillators alag pane pe</summary>
-                <div className="mt-2 flex flex-wrap gap-2">
-                    <Num label="SMA" value={params.sma} onChange={(value) => setParams((current) => ({ ...current, sma: value }))} />
-                    <Num label="EMA" value={params.ema} onChange={(value) => setParams((current) => ({ ...current, ema: value }))} />
-                    <Num label="BB" value={params.bbPeriod} onChange={(value) => setParams((current) => ({ ...current, bbPeriod: value }))} />
-                    <Num label="BB x" value={params.bbMult} step="0.1" onChange={(value) => setParams((current) => ({ ...current, bbMult: value }))} />
-                    <Num label="RSI" value={params.rsi} onChange={(value) => setParams((current) => ({ ...current, rsi: value }))} />
-                    <Num label="MACD f" value={params.macdFast} onChange={(value) => setParams((current) => ({ ...current, macdFast: value }))} />
-                    <Num label="MACD s" value={params.macdSlow} onChange={(value) => setParams((current) => ({ ...current, macdSlow: value }))} />
-                    <Num label="Sig" value={params.macdSignal} onChange={(value) => setParams((current) => ({ ...current, macdSignal: value }))} />
-                    <Num label="Stoch" value={params.stochK} onChange={(value) => setParams((current) => ({ ...current, stochK: value }))} />
-                    <Num label="ATR" value={params.atr} onChange={(value) => setParams((current) => ({ ...current, atr: value }))} />
-                    <Num label="ST" value={params.stPeriod} onChange={(value) => setParams((current) => ({ ...current, stPeriod: value }))} />
-                    <Num label="ST x" value={params.stMult} step="0.1" onChange={(value) => setParams((current) => ({ ...current, stMult: value }))} />
-                </div>
-            </details>
-
-            <div className="flex min-h-4 flex-wrap gap-x-3 text-[10px] text-slate-400">
-                <span className="text-slate-200">{formatHover(hover, chartType) || `${data.length} bars`}</span>
-                {readouts.map((item) => <span key={item}>{item}</span>)}
-                {enabled.vwap && !volumeAvailable && <span className="text-amber-300">VWAP ke liye volume chahiye</span>}
             </div>
 
             {chartNotice && (
@@ -531,6 +577,109 @@ export function CandleChart({
                     </div>
                 )}
             </div>
+
+            {indicatorSettingsOpen && (
+                <div className="fixed inset-0 z-[90] flex items-end justify-center bg-slate-950/75 p-0 backdrop-blur-sm sm:items-center sm:p-4">
+                    <div className="w-full max-w-md rounded-t-2xl border border-slate-700 bg-slate-950 shadow-2xl sm:rounded-2xl">
+                        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+                            <h2 className="text-base font-bold text-slate-100">
+                                {INDICATORS.find((item) => item.id === settingsIndicator)?.label || 'Indicator'} Settings
+                            </h2>
+                            <button type="button" onClick={() => setIndicatorSettingsOpen(false)} className="rounded-lg px-2 py-1 text-lg text-slate-400 hover:bg-slate-800 hover:text-white">×</button>
+                        </div>
+
+                        <div className="flex border-b border-slate-800 px-4">
+                            {{
+                                inputs: 'Inputs',
+                                style: 'Style',
+                                visibility: 'Visibility'
+                            }[settingsTab]}
+                        </div>
+
+                        <div className="max-h-[55vh] overflow-y-auto p-4">
+                            {settingsTab === 'inputs' && (
+                                <div className="space-y-3">
+                                    {(INDICATOR_PARAM_FIELDS[settingsIndicator] || []).length > 0 ? (
+                                        (INDICATOR_PARAM_FIELDS[settingsIndicator] || []).map((field) => (
+                                            <label key={field.key} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-300">
+                                                <span>{field.label}</span>
+                                                <input
+                                                    type="number"
+                                                    min={field.min || 1}
+                                                    step={field.step || '1'}
+                                                    value={params[field.key]}
+                                                    onChange={(event) => {
+                                                        const next = Number(event.target.value);
+                                                        if (Number.isFinite(next)) setParams((current) => ({ ...current, [field.key]: next }));
+                                                    }}
+                                                    className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-right text-slate-100 outline-none focus:border-cyan-500"
+                                                />
+                                            </label>
+                                        ))
+                                    ) : (
+                                        <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-4 text-sm text-slate-400">
+                                            This indicator has no adjustable periods.
+                                        </div>
+                                    )}
+                                </div>
+                            )}
+
+                            {settingsTab === 'style' && (
+                                <div className="space-y-3">
+                                    {(INDICATOR_STYLE_FIELDS[settingsIndicator] || []).map((field) => (
+                                        <label key={field.key} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-300">
+                                            <span>{field.label}</span>
+                                            <input
+                                                type="color"
+                                                value={indicatorStyles[field.key] || '#38bdf8'}
+                                                onChange={(event) => setIndicatorStyles((current) => ({ ...current, [field.key]: event.target.value }))
+                                                }
+                                                className="h-9 w-16 cursor-pointer rounded border border-slate-700 bg-slate-950"
+                                            />
+                                        </label>
+                                    ))}
+                                </div>
+                            )}
+
+                            {settingsTab === 'visibility' && (
+                                <label className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-3 text-sm text-slate-300">
+                                    <div>
+                                        <div className="font-semibold">Show on chart</div>
+                                        <div className="mt-0.5 text-xs text-slate-500">Enable or disable this indicator</div>
+                                    </div>
+                                    <input
+                                        type="checkbox"
+                                        checked={Boolean(enabled[settingsIndicator])}
+                                        onChange={(event) => setEnabled((current) => ({ ...current, [settingsIndicator]: event.target.checked }))
+                                        }
+                                        className="h-5 w-5 accent-cyan-500"
+                                    />
+                                </label>
+                            )}
+                        </div>
+
+                        <div className="flex items-center justify-between border-t border-slate-800 px-4 py-3">
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setParams((current) => ({ ...current, ...DEFAULT_PARAMS }));
+                                    setIndicatorStyles((current) => ({ ...current, ...DEFAULT_INDICATOR_STYLES }));
+                                }}
+                                className="rounded-lg px-3 py-2 text-xs font-semibold text-slate-400 hover:bg-slate-800"
+                            >
+                                Reset All
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setIndicatorSettingsOpen(false)}
+                                className="rounded-lg bg-cyan-500 px-5 py-2 text-sm font-bold text-slate-950 hover:bg-cyan-400"
+                            >
+                                OK
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

@@ -107,4 +107,53 @@ describe('Stage 1: Broker Adapter & Live-Order Guard', () => {
         expect(paperBroker.positions).toHaveLength(0);
         expect(paperBroker.orders).toHaveLength(0);
     });
+
+    it('tracks option position details and closed position history', async () => {
+        const paperBroker = new PaperBroker();
+        const router = new BrokerRouter({ paperBroker });
+
+        await router.placeOrder({
+            tradingsymbol: 'NIFTY24DEC25000CE',
+            name: 'NIFTY',
+            instrumentType: 'OPTIDX',
+            strikePrice: 25000,
+            expiryDate: '24DEC2026',
+            optionType: 'CE',
+            transactiontype: 'BUY',
+            ordertype: 'MARKET',
+            producttype: 'INTRADAY',
+            quantity: 25,
+            price: 120
+        });
+
+        const open = await router.getPositions();
+        expect(open.data).toHaveLength(1);
+        expect(open.data[0]).toMatchObject({
+            stockName: 'NIFTY',
+            strikePrice: 25000,
+            expiryDate: '24DEC2026',
+            optionType: 'CE',
+            status: 'Open'
+        });
+
+        await router.placeOrder({
+            tradingsymbol: 'NIFTY24DEC25000CE',
+            name: 'NIFTY',
+            instrumentType: 'OPTIDX',
+            strikePrice: 25000,
+            expiryDate: '24DEC2026',
+            optionType: 'CE',
+            transactiontype: 'SELL',
+            ordertype: 'MARKET',
+            producttype: 'INTRADAY',
+            quantity: 25,
+            price: 130
+        });
+
+        const closed = await paperBroker.getClosedPositions();
+        expect(closed.data).toHaveLength(1);
+        expect(closed.data[0].status).toBe('Closed');
+        expect(closed.data[0].pnl).toBe(250);
+        expect(closed.data[0].exitPrice).toBe(130);
+    });
 });

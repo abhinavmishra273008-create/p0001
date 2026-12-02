@@ -6,15 +6,22 @@
 export class LiveBroker {
     sessionManager;
     isPaperMode;
+    isLiveTradingEnabled;
 
-    constructor(sessionManager, isPaperMode = () => false) {
+    constructor(sessionManager, isPaperMode = () => false, isLiveTradingEnabled = () => true) {
         this.sessionManager = sessionManager;
         this.isPaperMode = typeof isPaperMode === 'function' ? isPaperMode : () => Boolean(isPaperMode);
+        this.isLiveTradingEnabled = typeof isLiveTradingEnabled === 'function'
+            ? isLiveTradingEnabled
+            : () => Boolean(isLiveTradingEnabled);
     }
 
     assertLiveOrderAllowed(action) {
         if (this.isPaperMode()) {
             throw new Error(`LIVE_ORDER_BLOCKED_IN_PAPER_MODE: "${action}" is forbidden while PAPER mode is active.`);
+        }
+        if (!this.isLiveTradingEnabled()) {
+            throw new Error('LIVE_TRADING_DISABLED: real orders are blocked until ENABLE_TRADING=true.');
         }
     }
 

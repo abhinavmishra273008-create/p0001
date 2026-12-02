@@ -6,4 +6,6 @@ coverage/
 !.env.example
 backend/.cache/
 frontend/.cache/
+.data/
+audit/
 *.log

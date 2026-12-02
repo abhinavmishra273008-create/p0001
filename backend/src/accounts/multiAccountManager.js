@@ -1,0 +1,188 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { SessionManager } from '../auth/sessionManager.js';
+import { PaperBroker } from '../broker/paperBroker.js';
+import { LiveBroker } from '../broker/liveBroker.js';
+import { BrokerRouter, BROKER_MODES } from '../broker/brokerAdapter.js';
+import { SecureAccountStore } from './secureAccountStore.js';
+import { env } from '../config.js';
+
+export class MultiAccountManager extends EventEmitter {
+    constructor({ store, initialMode = 'PAPER' } = {}) {
+        super();
+        this.store = store;
+        this.initialMode = initialMode;
+        this.accounts = new Map();
+        this.pollTimer = null;
+    }
+
+    async init() {
+        const stored = await this.store.load();
+        for (const record of stored) await this.restore(record);
+    }
+
+    async restore(record) {
+        if (!record?.id || this.accounts.size >= 3) return;
+        const sessionManager = new SessionManager(record.credentials);
+        const paperBroker = new PaperBroker();
+        const liveBroker = new LiveBroker(sessionManager, () => false, () => env.ENABLE_TRADING);
+        const brokerRouter = new BrokerRouter({ paperBroker, liveBroker, initialMode: record.mode || this.initialMode });
+        this.accounts.set(record.id, {
+            id: record.id,
+            label: record.label,
+            enabled: record.enabled !== false,
+            quantity: Number(record.quantity || 1),
+            lotSize: Number(record.lotSize || 1),
+            credentials: record.credentials,
+            sessionManager,
+            paperBroker,
+            liveBroker,
+            brokerRouter,
+            snapshot: null,
+            lastError: null
+        });
+    }
+
+    async addAccount({ label, apiKey, clientCode, pin, totpSecret, quantity = 1, lotSize = 1, enabled = true }) {
+        if (this.accounts.size >= 3) throw new Error('Maximum of 3 trading accounts allowed');
+        if (!apiKey || !clientCode || !pin || !totpSecret) throw new Error('apiKey, clientCode, pin and totpSecret are required');
+        const id = `ACC-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        await this.restore({
+            id,
+            label: String(label || clientCode),
+            enabled,
+            quantity,
+            lotSize,
+            mode: BROKER_MODES.PAPER,
+            credentials: { apiKey, clientCode, pin, totpSecret }
+        });
+        await this.persist();
+        await this.connect(id);
+        return this.list()[findIndexSafe(this.list(), id)];
+    }
+
+    async persist() {
+        const records = Array.from(this.accounts.values()).map((account) => ({
+            id: account.id,
+            label: account.label,
+            enabled: account.enabled,
+            quantity: account.quantity,
+            lotSize: account.lotSize,
+            mode: account.brokerRouter.getMode(),
+            credentials: account.credentials
+        }));
+        await this.store.save(records);
+    }
+
+    async connect(id) {
+        const account = this.accounts.get(id);
+        if (!account) throw new Error('Trading account not found');
+        try {
+            await account.sessionManager.getValidSession();
+            account.lastError = null;
+            await this.pollAccount(id);
+            return { ok: true, id };
+        } catch (error) {
+            account.lastError = error instanceof Error ? error.message : String(error);
+            return { ok: false, id, error: account.lastError };
+        }
+    }
+
+    async setEnabled(id, enabled) {
+        const account = this.accounts.get(id);
+        if (!account) throw new Error('Trading account not found');
+        account.enabled = Boolean(enabled);
+        await this.persist();
+        return this.publicAccount(account);
+    }
+
+    async updateSettings(id, settings) {
+        const account = this.accounts.get(id);
+        if (!account) throw new Error('Trading account not found');
+        if (settings.label !== undefined) account.label = String(settings.label).trim() || account.label;
+        if (settings.quantity !== undefined) account.quantity = Math.max(1, Number(settings.quantity) || 1);
+        if (settings.lotSize !== undefined) account.lotSize = Math.max(1, Number(settings.lotSize) || 1);
+        await this.persist();
+        return this.publicAccount(account);
+    }
+
+    async removeAccount(id) {
+        if (!this.accounts.delete(id)) throw new Error('Trading account not found');
+        await this.persist();
+        return { ok: true };
+    }
+
+    publicAccount(account) {
+        const snapshot = account.snapshot;
+        return {
+            id: account.id,
+            label: account.label,
+            enabled: account.enabled,
+            quantity: account.quantity,
+            lotSize: account.lotSize,
+            mode: account.brokerRouter.getMode(),
+            connected: Boolean(account.sessionManager.tokens),
+            lastError: account.lastError,
+            snapshot: snapshot || null
+        };
+    }
+
+    list() {
+        return Array.from(this.accounts.values()).map((account) => this.publicAccount(account));
+    }
+
+    getAccount(id) {
+        return this.accounts.get(id) || null;
+    }
+
+    startPolling(intervalMs = 30_000) {
+        if (this.pollTimer) return;
+        void this.pollAll();
+        this.pollTimer = setInterval(() => void this.pollAll(), intervalMs);
+    }
+
+    stopPolling() {
+        if (this.pollTimer) clearInterval(this.pollTimer);
+        this.pollTimer = null;
+    }
+
+    async pollAll() {
+        await Promise.all(Array.from(this.accounts.keys()).map((id) => this.pollAccount(id)));
+        this.emit('snapshot', this.list());
+    }
+
+    async pollAccount(id) {
+        const account = this.accounts.get(id);
+        if (!account || !account.enabled) return account?.snapshot;
+        try {
+            await account.sessionManager.getValidSession();
+            const sdk = account.sessionManager.getSdk();
+            const [positions, rms] = await Promise.all([
+                sdk.getPosition().catch(() => null),
+                sdk.getRMS().catch(() => null)
+            ]);
+            const positionsData = Array.isArray(positions?.data) ? positions.data : [];
+            const rmsData = rms?.data || {};
+            const dayPnl = positionsData.reduce((total, position) => total + (Number(position.pnl || 0) || 0), 0);
+            account.snapshot = {
+                positions: positionsData,
+                margin: {
+                    availableCash: Number(rmsData.availablecash || rmsData.net || 0),
+                    netMargin: Number(rmsData.net || 0),
+                    collateral: Number(rmsData.collateral || 0),
+                    utilisedMargin: Number(rmsData.utiliseddebits || rmsData.utilisedexposure || 0)
+                },
+                dayPnl,
+                updatedAt: Date.now()
+            };
+            account.lastError = null;
+        } catch (error) {
+            account.lastError = error instanceof Error ? error.message : String(error);
+        }
+        return account.snapshot;
+    }
+}
+
+function findIndexSafe(items, id) {
+    return items.findIndex((item) => item.id === id);
+}

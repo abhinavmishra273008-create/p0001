@@ -95,6 +95,27 @@ export async function registerApiRoutes(app, deps) {
         return { ok: true };
     });
 
+    app.post('/api/profile/change-password', async (request, reply) => {
+        const token = request.cookies.dash_auth
+            || authTokenFromHeader(request.headers.authorization)
+            || request.query?.token;
+        if (!token || !deps.hasDashboardSession(token)) {
+            return reply.status(401).send({ error: 'Not authenticated' });
+        }
+        const body = z.object({ 
+            oldPassword: z.string().min(1), 
+            newPassword: z.string().min(8, 'New password must be at least 8 characters') 
+        }).parse(request.body);
+        if (!deps.verifyDashboardPassword(body.oldPassword)) {
+            return reply.status(401).send({ error: 'Current password is incorrect' });
+        }
+        if (body.oldPassword === body.newPassword) {
+            return reply.status(400).send({ error: 'New password must be different from current password' });
+        }
+        await deps.updateDashboardPassword(body.newPassword);
+        return { ok: true, message: 'Password changed successfully. It will still work after a server restart.' };
+    });
+
     app.get('/api/instruments/search', async (request) => {
         const query = z.object({ q: z.string().min(1) }).parse(request.query);
         const data = deps.instrumentService.search(query.q, 30);
@@ -140,10 +161,12 @@ export async function registerApiRoutes(app, deps) {
             const data = paperRes?.data || paperRes || {};
             const posRes = await deps.brokerRouter.getPositions().catch(() => ({ data: [] }));
             const positions = Array.isArray(posRes?.data) ? posRes.data : [];
+            const closedRes = await deps.brokerRouter.getClosedPositions().catch(() => ({ data: [] }));
+            const closedPositions = Array.isArray(closedRes?.data) ? closedRes.data : [];
             const coins = data.coins ?? 10000;
             return {
                 isPaper: true,
-                currency: 'COINS',
+                currency: 'INR',
                 coins,
                 margin: {
                     availableCash: coins,
@@ -152,10 +175,32 @@ export async function registerApiRoutes(app, deps) {
                 dayPnl: data.dayPnl ?? 0,
                 realizedPnl: data.realizedPnl ?? 0,
                 unrealizedPnl: data.unrealizedPnl ?? 0,
-                positions
+                positions: { data: positions },
+                positionHistory: [...positions.map((position) => ({ ...position, status: 'Open' })), ...closedPositions]
             };
         }
-        return deps.accountService.getSnapshot();
+        const snapshot = deps.accountService.getSnapshot();
+        const rawPositions = Array.isArray(snapshot?.positions?.data) ? snapshot.positions.data : [];
+        const enrichedPositions = rawPositions.map((position) => {
+            const symbol = position.tradingsymbol || position.symbolname;
+            const instrument = symbol ? deps.instrumentService.getBySymbol(symbol) : null;
+            return {
+                ...position,
+                symbolname: instrument?.name || position.symbolname || position.tradingsymbol || symbol,
+                stockName: instrument?.name || position.symbolname || position.tradingsymbol || symbol,
+                strikePrice: instrument?.strike ?? position.strikePrice ?? null,
+                expiryDate: instrument?.expiry || position.expiryDate || null,
+                optionType: instrument?.instrumentType === 'OPTIDX' || instrument?.instrumentType === 'OPTSTK'
+                    ? (String(symbol).endsWith('CE') ? 'CE' : String(symbol).endsWith('PE') ? 'PE' : '-')
+                    : '-',
+                status: 'Open'
+            };
+        });
+        return {
+            ...snapshot,
+            positions: { data: enrichedPositions },
+            positionHistory: enrichedPositions
+        };
     });
 
     app.post('/api/candles', async (request, reply) => {
@@ -184,22 +229,15 @@ export async function registerApiRoutes(app, deps) {
             exchange,
             symboltoken,
             interval: body.interval,
-            fromdate: body.fromdate,
-            todate: body.todate,
-            symbol: symbol || null
+            symbol: symbol || null,
+            allowBroker: true
         });
-        if (!result.ok && (!Array.isArray(result.candles) || result.candles.length === 0)) {
-            return reply.status(503).send({
-                error: result.error || result.message || 'Historical candles unavailable',
-                message: result.message || result.error,
-                data: []
-            });
-        }
         return {
             ok: true,
             data: result.candles,
             count: result.candles.length,
             fromCache: result.fromCache ?? false,
+            source: result.source || 'disk',
             stale: result.stale ?? false,
             message: result.message || null
         };
@@ -218,8 +256,10 @@ export async function registerApiRoutes(app, deps) {
             confirmLive: z.boolean().optional()
         }).parse(request.body);
 
-        if (!deps.brokerRouter) {
-            return reply.status(503).send({ error: 'Broker router unavailable' });
+        if (body.mode === 'LIVE' && !env.ENABLE_TRADING) {
+            return reply.status(403).send({
+                error: 'Live trading is disabled. Set ENABLE_TRADING=true only after the client approves real orders.'
+            });
         }
 
         try {
@@ -241,7 +281,7 @@ export async function registerApiRoutes(app, deps) {
     app.post('/api/broker/reset-paper', async () => {
         if (!deps.brokerRouter) return { ok: false, error: 'Broker router unavailable' };
         const res = await deps.brokerRouter.resetPaper(10000);
-        return { ok: true, data: res?.data || res, message: 'Paper balance reset to 🪙 10,000 Coins' };
+        return { ok: true, data: res?.data || res, message: 'Paper balance reset to ₹10,000' };
     });
 
     // Option Chain & F&O APIs
@@ -360,6 +400,13 @@ export async function registerApiRoutes(app, deps) {
                     exchange: symbolRef.exchange,
                     ordertype: body.orderType,
                     producttype: body.productType,
+                    name: symbolRef.name,
+                    instrumentType: symbolRef.instrumentType,
+                    strikePrice: symbolRef.strike,
+                    expiryDate: symbolRef.expiry,
+                    optionType: symbolRef.instrumentType === 'OPTIDX' || symbolRef.instrumentType === 'OPTSTK'
+                        ? (symbolRef.symbol.endsWith('CE') ? 'CE' : symbolRef.symbol.endsWith('PE') ? 'PE' : '-')
+                        : '-',
                     quantity: body.quantity,
                     price: paperEntry
                 });
@@ -382,6 +429,12 @@ export async function registerApiRoutes(app, deps) {
                 paperMode: true,
                 message: `Paper trade executed at ₹${paperEntry.toFixed(2)}`
             };
+        }
+
+        if (!isPaperMode && !env.ENABLE_TRADING) {
+            return reply.status(403).send({
+                error: 'Live trading is disabled. Real orders will not be sent to Angel One.'
+            });
         }
 
         const orderParams = {
@@ -451,8 +504,7 @@ export async function registerApiRoutes(app, deps) {
                 };
             } else {
                 return reply.status(400).send({
-                    error: response?.message || 'Order rejected by broker',
-                    detail: response
+                    error: response?.message || 'Order rejected by broker'
                 });
             }
         } catch (error) {
@@ -622,6 +674,114 @@ export async function registerApiRoutes(app, deps) {
     app.post('/api/risk/reset-day', async () => {
         if (deps.riskManagementService) deps.riskManagementService.resetDayIfNeeded();
         return deps.riskManagementService?.getStatus() || { ok: false, error: 'Risk management unavailable' };
+    });
+
+    app.get('/api/accounts', async () => ({
+        ok: true,
+        accounts: deps.accountManager?.list() || []
+    }));
+
+    app.post('/api/accounts', async (request, reply) => {
+        const body = z.object({
+            label: z.string().min(1).optional(),
+            apiKey: z.string().min(1),
+            clientCode: z.string().min(1),
+            pin: z.string().min(1),
+            totpSecret: z.string().min(1),
+            quantity: z.number().int().positive().default(1),
+            lotSize: z.number().int().positive().default(1),
+            enabled: z.boolean().default(true)
+        }).parse(request.body);
+        try {
+            const account = await deps.accountManager.addAccount(body);
+            return { ok: true, account };
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/accounts/:id/settings', async (request, reply) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        const body = z.object({
+            label: z.string().min(1).optional(),
+            quantity: z.number().int().positive().optional(),
+            lotSize: z.number().int().positive().optional(),
+            enabled: z.boolean().optional()
+        }).parse(request.body);
+        try {
+            if (body.enabled !== undefined) await deps.accountManager.setEnabled(params.id, body.enabled);
+            const account = await deps.accountManager.updateSettings(params.id, body);
+            return { ok: true, account };
+        } catch (error) {
+            return reply.status(404).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/accounts/:id/connect', async (request, reply) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        const result = await deps.accountManager.connect(params.id);
+        if (!result.ok) return reply.status(502).send({ ok: false, ...result });
+        return { ok: true, ...result };
+    });
+
+    app.delete('/api/accounts/:id', async (request) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        return deps.accountManager.removeAccount(params.id);
+    });
+
+    app.post('/api/trading/stop-all', async (request) => {
+        const body = z.object({ stop: z.boolean().default(true) }).parse(request.body);
+        return { ok: true, stopAll: deps.signalManager.setStopAll(body.stop) };
+    });
+
+    app.get('/api/signals/status', async () => ({ ok: true, ...deps.signalManager.getStatus() }));
+
+    app.post('/api/signals', async (request, reply) => {
+        const body = z.object({
+            signalId: z.string().optional(),
+            symbol: z.string().min(1),
+            side: z.enum(['BUY', 'SELL', 'EXIT']),
+            accountIds: z.array(z.string()).optional(),
+            quantity: z.number().int().positive().optional(),
+            orderType: z.enum(['MARKET', 'LIMIT']).default('MARKET'),
+            productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
+            variety: z.enum(['NORMAL', 'AMO']).optional(),
+            price: z.number().positive().optional(),
+            exitSide: z.enum(['BUY', 'SELL']).optional()
+        }).parse(request.body);
+        try {
+            if (deps.riskManagementService && !deps.riskManagementService.canTrade()) {
+                const status = deps.riskManagementService.getStatus();
+                return reply.status(423).send({
+                    ok: false,
+                    error: `Algo stopped: ${status.haltReason || 'risk halt active'}`
+                });
+            }
+            const result = await deps.signalManager.executeSignal(body);
+            return { ok: true, ...result };
+        } catch (error) {
+            return reply.status(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/accounts/:id/mode', async (request, reply) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        const body = z.object({ mode: z.enum(['PAPER', 'LIVE']), confirmLive: z.boolean().optional() }).parse(request.body);
+        if (body.mode === 'LIVE' && !env.ENABLE_TRADING) {
+            return reply.status(403).send({
+                ok: false,
+                error: 'Live trading is disabled. Added accounts stay in paper mode until ENABLE_TRADING=true.'
+            });
+        }
+        const account = deps.accountManager.getAccount(params.id);
+        if (!account) return reply.status(404).send({ ok: false, error: 'Trading account not found' });
+        try {
+            const result = await account.brokerRouter.setMode(body.mode, { confirmLive: Boolean(body.confirmLive) });
+            await deps.accountManager.persist();
+            return { ok: true, mode: result.mode, account: deps.accountManager.publicAccount(account) };
+        } catch (error) {
+            return reply.status(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
     });
 }
 
