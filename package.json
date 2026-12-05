@@ -15,5 +15,8 @@
   },
   "devDependencies": {
     "rollup": "npm:@rollup/wasm-node@^4.68.3"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1"
   }
 }
