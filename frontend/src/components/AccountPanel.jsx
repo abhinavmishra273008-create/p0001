@@ -51,7 +51,7 @@ function formatCurrency(value) {
     });
 }
 
-export function AccountPanel({ snapshot, brokerMode = 'PAPER', onTradeSymbol, initialSubTab = 'positions' }) {
+export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTradeSymbol, initialSubTab = 'positions' }) {
     const [subTab, setSubTab] = useState(initialSubTab);
 
     const positions = Array.isArray(snapshot?.positions?.data) ? snapshot.positions.data : [];
@@ -62,10 +62,30 @@ export function AccountPanel({ snapshot, brokerMode = 'PAPER', onTradeSymbol, in
         collateral: safeNumber(snapshot?.margin?.collateral),
         utilisedMargin: safeNumber(snapshot?.margin?.utilisedMargin)
     };
-    const dayPnl = safeNumber(snapshot?.dayPnl);
     const positionHistory = Array.isArray(snapshot?.positionHistory)
         ? snapshot.positionHistory
         : positions.map((position) => ({ ...position, status: 'Open' }));
+
+    let unrealizedDelta = 0;
+    let latestTickAt = 0;
+    for (const pos of positions) {
+        const sym = pos.tradingsymbol || pos.symbolname || pos.symbol;
+        const packet = sym ? ticks?.[sym] : null;
+        const liveTick = (!packet?.stale && packet?.tick) ? packet.tick : (!packet?.stale ? packet : null);
+        const liveLtp = safeNumber(liveTick?.ltp, 0);
+        if (liveLtp > 0) {
+            const netQty = parseInt(pos.netqty ?? pos.quantity ?? '0', 10);
+            const snapLtp = safeNumber(pos.ltp ?? pos.lastprice ?? pos.averageprice, 0);
+            if (netQty !== 0 && snapLtp > 0) {
+                unrealizedDelta += (liveLtp - snapLtp) * netQty;
+            }
+            if (packet?.updatedAt && packet.updatedAt > latestTickAt) {
+                latestTickAt = packet.updatedAt;
+            }
+        }
+    }
+    const dayPnl = safeNumber(snapshot?.dayPnl) + unrealizedDelta;
+    const lastUpdated = latestTickAt || snapshot?.updatedAt;
 
     return (
         <section className="space-y-4">
@@ -90,7 +110,7 @@ export function AccountPanel({ snapshot, brokerMode = 'PAPER', onTradeSymbol, in
                     <div className={`text-xl font-bold mt-1 ${dayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                         {dayPnl >= 0 ? '+' : ''}₹{formatCurrency(dayPnl)}
                     </div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">Updated {snapshot?.updatedAt ? new Date(snapshot.updatedAt).toLocaleTimeString() : 'connecting...'}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">Updated {lastUpdated ? new Date(lastUpdated).toLocaleTimeString() : 'connecting...'}</div>
                 </div>
             </div>
 
@@ -132,10 +152,17 @@ export function AccountPanel({ snapshot, brokerMode = 'PAPER', onTradeSymbol, in
                                         const isClosed = status.toLowerCase() === 'closed';
                                         const netQty = parseInt(pos.netqty || pos.quantity || '0', 10);
                                         const buyPrice = parseFloat(pos.buyavgprice ?? pos.avgnetprice ?? pos.averageprice ?? '0');
-                                        const ltp = parseFloat(pos.ltp ?? pos.lastprice ?? pos.averageprice ?? '0');
+                                        const sellPrice = parseFloat(pos.sellavgprice ?? pos.avgnetprice ?? pos.averageprice ?? '0');
+                                        const snapLtp = parseFloat(pos.ltp ?? pos.lastprice ?? pos.averageprice ?? '0');
+                                        const packet = !isClosed && sym ? ticks?.[sym] : null;
+                                        const liveTick = (!packet?.stale && packet?.tick) ? packet.tick : (!packet?.stale ? packet : null);
+                                        const liveLtp = safeNumber(liveTick?.ltp, 0);
+                                        const ltp = liveLtp > 0 ? liveLtp : snapLtp;
                                         const pnl = isClosed
                                             ? parseFloat(pos.pnl ?? pos.realizedPnl ?? '0')
-                                            : parseFloat(pos.pnl ?? (netQty > 0 ? (ltp - buyPrice) * netQty : '0'));
+                                            : liveLtp > 0 && netQty !== 0
+                                                ? (netQty > 0 ? (ltp - buyPrice) * netQty : (sellPrice - ltp) * Math.abs(netQty)) + safeNumber(pos.realizedPnl, 0)
+                                                : parseFloat(pos.pnl ?? (netQty > 0 ? (ltp - buyPrice) * netQty : netQty < 0 ? (sellPrice - ltp) * Math.abs(netQty) : '0'));
                                         return (
                                             <tr key={`${sym}-${idx}`} className="border-b border-slate-900/60 hover:bg-slate-950/40">
                                                 <td className="py-2.5 px-3">

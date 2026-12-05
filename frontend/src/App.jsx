@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost, setAuthToken } from './lib/api';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle } from './lib/indicators';
 import { useBackendSocket } from './hooks/useBackendSocket';
@@ -26,6 +26,8 @@ function App() {
     const [candleNotice, setCandleNotice] = useState('');
     const [liveCandle, setLiveCandle] = useState(null);
     const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
+    const prevChartSymbolRef = useRef(null);
+    const switchingTimeframeRef = useRef(false);
     const [marketHours, setMarketHours] = useState(null);
     const [brokerMode, setBrokerMode] = useState('PAPER');
     const [showLiveConfirmModal, setShowLiveConfirmModal] = useState(false);
@@ -154,13 +156,17 @@ function App() {
     // Market status polling
     useEffect(() => {
         if (!authenticated) return;
-        void apiGet('/api/health').then((health) => {
-            setMarketHours(health.marketHoursIst);
-        });
-        const timer = setInterval(() => {
-            void apiGet('/api/health').then((health) => {
+        void apiGet('/api/health')
+            .then((health) => {
                 setMarketHours(health.marketHoursIst);
-            });
+            })
+            .catch(() => {});
+        const timer = setInterval(() => {
+            void apiGet('/api/health')
+                .then((health) => {
+                    setMarketHours(health.marketHoursIst);
+                })
+                .catch(() => {});
         }, 30_000);
         return () => clearInterval(timer);
     }, [authenticated]);
@@ -180,19 +186,29 @@ function App() {
     // Subscribe to chart room and receive live updates
     useEffect(() => {
         if (!selectedSymbol) {
+            prevChartSymbolRef.current = null;
+            switchingTimeframeRef.current = false;
             setCandles([]);
             setCandleNotice('');
             setLiveCandle(null);
             return undefined;
         }
 
+        const isSameSymbol = sameSymbol(prevChartSymbolRef.current, selectedSymbol);
+        prevChartSymbolRef.current = selectedSymbol;
+        switchingTimeframeRef.current = isSameSymbol;
+
         subscribeChart(selectedSymbol, candleInterval, {
             exchange: selected?.exchange,
             symboltoken: selected?.token
         });
-        setCandles([]);
-        setLiveCandle(null);
-        setCandleNotice('Purani candles load ho rahi hain. Live update WebSocket se chalega.');
+        if (!isSameSymbol) {
+            setCandles([]);
+            setLiveCandle(null);
+            setCandleNotice('Purani candles load ho rahi hain. Live update WebSocket se chalega.');
+        } else {
+            setCandleNotice('Timeframe update ho raha hai...');
+        }
 
         let active = true;
 
@@ -203,6 +219,7 @@ function App() {
             if (!sameSymbol(event.symbol, selectedSymbol) || event.interval !== candleInterval) return;
 
             if (event.type === 'candle:update' || event.type === 'candle:final' || event.type === 'chart:update') {
+                switchingTimeframeRef.current = false;
                 setCandleNotice('');
                 if (event.type === 'candle:final') {
                     setCandles((prev) => mergeLiveCandle(prev, event.candle, INTERVAL_SECONDS[candleInterval] || 60));
@@ -218,8 +235,10 @@ function App() {
                 });
             } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
                 if (!active) return;
+                switchingTimeframeRef.current = false;
                 if (Array.isArray(event.candles) && event.candles.length > 0) {
                     setCandles(event.candles);
+                    setLiveCandle(null);
                     setCandleNotice(event.stale ? (event.message || '') : '');
                 } else if (event.message) {
                     setCandleNotice(event.message);
@@ -238,7 +257,7 @@ function App() {
     const selectedTick = selectedSymbol ? ticks[selectedSymbol] ?? null : null;
 
     useEffect(() => {
-        if (!selectedSymbol) return;
+        if (!selectedSymbol || switchingTimeframeRef.current) return;
         const tick = selectedTick?.tick || selectedTick;
         const ltp = Number(tick?.ltp);
         if (!Number.isFinite(ltp) || ltp <= 0) return;
@@ -367,7 +386,7 @@ function App() {
         );
     }
 
-    const dayPnl = accountSnapshot?.dayPnl ?? 0;
+    const dayPnl = computeLiveDayPnl(accountSnapshot, ticks);
 
     return (
         <main className="mx-auto max-w-7xl px-4 py-4 sm:px-6 space-y-4">
@@ -567,6 +586,7 @@ function App() {
             {activeNav === 'positions' && (
                 <AccountPanel
                     snapshot={accountSnapshot}
+                    ticks={ticks}
                     brokerMode={brokerMode}
                     onTradeSymbol={handleTradeFromPosition}
                     initialSubTab="positions"
@@ -655,6 +675,27 @@ function sameBar(prev, next) {
         && prev.low === next.low
         && prev.close === next.close
         && prev.volume === next.volume;
+}
+
+function computeLiveDayPnl(accountSnapshot, ticks) {
+    const baseDayPnl = Number(accountSnapshot?.dayPnl ?? 0);
+    const openPositions = Array.isArray(accountSnapshot?.positions?.data) ? accountSnapshot.positions.data : [];
+    if (openPositions.length === 0) return baseDayPnl;
+    let delta = 0;
+    for (const pos of openPositions) {
+        const sym = pos.tradingsymbol || pos.symbolname || pos.symbol;
+        const packet = sym ? ticks?.[sym] : null;
+        const liveTick = (!packet?.stale && packet?.tick) ? packet.tick : (!packet?.stale ? packet : null);
+        const liveLtp = Number(liveTick?.ltp);
+        if (!Number.isFinite(liveLtp) || liveLtp <= 0) continue;
+        const netQty = parseInt(pos.netqty ?? pos.quantity ?? '0', 10);
+        if (!netQty) continue;
+        const snapLtp = Number(pos.ltp ?? pos.lastprice ?? pos.averageprice ?? 0);
+        if (snapLtp > 0) {
+            delta += (liveLtp - snapLtp) * netQty;
+        }
+    }
+    return baseDayPnl + delta;
 }
 
 export default App;

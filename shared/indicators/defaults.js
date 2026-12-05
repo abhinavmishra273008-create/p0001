@@ -1,5 +1,5 @@
 export const INDICATOR_SOURCES = ['close', 'open', 'high', 'low', 'hl2', 'hlc3', 'ohlc4'];
-export const INDICATOR_TIMEFRAMES = ['SAME', 'ONE_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'ONE_HOUR', 'ONE_DAY'];
+export const INDICATOR_TIMEFRAMES = ['SAME', 'ONE_MINUTE', 'TWO_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'THIRTY_MINUTE', 'ONE_HOUR', 'ONE_DAY'];
 export const LINE_STYLES = ['solid', 'dashed', 'dotted'];
 
 export const INDICATOR_BOUNDS = {

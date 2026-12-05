@@ -8,10 +8,11 @@ import { SecureAccountStore } from './secureAccountStore.js';
 import { env } from '../config.js';
 
 export class MultiAccountManager extends EventEmitter {
-    constructor({ store, initialMode = 'PAPER' } = {}) {
+    constructor({ store, initialMode = 'PAPER', feedStateProvider = () => ({ state: 'LIVE' }) } = {}) {
         super();
         this.store = store;
         this.initialMode = initialMode;
+        this.feedStateProvider = feedStateProvider;
         this.accounts = new Map();
         this.pollTimer = null;
     }
@@ -25,7 +26,13 @@ export class MultiAccountManager extends EventEmitter {
         if (!record?.id || this.accounts.size >= 3) return;
         const sessionManager = new SessionManager(record.credentials);
         const paperBroker = new PaperBroker();
-        const liveBroker = new LiveBroker(sessionManager, () => false, () => env.ENABLE_TRADING);
+        const liveBroker = new LiveBroker(
+            sessionManager,
+            () => false,
+            () => env.ENABLE_TRADING,
+            () => this.feedStateProvider(),
+            { maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE }
+        );
         const brokerRouter = new BrokerRouter({ paperBroker, liveBroker, initialMode: record.mode || this.initialMode });
         this.accounts.set(record.id, {
             id: record.id,

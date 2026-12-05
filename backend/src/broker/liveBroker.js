@@ -1,3 +1,4 @@
+import { brokerCall } from './angelRateGate.js';
 /**
  * LiveBroker wraps Angel One SmartAPI order and account calls.
  * Includes a hard low-level guard that throws if Paper mode is active so
@@ -7,13 +8,22 @@ export class LiveBroker {
     sessionManager;
     isPaperMode;
     isLiveTradingEnabled;
+    isFeedTradingAllowed;
+    orderLimits;
 
-    constructor(sessionManager, isPaperMode = () => false, isLiveTradingEnabled = () => true) {
+    constructor(sessionManager, isPaperMode = () => false, isLiveTradingEnabled = () => true, isFeedTradingAllowed = () => true, orderLimits = {}) {
         this.sessionManager = sessionManager;
         this.isPaperMode = typeof isPaperMode === 'function' ? isPaperMode : () => Boolean(isPaperMode);
         this.isLiveTradingEnabled = typeof isLiveTradingEnabled === 'function'
             ? isLiveTradingEnabled
             : () => Boolean(isLiveTradingEnabled);
+        this.isFeedTradingAllowed = typeof isFeedTradingAllowed === 'function'
+            ? isFeedTradingAllowed
+            : () => Boolean(isFeedTradingAllowed);
+        this.orderLimits = {
+            maxQty: Number(orderLimits.maxQty || 50),
+            maxValue: Number(orderLimits.maxValue || 500000)
+        };
     }
 
     assertLiveOrderAllowed(action) {
@@ -25,25 +35,70 @@ export class LiveBroker {
         }
     }
 
+    assertFeedTradingAllowed(action) {
+        if (action === 'cancelOrder') return;
+        let feed;
+        try {
+            feed = this.isFeedTradingAllowed();
+        } catch {
+            feed = null;
+        }
+        const state = typeof feed === 'object' ? feed.state : feed;
+        if (state === false || feed?.isStale === true || ['STALE', 'DISCONNECTED', 'RECONNECTING', 'DEGRADED', 'CONNECTING'].includes(String(state).toUpperCase())) {
+            throw new Error('MARKET_FEED_UNSAFE: new live exposure is blocked because market feed is stale, disconnected, or reconnecting.');
+        }
+    }
+
+    validateOrderParams(params = {}) {
+        const quantity = Number(params.quantity || 0);
+        if (quantity > 0 && (!Number.isFinite(quantity) || quantity > this.orderLimits.maxQty)) {
+            throw new Error(`ORDER_QTY_LIMIT: quantity must be 1-${this.orderLimits.maxQty}.`);
+        }
+        if (quantity === 0 && !params.orderid && params.automated !== true) {
+            throw new Error(`ORDER_QTY_LIMIT: quantity must be 1-${this.orderLimits.maxQty}.`);
+        }
+        const price = Number(params.price || params.limitprice || params.ltp || 0);
+        if (price > 0 && quantity * price > this.orderLimits.maxValue) {
+            throw new Error(`ORDER_VALUE_LIMIT: estimated order value exceeds ₹${this.orderLimits.maxValue}.`);
+        }
+        if (params.automated === true) {
+            const orderType = String(params.ordertype || params.orderType || '').toUpperCase();
+            const variety = String(params.variety || '').toUpperCase();
+            if (orderType === 'MARKET' || variety === 'IOC') {
+                throw new Error('AUTOMATED_ORDER_TYPE: automated orders must use LIMIT and never IOC.');
+            }
+            if (orderType && orderType !== 'LIMIT') {
+                throw new Error('AUTOMATED_ORDER_TYPE: automated orders must use LIMIT and never IOC.');
+            }
+            if (price <= 0) {
+                throw new Error('AUTOMATED_ORDER_PRICE: automated orders must have a positive LIMIT price.');
+            }
+        }
+    }
+
     async placeOrder(params) {
         this.assertLiveOrderAllowed('placeOrder');
+        this.assertFeedTradingAllowed('placeOrder');
+        this.validateOrderParams(params);
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return sdk.placeOrder(params);
+        return brokerCall('orderMutations', () => sdk.placeOrder(params), { retryable: false });
     }
 
     async modifyOrder(params) {
         this.assertLiveOrderAllowed('modifyOrder');
+        this.assertFeedTradingAllowed('modifyOrder');
+        this.validateOrderParams(params);
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return sdk.modifyOrder(params);
+        return brokerCall('orderMutations', () => sdk.modifyOrder(params), { retryable: false });
     }
 
     async cancelOrder(params) {
         this.assertLiveOrderAllowed('cancelOrder');
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return sdk.cancelOrder(params);
+        return brokerCall('orderMutations', () => sdk.cancelOrder(params), { retryable: false });
     }
 
     async getOrderBook() {

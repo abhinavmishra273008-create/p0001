@@ -23,26 +23,37 @@ import { RiskManagementService } from './services/riskManagementService.js';
 import { SecureAccountStore } from './accounts/secureAccountStore.js';
 import { MultiAccountManager } from './accounts/multiAccountManager.js';
 import { CentralSignalManager } from './accounts/signalManager.js';
+import { DurableOrderStore } from './services/durableOrderStore.js';
+import { BrokerReconciliationService } from './services/brokerReconciliationService.js';
+import { isMutatingOriginAllowed } from './auth/requestSecurity.js';
 
 const app = Fastify({
     logger: false,
-    trustProxy: true,
+    trustProxy: env.TRUST_PROXY,
     bodyLimit: 1_000_000
 });
 const sessionManager = new SessionManager();
 const accountStore = new SecureAccountStore({
     encryptionKey: env.ACCOUNT_ENCRYPTION_KEY || crypto.createHash('sha256').update(env.COOKIE_SECRET).digest('hex')
 });
-const accountManager = new MultiAccountManager({ store: accountStore, initialMode: 'PAPER' });
+const accountManager = new MultiAccountManager({
+    store: accountStore,
+    initialMode: 'PAPER',
+    feedStateProvider: () => feedHealthManager?.getState?.() || { state: 'DISCONNECTED' }
+});
 const instrumentService = new InstrumentMasterService();
 const accountService = new AccountPollingService(sessionManager);
+
+const feedHealthManager = new FeedHealthManager();
 
 const paperBroker = new PaperBroker();
 let brokerRouter;
 const liveBroker = new LiveBroker(
     sessionManager,
     () => brokerRouter?.isPaperMode?.() ?? true,
-    () => env.ENABLE_TRADING
+    () => env.ENABLE_TRADING,
+    () => feedHealthManager.getState(),
+    { maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE }
 );
 brokerRouter = new BrokerRouter({
     paperBroker,
@@ -52,12 +63,18 @@ brokerRouter = new BrokerRouter({
 
 const candleAggregator = new CandleAggregator();
 const historicalCandleService = new HistoricalCandleService(sessionManager, candleAggregator);
-const feedHealthManager = new FeedHealthManager();
 const indicatorSettingsStore = new IndicatorSettingsStore();
+
 const riskManagementService = new RiskManagementService({
     brokerRouter,
     settingsStore: indicatorSettingsStore,
     accountService
+});
+const durableOrderStore = new DurableOrderStore();
+const brokerReconciliationService = new BrokerReconciliationService({
+    brokerRouter,
+    orderStore: durableOrderStore,
+    riskService: riskManagementService
 });
 const watchlist = new Map();
 const latestTicks = new Map();
@@ -237,8 +254,6 @@ function extractToken(request) {
         const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
         if (token.trim()) return token.trim();
     }
-    const queryToken = request.query?.token;
-    if (typeof queryToken === 'string' && queryToken.trim()) return queryToken.trim();
     const cookieToken = request.cookies?.dash_auth;
     if (typeof cookieToken === 'string' && cookieToken.trim()) return cookieToken.trim();
     return null;
@@ -366,6 +381,12 @@ feedHealthManager.on('reconnected', () => {
             void publishChart(client, symbolRef, interval, symbol, { allowBroker: false });
         }
     }
+    void durableOrderStore.reconcileAll(() => brokerRouter.getOrderBook()).catch((error) => {
+        logError('Order reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
+    });
+    void brokerReconciliationService.reconcile().catch((error) => {
+        logError('Reconnect broker reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
+    });
 });
 
 function isOriginAllowed(origin) {
@@ -451,6 +472,11 @@ async function bootstrap() {
         if (!sessionId || !hasDashboardSession(sessionId)) {
             return reply.status(401).send({ error: 'Unauthorized' });
         }
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
+            if (!isMutatingOriginAllowed(request.headers, allowedOrigins)) {
+                return reply.status(403).send({ error: 'Cross-origin mutation rejected' });
+            }
+        }
     });
 
     await registerApiRoutes(app, {
@@ -467,6 +493,7 @@ async function bootstrap() {
         accountManager,
         signalManager,
         riskManagementService,
+        durableOrderStore,
         verifyDashboardPassword: (password) => verifyDashboardPassword(password, dashboardAuth.record),
         updateDashboardPassword: async (newPassword) => {
             dashboardAuth.record = hashDashboardPassword(newPassword);
@@ -523,7 +550,7 @@ async function bootstrap() {
             feedState: feedHealthManager.getState(),
             watchlist: Array.from(watchlist.values()),
             ticks: getLatestTickRecord(),
-            accountSnapshot: accountService.getSnapshot()
+            ...(brokerRouter.isPaperMode() ? {} : { accountSnapshot: accountService.getSnapshot() })
         }));
     };
 
@@ -564,8 +591,17 @@ async function bootstrap() {
     accountManager.startPolling(30_000);
 
     await sessionManager.getValidSession();
+    await durableOrderStore.reconcileAll(() => brokerRouter.getOrderBook()).catch((error) => {
+        logError('Startup order reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
+    });
+
+    await sessionManager.getValidSession();
     streamClient.start();
     accountService.start(30_000);
+
+    const reconciliationTimer = setInterval(() => {
+        void brokerReconciliationService.reconcile();
+    }, 30_000);
 
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
     logInfo(`Backend listening on ${env.PORT}`, { mode: brokerRouter.getMode(), liveTrading: env.ENABLE_TRADING });
@@ -573,9 +609,11 @@ async function bootstrap() {
     const shutdown = async (signal) => {
         logInfo(`Shutting down (${signal})`);
         accountManager.stopPolling();
+        clearInterval(reconciliationTimer);
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();
+        clearInterval(reconciliationTimer);
         await app.close();
         process.exit(0);
     };

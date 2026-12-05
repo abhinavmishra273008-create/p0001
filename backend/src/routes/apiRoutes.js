@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
 import { brokerCall } from '../broker/angelRateGate.js';
+import crypto from 'node:crypto';
 
 const candleSchema = z.object({
     exchange: z.string().optional(),
@@ -18,7 +19,7 @@ const orderSchema = z.object({
     confirm: z.literal(true),
     symbol: z.string().min(1),
     side: z.enum(['BUY', 'SELL']),
-    orderType: z.enum(['MARKET', 'LIMIT']).default('MARKET'),
+    orderType: z.enum(['LIMIT']).default('LIMIT'),
     productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
     variety: z.enum(['NORMAL', 'AMO']).optional(),
     quantity: z.number().int().positive(),
@@ -79,15 +80,13 @@ export async function registerApiRoutes(app, deps) {
     // Lets the frontend restore an existing dashboard session after a refresh.
     app.get('/api/dashboard/session', async (request) => {
         const token = request.cookies.dash_auth
-            || authTokenFromHeader(request.headers.authorization)
-            || request.query?.token;
+            || authTokenFromHeader(request.headers.authorization);
         return { authenticated: Boolean(token && deps.hasDashboardSession(token)) };
     });
 
     app.post('/api/dashboard/logout', async (request, reply) => {
         const token = request.cookies.dash_auth
-            || authTokenFromHeader(request.headers.authorization)
-            || request.query?.token;
+            || authTokenFromHeader(request.headers.authorization);
         if (token) {
             deps.clearDashboardSession(token);
         }
@@ -97,8 +96,7 @@ export async function registerApiRoutes(app, deps) {
 
     app.post('/api/profile/change-password', async (request, reply) => {
         const token = request.cookies.dash_auth
-            || authTokenFromHeader(request.headers.authorization)
-            || request.query?.token;
+            || authTokenFromHeader(request.headers.authorization);
         if (!token || !deps.hasDashboardSession(token)) {
             return reply.status(401).send({ error: 'Not authenticated' });
         }
@@ -260,6 +258,10 @@ export async function registerApiRoutes(app, deps) {
             return reply.status(403).send({
                 error: 'Live trading is disabled. Set ENABLE_TRADING=true only after the client approves real orders.'
             });
+        }
+
+        if (body.mode === 'LIVE' && env.ENABLE_TRADING && !String(env.EXPECTED_STATIC_IPS || '').trim()) {
+            return reply.status(403).send({ ok: false, error: 'LIVE_IP_NOT_CONFIGURED: configure EXPECTED_STATIC_IPS before enabling live trading.' });
         }
 
         try {
@@ -452,6 +454,27 @@ export async function registerApiRoutes(app, deps) {
             quantity: String(body.quantity)
         };
 
+        const intentId = crypto.randomUUID();
+        const idempotencyKey = `${fingerprint}:${Math.floor(Date.now() / 3000)}`;
+        let intent = null;
+        if (deps.durableOrderStore) {
+            intent = await deps.durableOrderStore.createIntent({
+                intentId,
+                accountId: 'PRIMARY',
+                idempotencyKey,
+                params: orderParams
+            });
+            if (intent.status === 'SUBMITTED' && intent.brokerOrderId) {
+                return { ok: true, orderId: intent.brokerOrderId, duplicate: true, message: 'Existing submitted order returned; no duplicate order was sent.' };
+            }
+            if (intent.status === 'UNKNOWN') {
+                return reply.status(409).send({ ok: false, ambiguous: true, error: 'This order is UNKNOWN. Reconcile the broker Order Book before retrying.' });
+            }
+            if (intent.intentId !== intentId) {
+                return reply.status(409).send({ ok: false, duplicate: true, error: 'Duplicate order intent already exists. No duplicate broker call was sent.' });
+            }
+        }
+
         const auditDir = path.join(process.cwd(), 'audit');
         await mkdir(auditDir, { recursive: true });
         const auditEntry = {
@@ -481,6 +504,17 @@ export async function registerApiRoutes(app, deps) {
             auditEntry.status = (response && (response.status === true || response.status === 'success' || response.data?.orderid))
                 ? 'SUBMITTED'
                 : 'REJECTED';
+            if (deps.durableOrderStore && intent) {
+                if (auditEntry.status === 'SUBMITTED') {
+                    await deps.durableOrderStore.markSubmitted(
+                        intent.intentId,
+                        response.data?.orderid || response.data?.uniqueorderid || null,
+                        response
+                    );
+                } else {
+                    await deps.durableOrderStore.markRejected(intent.intentId, response);
+                }
+            }
             await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
             if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
@@ -511,11 +545,21 @@ export async function registerApiRoutes(app, deps) {
             logError('SmartAPI order placement failed or timed out', error);
             auditEntry.status = 'AMBIGUOUS_TIMEOUT';
             auditEntry.error = error instanceof Error ? error.message : String(error);
+            if (deps.durableOrderStore && intent) {
+                const reconciled = await deps.durableOrderStore.markUnknownAndReconcile(
+                    intent.intentId,
+                    () => deps.brokerRouter ? deps.brokerRouter.getOrderBook() : Promise.resolve({ data: [] })
+                );
+                auditEntry.status = reconciled?.status === 'SUBMITTED' ? 'RECONCILED_SUBMITTED' : 'UNKNOWN';
+                auditEntry.brokerOrderId = reconciled?.brokerOrderId || null;
+            }
             await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
             return reply.status(504).send({
-                error: 'Order request timed out. Please check Order History before retrying to prevent duplicate execution.',
-                ambiguous: true
+                error: 'Order request timed out. No retry was sent. Reconcile the broker Order Book before retrying.',
+                ambiguous: true,
+                status: auditEntry.status,
+                brokerOrderId: auditEntry.brokerOrderId || null
             });
         }
     });
@@ -743,7 +787,7 @@ export async function registerApiRoutes(app, deps) {
             side: z.enum(['BUY', 'SELL', 'EXIT']),
             accountIds: z.array(z.string()).optional(),
             quantity: z.number().int().positive().optional(),
-            orderType: z.enum(['MARKET', 'LIMIT']).default('MARKET'),
+            orderType: z.enum(['LIMIT']).default('LIMIT'),
             productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
             variety: z.enum(['NORMAL', 'AMO']).optional(),
             price: z.number().positive().optional(),

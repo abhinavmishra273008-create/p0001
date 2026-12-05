@@ -9,28 +9,34 @@ const HISTORY_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../
 const ANGEL_CANDLE_URL = 'https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData';
 const LOOKBACK_DAYS = {
     ONE_MINUTE: 5,
+    TWO_MINUTE: 5,
     THREE_MINUTE: 10,
     FIVE_MINUTE: 20,
     TEN_MINUTE: 40,
     FIFTEEN_MINUTE: 60,
+    THIRTY_MINUTE: 120,
     ONE_HOUR: 120,
     ONE_DAY: 365
 };
 const CHUNK_DAYS = {
     ONE_MINUTE: 1,
+    TWO_MINUTE: 1,
     THREE_MINUTE: 2,
     FIVE_MINUTE: 4,
     TEN_MINUTE: 8,
     FIFTEEN_MINUTE: 12,
+    THIRTY_MINUTE: 30,
     ONE_HOUR: 30,
     ONE_DAY: 180
 };
 const CHART_LIMIT = {
     ONE_MINUTE: 2000,
+    TWO_MINUTE: 2000,
     THREE_MINUTE: 2000,
     FIVE_MINUTE: 2000,
     TEN_MINUTE: 2000,
     FIFTEEN_MINUTE: 2000,
+    THIRTY_MINUTE: 2000,
     ONE_HOUR: 2000,
     ONE_DAY: 1000
 };
@@ -246,14 +252,14 @@ export class HistoricalCandleService {
                     const response = await brokerCall('getCandleData', () => fetchAngelCandles(sdk, {
                         exchange,
                         symboltoken: String(symboltoken),
-                        interval,
+                        interval: brokerInterval(interval),
                         fromdate: chunk.fromdate,
                         todate: chunk.todate
                     }), {
                         retryable: false,
                         dedupeKey: `candle:${key}:${chunk.id}`
                     });
-                    candles = mergeCandles(candles, this.normalizeBrokerCandles(response?.data));
+                    candles = mergeCandles(candles, this.normalizeBrokerCandles(response?.data, interval));
                     fetchedDays.add(chunk.id);
                     failedDays.delete(chunk.id);
                 } catch (error) {
@@ -360,7 +366,7 @@ export class HistoricalCandleService {
         return mergeCandles(rows, history, active ? [active] : []);
     }
 
-    normalizeBrokerCandles(rows) {
+    normalizeBrokerCandles(rows, targetInterval = null) {
         if (!Array.isArray(rows)) return [];
         const normalized = [];
         for (const row of rows) {
@@ -377,7 +383,9 @@ export class HistoricalCandleService {
                 status: 'finalized'
             });
         }
-        return mergeCandles(normalized);
+        return targetInterval === 'TWO_MINUTE'
+            ? aggregateCandles(normalized, targetInterval)
+            : mergeCandles(normalized);
     }
 
     diskPath(key) {
@@ -456,4 +464,40 @@ async function fetchAngelCandles(sdk, params) {
         throw error;
     }
     return body;
+}
+
+function brokerInterval(interval) {
+    return interval === 'TWO_MINUTE' ? 'ONE_MINUTE' : interval;
+}
+
+export function aggregateCandles(rows, interval) {
+    const seconds = {
+        TWO_MINUTE: 120,
+        THREE_MINUTE: 180,
+        FIVE_MINUTE: 300,
+        TEN_MINUTE: 600,
+        FIFTEEN_MINUTE: 900,
+        THIRTY_MINUTE: 1800,
+        ONE_HOUR: 3600
+    }[interval];
+    if (!seconds) return mergeCandles(rows);
+    const buckets = new Map();
+    for (const candle of mergeCandles(rows)) {
+        const time = Math.floor(candle.time / seconds) * seconds;
+        const current = buckets.get(time);
+        if (!current) {
+            buckets.set(time, { ...candle, time, status: 'finalized' });
+            continue;
+        }
+        buckets.set(time, {
+            time,
+            open: current.open,
+            high: Math.max(current.high, candle.high),
+            low: Math.min(current.low, candle.low),
+            close: candle.close,
+            volume: (current.volume || 0) + (candle.volume || 0),
+            status: 'finalized'
+        });
+    }
+    return Array.from(buckets.values()).sort((a, b) => a.time - b.time).slice(-2500);
 }

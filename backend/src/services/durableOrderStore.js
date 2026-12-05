@@ -1,0 +1,151 @@
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+
+export class DurableOrderStore {
+    constructor({ filePath = path.join(process.cwd(), '.data', 'order-intents.json') } = {}) {
+        this.filePath = filePath;
+        this.intents = new Map();
+        this.loaded = false;
+        this.writeQueue = Promise.resolve();
+    }
+
+    async load() {
+        if (this.loaded) return;
+        try {
+            const raw = JSON.parse(await readFile(this.filePath, 'utf8'));
+            for (const intent of raw?.intents || []) {
+                if (intent?.intentId) this.intents.set(intent.intentId, intent);
+            }
+        } catch (error) {
+            if (error?.code !== 'ENOENT') throw error;
+        }
+        this.loaded = true;
+    }
+
+    async persist() {
+        await mkdir(path.dirname(this.filePath), { recursive: true });
+        const tempPath = `${this.filePath}.tmp`;
+        const payload = JSON.stringify({
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            intents: Array.from(this.intents.values())
+        }, null, 2);
+        await writeFile(tempPath, payload, { mode: 0o600 });
+        await rename(tempPath, this.filePath);
+    }
+
+    enqueueWrite(operation) {
+        const next = this.writeQueue.catch(() => {}).then(operation);
+        this.writeQueue = next.catch(() => {});
+        return next;
+    }
+
+    async createIntent({ intentId, accountId = 'PRIMARY', idempotencyKey = intentId, params = {} }) {
+        await this.load();
+        for (const existing of this.intents.values()) {
+            if (existing.idempotencyKey === idempotencyKey) return existing;
+        }
+        const intent = {
+            intentId,
+            idempotencyKey,
+            accountId,
+            status: 'PENDING_SUBMISSION',
+            reconcileRequired: false,
+            brokerOrderId: null,
+            params,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString()
+        };
+        this.intents.set(intentId, intent);
+        await this.enqueueWrite(() => this.persist());
+        return intent;
+    }
+
+    async getIntent(intentId) {
+        await this.load();
+        return this.intents.get(intentId) || null;
+    }
+
+    async markSubmitted(intentId, brokerOrderId, response = null) {
+        await this.load();
+        const intent = this.intents.get(intentId);
+        if (!intent) return null;
+        Object.assign(intent, {
+            status: 'SUBMITTED',
+            reconcileRequired: false,
+            brokerOrderId: brokerOrderId || intent.brokerOrderId,
+            response,
+            updatedAt: new Date().toISOString()
+        });
+        await this.enqueueWrite(() => this.persist());
+        return intent;
+    }
+
+    async markRejected(intentId, response = null) {
+        await this.load();
+        const intent = this.intents.get(intentId);
+        if (!intent) return null;
+        Object.assign(intent, {
+            status: 'REJECTED',
+            reconcileRequired: false,
+            response,
+            updatedAt: new Date().toISOString()
+        });
+        await this.enqueueWrite(() => this.persist());
+        return intent;
+    }
+
+    async markUnknownAndReconcile(intentId, getOrderBook, hint = {}) {
+        await this.load();
+        const intent = this.intents.get(intentId);
+        if (!intent) return null;
+
+        let brokerOrderId = hint.brokerOrderId || null;
+        try {
+            const book = await getOrderBook();
+            const rows = Array.isArray(book?.data) ? book.data : [];
+            if (!brokerOrderId) {
+                const symbol = String(intent.params?.tradingsymbol || '').toUpperCase();
+                const side = String(intent.params?.transactiontype || '').toUpperCase();
+                const qty = Number(intent.params?.quantity || 0);
+                const match = rows.find((row) =>
+                    String(row.tradingsymbol || '').toUpperCase() === symbol
+                    && String(row.transactiontype || '').toUpperCase() === side
+                    && Number(row.quantity || row.filledshares || 0) === qty
+                );
+                brokerOrderId = match?.orderid || match?.order_id || null;
+            } else {
+                const found = rows.some((row) =>
+                    String(row.orderid || row.order_id || '') === String(brokerOrderId)
+                );
+                if (!found) brokerOrderId = null;
+            }
+        } catch {
+            brokerOrderId = null;
+        }
+
+        if (brokerOrderId) {
+            intent.status = 'SUBMITTED';
+            intent.reconcileRequired = false;
+            intent.brokerOrderId = brokerOrderId;
+        } else {
+            intent.status = 'UNKNOWN';
+            intent.reconcileRequired = true;
+        }
+        intent.updatedAt = new Date().toISOString();
+        await this.enqueueWrite(() => this.persist());
+        return intent;
+    }
+
+    async reconcileAll(getOrderBook) {
+        await this.load();
+        const unknownOrPending = Array.from(this.intents.values()).filter((intent) =>
+            ['PENDING_SUBMISSION', 'UNKNOWN'].includes(intent.status)
+        );
+        const results = [];
+        for (const intent of unknownOrPending) {
+            results.push(await this.markUnknownAndReconcile(intent.intentId, getOrderBook));
+        }
+        return results;
+    }
+}

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { apiGet } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
@@ -26,8 +26,9 @@ export function OptionChain({
     const [optionLive, setOptionLive] = useState(null);
     const [chartNotice, setChartNotice] = useState('');
     const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
-    const [chartLoading, setChartLoading] = useState(false);
     const [refreshKey, setRefreshKey] = useState(0);
+    const prevOptionSymbolRef = useRef(null);
+    const switchingOptionTfRef = useRef(false);
 
     // Active Tab in Option Chain hub
     const [viewMode, setViewMode] = useState('table'); // 'table' | 'chart' | 'oi_bars'
@@ -130,52 +131,87 @@ export function OptionChain({
         };
     }, [underlying, selectedExpiry, refreshKey]);
 
+    // Subscribe to chart room and receive live updates (same logic as live trading chart)
     useEffect(() => {
-        if (viewMode !== 'chart' || !selectedContract?.symbol || !subscribeChart || !addCandleListener) return undefined;
+        if (viewMode !== 'chart' || !selectedContract?.symbol || !subscribeChart || !addCandleListener) {
+            prevOptionSymbolRef.current = null;
+            switchingOptionTfRef.current = false;
+            setOptionCandles([]);
+            setChartNotice('');
+            setOptionLive(null);
+            return undefined;
+        }
+
         const symbol = selectedContract.symbol;
-        setOptionCandles([]);
-        setOptionLive(null);
-        setChartLoading(true);
-        setChartNotice('Purani candles load ho rahi hain. Live update WebSocket se chalega.');
+        const isSameSymbol = sameSymbol(prevOptionSymbolRef.current, symbol);
+        prevOptionSymbolRef.current = symbol;
+        switchingOptionTfRef.current = isSameSymbol;
+
         subscribeChart(symbol, candleInterval, {
             exchange: selectedContract.exchange || 'NFO',
             symboltoken: selectedContract.token
         });
+        if (!isSameSymbol) {
+            setOptionCandles([]);
+            setOptionLive(null);
+            setChartNotice('Purani candles load ho rahi hain. Live update WebSocket se chalega.');
+        } else {
+            setChartNotice('Timeframe update ho raha hai...');
+        }
+
+        let active = true;
+        const pendingCandle = { current: null };
+        let paintFrame = 0;
 
         const removeListener = addCandleListener((event) => {
-            if (String(event.symbol || '').toUpperCase() !== symbol.toUpperCase()) return;
-            if (event.interval !== candleInterval) return;
-            if (event.type === 'candle:final') {
-                setOptionCandles((prev) => mergeLiveCandle(prev, event.candle, INTERVAL_SECONDS[candleInterval] || 60));
-                setOptionLive(event.candle);
+            if (!sameSymbol(event.symbol, symbol) || event.interval !== candleInterval) return;
+
+            if (event.type === 'candle:update' || event.type === 'candle:final' || event.type === 'chart:update') {
+                switchingOptionTfRef.current = false;
                 setChartNotice('');
-            } else if (event.type === 'candle:update' || event.type === 'chart:update') {
-                setOptionLive(event.candle);
-                setChartNotice('');
+                if (event.type === 'candle:final') {
+                    setOptionCandles((prev) => mergeLiveCandle(prev, event.candle, INTERVAL_SECONDS[candleInterval] || 60));
+                }
+                pendingCandle.current = event.candle;
+                if (paintFrame) return;
+                paintFrame = requestAnimationFrame(() => {
+                    paintFrame = 0;
+                    const next = pendingCandle.current;
+                    pendingCandle.current = null;
+                    if (!next) return;
+                    setOptionLive((prev) => (sameBar(prev, next) ? prev : next));
+                });
             } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
+                if (!active) return;
+                switchingOptionTfRef.current = false;
                 if (Array.isArray(event.candles) && event.candles.length > 0) {
                     setOptionCandles(sanitizeCandles(event.candles));
+                    setOptionLive(null);
+                    setChartNotice(event.stale ? (event.message || '') : '');
+                } else if (event.message) {
+                    setChartNotice(event.message);
                 }
-                setChartNotice(event.message || '');
-                setChartLoading(false);
             }
         });
 
         return () => {
+            active = false;
+            if (paintFrame) cancelAnimationFrame(paintFrame);
             unsubscribeChart?.(symbol, candleInterval);
             removeListener();
         };
     }, [viewMode, selectedContract?.symbol, selectedContract?.token, selectedContract?.exchange, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
 
+    const selectedOptionTick = selectedContract?.symbol ? ticks?.[selectedContract.symbol] ?? null : null;
+
     useEffect(() => {
-        if (!selectedContract?.symbol) return;
-        const packet = ticks?.[selectedContract.symbol];
-        if (!packet || packet.stale) return;
-        if (packet.updatedAt && Date.now() - packet.updatedAt > 12_000) return;
-        const tick = packet.tick || packet;
+        if (viewMode !== 'chart' || !selectedContract?.symbol || switchingOptionTfRef.current) return;
+        const tick = selectedOptionTick?.tick || selectedOptionTick;
         const ltp = Number(tick?.ltp);
         if (!Number.isFinite(ltp) || ltp <= 0) return;
-        const bucket = bucketTime(tick.exchangeTimestamp || packet.updatedAt || Date.now(), candleInterval);
+        if (selectedOptionTick?.stale) return;
+        if (selectedOptionTick?.updatedAt && Date.now() - selectedOptionTick.updatedAt > 12_000) return;
+        const bucket = bucketTime(tick.exchangeTimestamp || selectedOptionTick?.updatedAt || Date.now(), candleInterval);
         const span = INTERVAL_SECONDS[candleInterval] || 60;
         setOptionLive((prev) => {
             if (prev && bucket > prev.time) {
@@ -184,9 +220,10 @@ export function OptionChain({
                     setOptionCandles((rows) => mergeLiveCandle(rows, closed, span));
                 });
             }
-            return applyTickToBar(prev, ltp, bucket);
+            const next = applyTickToBar(prev, ltp, bucket);
+            return sameBar(prev, next) ? prev : next;
         });
-    }, [ticks, selectedContract, candleInterval]);
+    }, [viewMode, selectedOptionTick, selectedContract?.symbol, candleInterval]);
 
     // Merge live WebSocket ticks onto option chain rows for up-to-date LTP/OI/Volume
     const liveStrikes = useMemo(() => {
@@ -476,19 +513,15 @@ export function OptionChain({
                                 </div>
                             </div>
 
-                            {chartLoading && optionCandles.length === 0 ? (
-                                <div className="text-center py-16 text-xs text-slate-400">Fetching candlestick bars...</div>
-                            ) : (
-                                <CandleChart
-                                    candles={optionCandles}
-                                    liveCandle={optionLive}
-                                    interval={candleInterval}
-                                    onIntervalChange={setCandleInterval}
-                                    feedState={feedState}
-                                    symbol={activeContract.symbol || ''}
-                                    notice={chartNotice}
-                                />
-                            )}
+                            <CandleChart
+                                candles={optionCandles}
+                                liveCandle={optionLive}
+                                interval={candleInterval}
+                                onIntervalChange={setCandleInterval}
+                                feedState={feedState}
+                                symbol={activeContract.symbol || ''}
+                                notice={chartNotice}
+                            />
                         </>
                     ) : (
                         <div className="text-center py-12 text-xs text-slate-400">
@@ -732,4 +765,18 @@ export function OptionChain({
             )}
         </section>
     );
+}
+
+function sameSymbol(left, right) {
+    return String(left || '').toUpperCase() === String(right || '').toUpperCase();
+}
+
+function sameBar(prev, next) {
+    if (!prev || !next) return false;
+    return prev.time === next.time
+        && prev.open === next.open
+        && prev.high === next.high
+        && prev.low === next.low
+        && prev.close === next.close
+        && prev.volume === next.volume;
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    aggregateCandles,
     historyChunks,
     mergeCandles,
     pendingHistoryChunks,
@@ -49,6 +50,18 @@ describe('historical candle cache policy', () => {
         expect(merged).toEqual([
             { time: 100, open: 10, high: 13, low: 9, close: 12, volume: 8, status: 'finalized' },
             { time: 160, open: 12, high: 12, low: 12, close: 12, volume: 1, status: 'provisional' }
+        ]);
+    });
+
+    it('aggregates broker one-minute rows into two-minute OHLC candles', () => {
+        const rows = [
+            { time: 120, open: 10, high: 11, low: 9, close: 10.5, volume: 5 },
+            { time: 180, open: 10.5, high: 12, low: 10, close: 11.5, volume: 7 },
+            { time: 240, open: 11.5, high: 13, low: 11, close: 12, volume: 9 }
+        ];
+        expect(aggregateCandles(rows, 'TWO_MINUTE')).toEqual([
+            { time: 120, open: 10, high: 12, low: 9, close: 11.5, volume: 12, status: 'finalized' },
+            { time: 240, open: 11.5, high: 13, low: 11, close: 12, volume: 9, status: 'finalized' }
         ]);
     });
 });

@@ -22,10 +22,12 @@ import {
 
 const INTERVALS = [
     { label: '1m', value: 'ONE_MINUTE' },
+    { label: '2m', value: 'TWO_MINUTE' },
     { label: '3m', value: 'THREE_MINUTE' },
     { label: '5m', value: 'FIVE_MINUTE' },
     { label: '10m', value: 'TEN_MINUTE' },
     { label: '15m', value: 'FIFTEEN_MINUTE' },
+    { label: '30m', value: 'THIRTY_MINUTE' },
     { label: '1h', value: 'ONE_HOUR' },
     { label: '1D', value: 'ONE_DAY' }
 ];
@@ -207,8 +209,14 @@ export function CandleChart({
             timeScale: {
                 borderColor: '#334155',
                 timeVisible: true,
-                secondsVisible: false
+                secondsVisible: false,
+                rightOffset: 5,
+                barSpacing: 8,
+                minBarSpacing: 3,
+                shiftVisibleRangeOnNewBar: true
             },
+            kineticScroll: { mouse: true, touch: true },
+            handleScroll: { vertTouchDrag: false },
             rightPriceScale: { borderColor: '#334155' },
             crosshair: {
                 vertLine: { color: '#38bdf8', width: 1, style: LineStyle.Dashed },
@@ -416,7 +424,7 @@ export function CandleChart({
             const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
             chart.timeScale().setVisibleLogicalRange({
                 from: Math.max(0, last - visibleBars),
-                to: last + 3
+                to: last + 5
             });
             fitKeyRef.current = fitKey;
         }

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const intervalSchema = z.enum(['ONE_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'ONE_HOUR', 'ONE_DAY']);
+export const intervalSchema = z.enum(['ONE_MINUTE', 'TWO_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'THIRTY_MINUTE', 'ONE_HOUR', 'ONE_DAY']);
 export const candleSchema = z.object({ time: z.number().int().positive(), open: z.number(), high: z.number(), low: z.number(), close: z.number(), volume: z.number().nullable(), status: z.enum(['finalized', 'provisional']) });
 export const clientMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('chart:subscribe'), symbol: z.string().min(1), interval: intervalSchema }),
