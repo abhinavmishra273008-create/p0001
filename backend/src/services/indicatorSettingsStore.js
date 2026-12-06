@@ -1,10 +1,11 @@
 import Database from 'better-sqlite3';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { cloneDefaultIndicatorSettings, sanitizeIndicatorSettings } from '../../../shared/indicators/defaults.js';
 
 export class IndicatorSettingsStore {
     db;
+    jsonFile;
 
     constructor(dbPath = path.join(process.cwd(), '.cache', 'indicators.db')) {
         if (dbPath !== ':memory:') {
@@ -13,6 +14,7 @@ export class IndicatorSettingsStore {
         this.db = new Database(dbPath);
         this.db.pragma('journal_mode = WAL');
         this.initSchema();
+        this.jsonFile = path.join(process.cwd(), '.data', 'indicator-settings.json');
     }
 
     initSchema() {
@@ -85,6 +87,16 @@ export class IndicatorSettingsStore {
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             `)
             .run(userId, strategyId, now, changedBy, summary, JSON.stringify(prev), JSON.stringify(clean));
+
+        const mirror = this.readJsonMirror();
+        mirror.version = 1;
+        mirror.updatedAt = new Date().toISOString();
+        mirror.settings = mirror.settings || {};
+        mirror.settings[`${userId}:${strategyId}`] = clean;
+        mirror.logs = Array.isArray(mirror.logs) ? mirror.logs : [];
+        mirror.logs.unshift({ timestamp: now, changedBy, summary, oldValue: prev, newValue: clean });
+        mirror.logs = mirror.logs.slice(0, 500);
+        this.writeJsonMirror(mirror);
 
         return { settings: clean, warnings };
     }
@@ -176,6 +188,21 @@ export class IndicatorSettingsStore {
                 oldValue: JSON.parse(r.old_value_json),
                 newValue: JSON.parse(r.new_value_json)
             }));
+    }
+
+    readJsonMirror() {
+        try {
+            return JSON.parse(readFileSync(this.jsonFile, 'utf8'));
+        } catch {
+            return { version: 1, settings: {}, presets: {}, logs: [] };
+        }
+    }
+
+    writeJsonMirror(payload) {
+        mkdirSync(path.dirname(this.jsonFile), { recursive: true });
+        const tempPath = `${this.jsonFile}.tmp`;
+        writeFileSync(tempPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+        renameSync(tempPath, this.jsonFile);
     }
 
     close() {

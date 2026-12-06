@@ -260,10 +260,6 @@ export async function registerApiRoutes(app, deps) {
             });
         }
 
-        if (body.mode === 'LIVE' && env.ENABLE_TRADING && !String(env.EXPECTED_STATIC_IPS || '').trim()) {
-            return reply.status(403).send({ ok: false, error: 'LIVE_IP_NOT_CONFIGURED: configure EXPECTED_STATIC_IPS before enabling live trading.' });
-        }
-
         try {
             const res = await deps.brokerRouter.setMode(body.mode, { confirmLive: Boolean(body.confirmLive) });
             return { ok: true, mode: res.mode, isPaper: res.mode === 'PAPER' };
@@ -394,35 +390,31 @@ export async function registerApiRoutes(app, deps) {
         if (isPaperMode) {
             const paperEntry = estPrice > 0 ? estPrice : 100;
             let paperOrderId = `PAPER-${Date.now()}`;
-            if (deps.brokerRouter) {
-                const res = await deps.brokerRouter.placeOrder({
-                    tradingsymbol: symbolRef.symbol,
-                    symboltoken: symbolRef.token,
-                    transactiontype: body.side,
-                    exchange: symbolRef.exchange,
-                    ordertype: body.orderType,
-                    producttype: body.productType,
-                    name: symbolRef.name,
-                    instrumentType: symbolRef.instrumentType,
-                    strikePrice: symbolRef.strike,
-                    expiryDate: symbolRef.expiry,
-                    optionType: symbolRef.instrumentType === 'OPTIDX' || symbolRef.instrumentType === 'OPTSTK'
-                        ? (symbolRef.symbol.endsWith('CE') ? 'CE' : symbolRef.symbol.endsWith('PE') ? 'PE' : '-')
-                        : '-',
-                    quantity: body.quantity,
-                    price: paperEntry
-                });
-                if (res?.data?.orderid) {
-                    paperOrderId = res.data.orderid;
-                    deps.riskManagementService?.registerEntry({
-                        symbol: symbolRef.symbol,
-                        side: body.side,
-                        quantity: body.quantity,
-                        entryPrice: paperEntry,
+            if (deps.accountManager) {
+                const executed = await deps.accountManager.executeOrder({
+                    riskService: deps.riskManagementService,
+                    primaryRouter: deps.brokerRouter,
+                    params: {
+                        tradingsymbol: symbolRef.symbol,
+                        symboltoken: symbolRef.token,
+                        transactiontype: body.side,
                         exchange: symbolRef.exchange,
-                        token: symbolRef.token,
-                        productType: body.productType
-                    });
+                        ordertype: body.orderType,
+                        producttype: body.productType,
+                        name: symbolRef.name,
+                        instrumentType: symbolRef.instrumentType,
+                        strikePrice: symbolRef.strike,
+                        expiryDate: symbolRef.expiry,
+                        optionType: symbolRef.instrumentType === 'OPTIDX' || symbolRef.instrumentType === 'OPTSTK'
+                            ? (symbolRef.symbol.endsWith('CE') ? 'CE' : symbolRef.symbol.endsWith('PE') ? 'PE' : '-')
+                            : '-',
+                        quantity: body.quantity,
+                        price: paperEntry
+                    }
+                });
+                if (executed.orderId) paperOrderId = executed.orderId;
+                if (executed.status === 'REJECTED') {
+                    return reply.status(423).send({ ok: false, error: executed.error || 'Order rejected by risk or broker' });
                 }
             }
             return {
@@ -492,7 +484,18 @@ export async function registerApiRoutes(app, deps) {
             logInfo('Placing live order with BrokerRouter', { symbol: symbolRef.symbol, side: body.side, quantity: body.quantity });
 
             let response;
-            if (deps.brokerRouter) {
+            if (deps.accountManager) {
+                const executed = await deps.accountManager.executeOrder({
+                    riskService: deps.riskManagementService,
+                    primaryRouter: deps.brokerRouter,
+                    params: orderParams
+                });
+                response = executed.response || {
+                    status: executed.status === 'SUBMITTED',
+                    orderId: executed.orderId,
+                    message: executed.error
+                };
+            } else if (deps.brokerRouter) {
                 response = await deps.brokerRouter.placeOrder(orderParams);
             } else {
                 await deps.sessionManager.getValidSession();

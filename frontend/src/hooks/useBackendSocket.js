@@ -95,8 +95,11 @@ export function useBackendSocket(enabled) {
                     if (payload.ticks) {
                         setTicks((prev) => (sameTicks(prev, payload.ticks) ? prev : payload.ticks));
                     }
-                    if (payload.accountSnapshot) {
-                        setAccountSnapshot(payload.accountSnapshot);
+                    if (payload.type === 'account:snapshot' && payload.snapshot) {
+                        setAccountSnapshot(payload.snapshot);
+                    }
+                    if (payload.type === 'feed:health' && payload.feedState) {
+                        setFeedState(payload.feedState);
                     }
 
                     if (payload.type === 'candle:update' || payload.type === 'candle:final' || payload.type === 'chart:init' || payload.type === 'chart:update' || payload.type === 'chart:reconciled') {

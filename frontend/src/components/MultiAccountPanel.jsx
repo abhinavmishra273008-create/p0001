@@ -4,7 +4,7 @@ import { apiDelete, apiGet, apiPost } from '../lib/api';
 export function MultiAccountPanel({ selectedSymbol = '' }) {
     const [accounts, setAccounts] = useState([]);
     const [signalStatus, setSignalStatus] = useState({ stopAll: false, recentExecutions: [] });
-    const [form, setForm] = useState({ label: '', apiKey: '', clientCode: '', pin: '', totpSecret: '', quantity: 1, lotSize: 1 });
+    const [form, setForm] = useState({ label: '', apiKey: '', clientCode: '', pin: '', totpSecret: '', quantity: 1 });
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
 
@@ -33,7 +33,7 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
         setError('');
         try {
             await apiPost('/api/accounts', form);
-            setForm({ label: '', apiKey: '', clientCode: '', pin: '', totpSecret: '', quantity: 1, lotSize: 1 });
+            setForm({ label: '', apiKey: '', clientCode: '', pin: '', totpSecret: '', quantity: 1 });
             await refresh();
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to add account');
@@ -120,12 +120,10 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
                             </label>
                         </div>
                         <div className="grid grid-cols-2 gap-2 text-xs">
-                            <label className="text-slate-400">Base Qty
+                            <label className="text-slate-400">Base Lots
                                 <input type="number" min="1" value={account.quantity} onChange={(event) => updateAccount(account.id, { quantity: Number(event.target.value) })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100" />
                             </label>
-                            <label className="text-slate-400">Lot Size
-                                <input type="number" min="1" value={account.lotSize} onChange={(event) => updateAccount(account.id, { lotSize: Number(event.target.value) })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100" />
-                            </label>
+                            <div className="rounded bg-slate-950 p-2"><div className="text-slate-500">Lot source</div><div className="font-bold text-slate-200">Broker master</div></div>
                         </div>
                         <div className="grid grid-cols-2 gap-2 text-xs">
                             <div className="rounded bg-slate-950 p-2"><div className="text-slate-500">Day P&amp;L</div><div className={`font-bold ${(account.snapshot?.dayPnl || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>₹{Number(account.snapshot?.dayPnl || 0).toFixed(2)}</div></div>
@@ -162,8 +160,7 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
                             className="rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
                         />
                     ))}
-                    <input type="number" min="1" value={form.quantity} onChange={(event) => setForm((current) => ({ ...current, quantity: Number(event.target.value) }))} className="rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100" placeholder="Base quantity" />
-                    <input type="number" min="1" value={form.lotSize} onChange={(event) => setForm((current) => ({ ...current, lotSize: Number(event.target.value) }))} className="rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100" placeholder="Lot size" />
+                    <input type="number" min="1" value={form.quantity} onChange={(event) => setForm((current) => ({ ...current, quantity: Number(event.target.value) }))} className="rounded border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100" placeholder="Base lots" />
                     <button type="submit" disabled={busy} className="rounded bg-cyan-500 px-3 py-2 text-xs font-bold text-slate-950">Authorize &amp; Connect</button>
                 </form>
             )}

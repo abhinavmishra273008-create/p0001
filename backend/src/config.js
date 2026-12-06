@@ -20,7 +20,6 @@ const envSchema = z.object({
     MAX_ORDER_VALUE: z.coerce.number().positive().default(500000),
     INSTRUMENT_MASTER_URL: z.string().url().default('https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json'),
     TRUST_PROXY: z.string().default('false'),
-    EXPECTED_STATIC_IPS: z.string().default(''),
 });
 const parsed = envSchema.safeParse(process.env);
 if (!parsed.success) {
@@ -34,5 +33,4 @@ export const env = {
     ...parsed.data,
     ENABLE_TRADING: parsed.data.ENABLE_TRADING === 'true',
     TRUST_PROXY: parsed.data.TRUST_PROXY === 'true',
-    EXPECTED_STATIC_IPS: parsed.data.EXPECTED_STATIC_IPS
 };

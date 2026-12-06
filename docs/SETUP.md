@@ -27,12 +27,9 @@ Create `backend/.env` from `backend/.env.example`, then set:
 - `ANGELONE_TOTP_SECRET`: TOTP seed
 - `ACCOUNT_ENCRYPTION_KEY`: dedicated 32+ character key
 - `ENABLE_TRADING=false`: keep real orders disabled until approved
-- `MAX_ORDER_QTY`: maximum quantity per order
+- `MAX_ORDER_QTY`: maximum broker units per order; this limit is checked after converting lots to units
 - `MAX_ORDER_VALUE`: maximum order value
-- `EXPECTED_STATIC_IPS`: comma-separated approved outbound IP values for live trading infrastructure
 - `TRUST_PROXY=false`: set true only behind a correctly configured trusted reverse proxy
-
-Live switching is blocked until `EXPECTED_STATIC_IPS` is configured. The application does not discover or validate broker-side IP registration; the registered static IP and broker account policy must be verified in Angel One infrastructure.
 
 Do not commit real secrets. Keep `ACCOUNT_ENCRYPTION_KEY` stable once added-account credentials are saved.
 
@@ -81,14 +78,6 @@ Frontend port:
 $listenerId = (Get-NetTCPConnection -LocalPort 5173 -State Listen).OwningProcess
 Stop-Process -Id $listenerId -Force
 ```
-
-## Static IP setup
-
-- The outbound IP used to reach Angel One must match the IP/profile registered with the broker, if Angel One or your account requires IP whitelisting.
-- Pin egress through one approved NAT/VPN/firewall device.
-- Test DNS and HTTPS connectivity to `apiconnect.angelone.in` and `smartapisocket.angelone.in`.
-- Do not run live trading through changing residential or mobile IP addresses.
-- The application cannot add or verify broker-side static-IP registration; that must be done in Angel One/account configuration.
 
 ## Production checklist
 

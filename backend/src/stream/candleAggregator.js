@@ -1,5 +1,5 @@
 import EventEmitter from 'node:events';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const INTERVAL_SECONDS = {
@@ -77,6 +77,7 @@ export class CandleAggregator extends EventEmitter {
 
     storageDir;
     persistTimer = null;
+    persistQueue = Promise.resolve();
 
     constructor(storageDir = null) {
         super();
@@ -227,6 +228,7 @@ export class CandleAggregator extends EventEmitter {
         if (history.length > 2500) {
             history.splice(0, history.length - 2500);
         }
+        void this.persistLiveCandle(symbol, interval, candle);
     }
 
     /**
@@ -281,5 +283,50 @@ export class CandleAggregator extends EventEmitter {
         this.candleHistory.set(key, merged.slice(-2500));
 
         this.emit('reconciled', { symbol, interval, count: updatedCount });
+    }
+
+    seedFromHistory(symbol, interval, brokerCandles) {
+        if (!symbol || !Array.isArray(brokerCandles) || brokerCandles.length === 0) return;
+        const key = `${symbol}:${interval}`;
+        let history = this.candleHistory.get(key) || [];
+        const merged = new Map(history.map((candle) => [candle.time, candle]));
+        for (const candle of brokerCandles) {
+            if (candle?.time && candle.open != null) {
+                merged.set(candle.time, { ...candle, status: candle.status || 'reconciled' });
+            }
+        }
+        history = Array.from(merged.values()).sort((a, b) => a.time - b.time).slice(-2500);
+        this.candleHistory.set(key, history);
+
+        const latest = history.at(-1);
+        if (!latest) return;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const bucket = getBucketTimestamp(nowSec * 1000, interval);
+        if (latest.time === bucket) {
+            this.activeCandles.set(key, { ...latest, status: 'provisional', lastUpdated: Date.now() });
+        }
+    }
+
+    async persistLiveCandle(symbol, interval, candle) {
+        await mkdir(this.storageDir, { recursive: true });
+        const safeSymbol = String(symbol).replace(/[^a-z0-9_-]/gi, '_').toUpperCase();
+        const filePath = path.join(this.storageDir, `${safeSymbol}-${interval}.json`);
+        const tempPath = `${filePath}.tmp`;
+        let existing = [];
+        try {
+            const parsed = JSON.parse(await readFile(filePath, 'utf8'));
+            existing = Array.isArray(parsed?.candles) ? parsed.candles : [];
+        } catch {
+            existing = [];
+        }
+        const map = new Map(existing.map((item) => [item.time, item]));
+        map.set(candle.time, candle);
+        const candles = Array.from(map.values()).sort((a, b) => a.time - b.time).slice(-2500);
+        const operation = this.persistQueue.catch(() => {}).then(async () => {
+            await writeFile(tempPath, JSON.stringify({ symbol, interval, updatedAt: Date.now(), candles }, null, 2), { mode: 0o600 });
+            await rename(tempPath, filePath);
+        });
+        this.persistQueue = operation.catch(() => {});
+        await operation;
     }
 }

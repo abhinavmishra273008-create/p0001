@@ -148,4 +148,25 @@ export class DurableOrderStore {
         }
         return results;
     }
+
+    async applyOrderUpdate(update) {
+        await this.load();
+        const brokerOrderId = String(update?.orderid || update?.orderId || update?.order_id || '').trim();
+        if (!brokerOrderId) return null;
+        const intent = Array.from(this.intents.values()).find((item) =>
+            String(item.brokerOrderId || '') === brokerOrderId
+        );
+        if (!intent) return null;
+        const rawStatus = String(update?.status || update?.orderstatus || '').toLowerCase();
+        if (rawStatus.includes('reject')) intent.status = 'REJECTED';
+        else if (rawStatus.includes('cancel')) intent.status = 'CANCELLED';
+        else if (rawStatus.includes('complete')) intent.status = 'COMPLETE';
+        else if (rawStatus.includes('open') || rawStatus.includes('pending') || rawStatus.includes('trigger')) intent.status = 'OPEN';
+        else intent.status = 'SUBMITTED';
+        intent.brokerUpdate = update;
+        intent.reconcileRequired = false;
+        intent.updatedAt = new Date().toISOString();
+        await this.enqueueWrite(() => this.persist());
+        return intent;
+    }
 }

@@ -10,6 +10,7 @@ import { InstrumentMasterService } from './services/instrumentMasterService.js';
 import { AccountPollingService } from './services/accountPollingService.js';
 import { OptionChainService } from './services/optionChainService.js';
 import { SmartStreamClient } from './stream/smartStreamClient.js';
+import { OrderStreamClient } from './stream/orderStreamClient.js';
 import { registerApiRoutes } from './routes/apiRoutes.js';
 import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
@@ -86,7 +87,8 @@ function getLatestTickRecord() {
 const signalManager = new CentralSignalManager({
     accountManager,
     instrumentService,
-    getLatestTicks: getLatestTickRecord
+    getLatestTicks: getLatestTickRecord,
+    riskService: riskManagementService
 });
 
 const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
@@ -111,12 +113,25 @@ const streamClient = new SmartStreamClient(sessionManager, {
 
         broadcastChartTick(symbol.symbol);
     },
-    onStatus: (state) => {
-        streamState = state;
-        feedHealthManager.onBrokerStateChange(state);
-    },
+    onStatus: (state) => logInfo('Angel order stream state', { state }),
     onError: (message) => {
         logError(message);
+    }
+});
+
+const orderStreamClient = new OrderStreamClient(sessionManager, {
+    onUpdate: (update) => {
+        void durableOrderStore.applyOrderUpdate(update).then((intent) => {
+            if (!intent) return;
+            if (String(intent.status).toUpperCase() === 'COMPLETE') {
+                riskManagementService.removePosition(intent.params?.tradingsymbol, 'ORDER_COMPLETE');
+            }
+            const payload = JSON.stringify({ type: 'order:update', order: intent, update });
+            for (const client of wsClients) {
+                if (client.readyState === 1) client.send(payload);
+            }
+            void publishAccountSnapshot();
+        });
     }
 });
 
@@ -314,7 +329,7 @@ async function syncBrokerSubscriptions() {
 candleAggregator.on('candle:update', ({ symbol, interval, candle }) => {
     const key = `${symbol}:${interval}`;
     const payload = JSON.stringify({
-        type: 'candle:update',
+        type: 'chart:update',
         symbol,
         interval,
         candle
@@ -345,7 +360,7 @@ candleAggregator.on('candle:final', (event) => {
 feedHealthManager.on('state:change', (event) => {
     const state = feedHealthManager.getState();
     const payload = JSON.stringify({
-        type: 'feed:status',
+        type: 'feed:health',
         feedState: state
     });
     for (const client of wsClients) {
@@ -408,6 +423,7 @@ async function bootstrap() {
         logInfo('Live trading is disabled. Paper mode only until ENABLE_TRADING=true.');
     }
     await candleAggregator.init();
+    await riskManagementService.init();
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
@@ -587,6 +603,18 @@ async function bootstrap() {
 
     feedHealthManager.start();
     await instrumentService.init();
+    if (watchlist.size === 0) {
+        const defaultSymbol = instrumentService.getBySymbol('Nifty 50')
+            || instrumentService.search('NIFTY', 1)[0]
+            || null;
+        if (defaultSymbol) {
+            watchlist.set(defaultSymbol.symbol, defaultSymbol);
+            broadcastWatchlist();
+            void streamClient.upsertSubscription(defaultSymbol, 3).catch((error) => {
+                logError('Default chart subscription failed', { error: error instanceof Error ? error.message : String(error) });
+            });
+        }
+    }
     await accountManager.init();
     accountManager.startPolling(30_000);
 
@@ -597,6 +625,7 @@ async function bootstrap() {
 
     await sessionManager.getValidSession();
     streamClient.start();
+    orderStreamClient.start();
     accountService.start(30_000);
 
     const reconciliationTimer = setInterval(() => {
@@ -613,6 +642,7 @@ async function bootstrap() {
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();
+        orderStreamClient.stop();
         clearInterval(reconciliationTimer);
         await app.close();
         process.exit(0);

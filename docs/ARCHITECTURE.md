@@ -318,12 +318,6 @@ npm test
 npm run build
 ```
 
-## Static IP and deployment boundary
-
-Live SmartAPI trading must use a stable, broker-approved outbound IP. The application has separate SmartAPI sessions per account, but each account session and the primary session must originate from the deployed server's registered egress IP. Static-IP registration is an Angel One/account configuration requirement, not an application setting. DNS or network failures must fail closed for new exposure.
-
-With `ENABLE_TRADING=false`, real orders and live modifications/cancels cannot reach Angel One. Paper trading, market data and historical data remain available. This flag is a local safety interlock, not an exchange/broker-side account restriction.
-
 ## 11. Risk fail-closed behavior
 
 Risk halt, halt reason, consecutive stop-loss count and IST day counters persist to `.data/risk-state.json`. A halt blocks new exposure but preserves verified exits and cancels.
@@ -333,3 +327,7 @@ New live exposure is blocked when SmartStream is stale, disconnected or reconnec
 ## Authentication hardening
 
 Mutating authenticated requests validate allowed Origin/Referer values. Bearer tokens are accepted only through the `Authorization` header or secure httpOnly cookie, not URL query parameters. Login attempts have server IP-based throttling. `TRUST_PROXY` is false by default and must be enabled only behind a trusted reverse proxy.
+
+## Lot conversion and instrument master source
+
+Order tickets accept lot count. The frontend resolves the broker lot size from the instrument master and converts `lots × lotSize` into the actual quantity sent to Angel One. Multi-account signals use the same broker lot size for the selected symbol; account quantity is stored as lot count.

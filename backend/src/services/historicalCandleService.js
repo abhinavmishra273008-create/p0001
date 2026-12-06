@@ -304,6 +304,7 @@ export class HistoricalCandleService {
                 await this.writeCache(key, record);
                 if (this.candleAggregator && symbol) {
                     this.candleAggregator.reconcileWithBroker(symbol, interval, candles);
+                    this.candleAggregator.seedFromHistory(symbol, interval, candles);
                 }
                 return {
                     ok: true,
@@ -371,7 +372,7 @@ export class HistoricalCandleService {
         const normalized = [];
         for (const row of rows) {
             if (!Array.isArray(row) || row.length < 5) continue;
-            const time = Math.floor(new Date(row[0]).getTime() / 1000);
+            const time = normalizeHistoricalTimestamp(row[0]);
             if (!Number.isFinite(time) || time <= 0) continue;
             normalized.push({
                 time,
@@ -500,4 +501,20 @@ export function aggregateCandles(rows, interval) {
         });
     }
     return Array.from(buckets.values()).sort((a, b) => a.time - b.time).slice(-2500);
+}
+
+function normalizeHistoricalTimestamp(value) {
+    if (typeof value === 'number') {
+        const ms = value > 1e12 ? value : value * (value < 1e11 ? 1000 : 1);
+        return Math.floor(ms / 1000);
+    }
+    const text = String(value || '').trim();
+    if (!text) return 0;
+    const isoMatch = text.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)$/);
+    if (isoMatch) {
+        const ms = Date.parse(`${isoMatch[1]}T${isoMatch[2]}+05:30`);
+        return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+    }
+    const ms = Date.parse(text);
+    return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
 }

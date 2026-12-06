@@ -2,10 +2,11 @@ import crypto from 'node:crypto';
 import { env } from '../config.js';
 
 export class CentralSignalManager {
-    constructor({ accountManager, instrumentService, getLatestTicks }) {
+    constructor({ accountManager, instrumentService, getLatestTicks, riskService = null }) {
         this.accountManager = accountManager;
         this.instrumentService = instrumentService;
         this.getLatestTicks = getLatestTicks;
+        this.riskService = riskService;
         this.stopAll = false;
         this.executions = new Map();
         this.fingerprintTtlMs = 3000;
@@ -55,7 +56,8 @@ export class CentralSignalManager {
             if (!account || !account.enabled) continue;
 
             const requestedUnits = Number(signal.quantity || account.quantity);
-            const quantity = Math.max(account.lotSize, requestedUnits * account.lotSize);
+            const brokerLotSize = Math.max(1, Number(symbolRef.lotSize || account.lotSize || 1));
+            const quantity = brokerLotSize * requestedUnits;
             const latestTick = this.getLatestTicks?.()[symbolRef.symbol]?.tick;
             const price = Number(signal.price || latestTick?.ltp || 0);
             const resultRecord = {
@@ -93,26 +95,47 @@ export class CentralSignalManager {
                     throw error;
                 });
 
-                const response = await account.brokerRouter.placeOrder({
-                    variety: signal.variety || 'NORMAL',
-                    tradingsymbol: symbolRef.symbol,
-                    symboltoken: symbolRef.token,
-                    transactiontype: side === 'EXIT' ? (signal.exitSide || 'SELL') : side,
-                    exchange: symbolRef.exchange,
-                    ordertype: 'LIMIT',
-                    automated: true,
-                    producttype: signal.productType || 'INTRADAY',
-                    duration: 'DAY',
-                    price: signal.orderType === 'LIMIT' && price > 0 ? String(price) : '0',
-                    squareoff: '0',
-                    stoploss: '0',
-                    quantity: String(quantity)
-                });
+                const executed = typeof this.accountManager.executeOrder === 'function' ? await this.accountManager.executeOrder({
+                    accountId,
+                    riskService: this.riskService,
+                    params: {
+                        variety: signal.variety || 'NORMAL',
+                        tradingsymbol: symbolRef.symbol,
+                        symboltoken: symbolRef.token,
+                        transactiontype: side === 'EXIT' ? (signal.exitSide || 'SELL') : side,
+                        exchange: symbolRef.exchange,
+                        ordertype: 'LIMIT',
+                        automated: true,
+                        producttype: signal.productType || 'INTRADAY',
+                        duration: 'DAY',
+                        price: signal.orderType === 'LIMIT' && price > 0 ? String(price) : '0',
+                        squareoff: '0',
+                        stoploss: '0',
+                        quantity: String(quantity)
+                    }
+                }) : await (async () => {
+                    const response = await account.brokerRouter.placeOrder({
+                        variety: signal.variety || 'NORMAL',
+                        tradingsymbol: symbolRef.symbol,
+                        symboltoken: symbolRef.token,
+                        transactiontype: side === 'EXIT' ? (signal.exitSide || 'SELL') : side,
+                        exchange: symbolRef.exchange,
+                        ordertype: 'LIMIT',
+                        automated: true,
+                        producttype: signal.productType || 'INTRADAY',
+                        duration: 'DAY',
+                        price: signal.orderType === 'LIMIT' && price > 0 ? String(price) : '0',
+                        squareoff: '0',
+                        stoploss: '0',
+                        quantity: String(quantity)
+                    });
+                    const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
+                    return { status: success ? 'SUBMITTED' : 'REJECTED', orderId: response?.data?.orderid || null, error: success ? null : (response?.message || 'Broker rejected order') };
+                })();
 
-                const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
-                resultRecord.status = success ? 'SUBMITTED' : 'REJECTED';
-                resultRecord.orderId = response?.data?.orderid || response?.orderId || null;
-                resultRecord.error = success ? null : (response?.message || 'Broker rejected order');
+                resultRecord.status = executed.status;
+                resultRecord.orderId = executed.orderId;
+                resultRecord.error = executed.error;
             } catch (error) {
                 resultRecord.status = 'FAILED';
                 resultRecord.error = error instanceof Error ? error.message : String(error);

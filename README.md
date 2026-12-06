@@ -13,6 +13,7 @@ A full-stack market, option-chain and paper/live trading dashboard built with Re
 - Up to three encrypted trading accounts
 - Persistent dashboard authentication
 - Disk-backed candle history cache
+- Broker-derived lot-size ordering with lots converted to actual units automatically
 
 ## Stack
 

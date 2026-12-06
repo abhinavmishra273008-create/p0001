@@ -1,4 +1,7 @@
 import { logInfo, logWarn } from '../logger.js';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import crypto from 'node:crypto';
 
 function istDayKey(now = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
@@ -21,6 +24,33 @@ export class RiskManagementService {
         this.dayKey = istDayKey();
         this.lastUniversalCheck = 0;
         this.eventLog = [];
+
+        this.stateFile = path.join(process.cwd(), '.data', 'risk-state.json');
+        this.persistTimer = null;
+        this.persistQueue = Promise.resolve();
+    }
+
+    async init() {
+        try {
+            const parsed = JSON.parse(await readFile(this.stateFile, 'utf8'));
+            if (parsed?.dayKey === this.dayKey) {
+                this.halted = Boolean(parsed.halted);
+                this.haltReason = parsed.haltReason || null;
+                this.consecutiveSlHits = Number(parsed.consecutiveSlHits || 0);
+                this.positions = new Map((parsed.positions || []).map((item) => [item.symbol, item]));
+                this.pendingExits = new Map((parsed.pendingExits || []).map((item) => [item.symbol, item]));
+            }
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                logWarn('Risk state could not be restored; resetting safely', { error: error?.message });
+                try {
+                    await rename(this.stateFile, `${this.stateFile}.corrupt-${Date.now()}`);
+                } catch {
+                    // persistNow can replace the unreadable file if rename is unavailable.
+                }
+            }
+            await this.persistNow();
+        }
     }
 
     resetDayIfNeeded(now = new Date()) {
@@ -64,6 +94,7 @@ export class RiskManagementService {
         const event = { at: new Date().toISOString(), type, message, ...extra };
         this.eventLog.unshift(event);
         this.eventLog = this.eventLog.slice(0, 100);
+        this.schedulePersist();
         logInfo(`RISK ${type}: ${message}`, extra);
     }
 
@@ -102,6 +133,7 @@ export class RiskManagementService {
         this.record('POSITION_TRACKED', `${normalizedSide} ${key} tracked for risk management`, {
             symbol: key, entryPrice: entry, quantity: qty, stopLoss: position.stopLoss
         });
+        void this.persistNow();
     }
 
     removePosition(symbol, reason) {
@@ -284,5 +316,35 @@ export class RiskManagementService {
         for (const position of Array.from(this.positions.values())) {
             await this.placeExit(position, reason, position.entryPrice);
         }
+    }
+
+    schedulePersist() {
+        if (this.persistTimer) return;
+        this.persistTimer = setTimeout(() => {
+            this.persistTimer = null;
+            void this.persistNow();
+        }, 3000);
+    }
+
+    async persistNow() {
+        if (process.env.NODE_ENV === 'test') return;
+        await mkdir(path.dirname(this.stateFile), { recursive: true });
+        const payload = {
+            version: 1,
+            dayKey: this.dayKey,
+            halted: this.halted,
+            haltReason: this.haltReason,
+            consecutiveSlHits: this.consecutiveSlHits,
+            positions: Array.from(this.positions.values()),
+            pendingExits: Array.from(this.pendingExits.values()),
+            updatedAt: new Date().toISOString()
+        };
+        const operation = this.persistQueue.catch(() => {}).then(async () => {
+            const tempPath = `${this.stateFile}.${process.pid}-${crypto.randomUUID()}.tmp`;
+            await writeFile(tempPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+            await rename(tempPath, this.stateFile);
+        });
+        this.persistQueue = operation.catch(() => {});
+        await operation;
     }
 }

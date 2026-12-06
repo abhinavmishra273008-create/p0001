@@ -7,6 +7,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
     const [orderType, setOrderType] = useState('MARKET');
     const [productType, setProductType] = useState('INTRADAY');
     const [quantity, setQuantity] = useState(1);
+    const [lotSize, setLotSize] = useState(1);
     const [price, setPrice] = useState('');
     const [showConfirm, setShowConfirm] = useState(false);
     const [submitting, setSubmitting] = useState(false);
@@ -37,7 +38,8 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
     }, [ticks, symbol]);
 
     const effectivePrice = orderType === 'MARKET' ? currentLtp : (parseFloat(price) || currentLtp);
-    const estimatedValue = (quantity || 0) * (effectivePrice || 0);
+    const orderQuantity = quantity * lotSize;
+    const estimatedValue = orderQuantity * (effectivePrice || 0);
 
     const fetchOrderBook = async () => {
         try {
@@ -68,7 +70,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                 side,
                 orderType,
                 productType,
-                quantity: parseInt(quantity, 10),
+                quantity: orderQuantity,
                 price: orderType === 'LIMIT' ? parseFloat(price) : undefined
             };
 
@@ -119,6 +121,21 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
             setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Risk settings save failed' });
         }
     };
+
+    useEffect(() => {
+        const lookup = symbol.trim();
+        if (!lookup) {
+            setLotSize(1);
+            return;
+        }
+        const timeout = setTimeout(() => {
+            void apiGet(`/api/instruments/search?q=${encodeURIComponent(lookup)}`).then((res) => {
+                const exact = res?.data?.find((item) => item.symbol?.toUpperCase() === lookup.toUpperCase());
+                setLotSize(Math.max(1, Number(exact?.lotSize || 1)));
+            }).catch(() => setLotSize(1));
+        }, 250);
+        return () => clearTimeout(timeout);
+    }, [symbol]);
 
     return (
         <section className="panel">
@@ -245,7 +262,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                     <div className="grid grid-cols-2 gap-2">
                         <div>
                             <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
-                                Quantity
+                                Lots
                             </label>
                             <input
                                 type="number"
@@ -256,6 +273,9 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                                 onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value, 10) || 1))}
                                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
                             />
+                            <div className="mt-1 text-[10px] text-slate-500">
+                                1 lot = {lotSize} units · {orderQuantity} units
+                            </div>
                         </div>
                         <div>
                             <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
@@ -348,16 +368,16 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                                 <span className="font-bold text-slate-200">{symbol}</span>
                             </div>
                             <div className="flex justify-between">
-                                <span className="text-slate-400">Quantity:</span>
-                                <span className="font-bold text-slate-200">{quantity}</span>
-                            </div>
-                            <div className="flex justify-between">
                                 <span className="text-slate-400">Order & Product:</span>
                                 <span className="font-bold text-slate-200">{orderType} ({productType})</span>
                             </div>
                             <div className="flex justify-between">
                                 <span className="text-slate-400">Est. Price:</span>
                                 <span className="font-bold text-slate-200">₹{effectivePrice.toFixed(2)}</span>
+                            </div>
+                            <div className="flex justify-between">
+                                <span className="text-slate-400">Lots:</span>
+                                <span className="font-bold text-slate-200">{quantity} lot(s) × {lotSize} units = {orderQuantity} units</span>
                             </div>
                             <div className="flex justify-between border-t border-slate-800 pt-2">
                                 <span className="text-slate-400 font-semibold">Total Value:</span>

@@ -188,6 +188,43 @@ export class MultiAccountManager extends EventEmitter {
         }
         return account.snapshot;
     }
+
+    async executeOrder({ accountId = null, riskService = null, primaryRouter = null, params = {} }) {
+        if (riskService && !riskService.canTrade()) {
+            return { status: 'REJECTED', error: 'Risk halt active' };
+        }
+
+        let account = null;
+        let router = primaryRouter;
+        if (accountId) {
+            account = this.accounts.get(accountId);
+            if (!account || !account.enabled) return { status: 'REJECTED', error: 'Trading account unavailable' };
+            if (!account.credentials) return { status: 'REJECTED', error: 'Account credentials unavailable' };
+            router = account.brokerRouter;
+        }
+        if (!router) return { status: 'REJECTED', error: 'Broker router unavailable' };
+
+        const response = await router.placeOrder(params);
+        const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
+        if (success && riskService) {
+            riskService.registerEntry({
+                symbol: params.tradingsymbol,
+                side: params.transactiontype,
+                quantity: Number(params.quantity || 0),
+                entryPrice: Number(params.price || 0),
+                exchange: params.exchange,
+                token: params.symboltoken,
+                productType: params.producttype
+            });
+        }
+        return {
+            accountId: accountId || 'PRIMARY',
+            status: success ? 'SUBMITTED' : 'REJECTED',
+            orderId: response?.data?.orderid || response?.orderId || null,
+            error: success ? null : (response?.message || 'Broker rejected order'),
+            response
+        };
+    }
 }
 
 function findIndexSafe(items, id) {
