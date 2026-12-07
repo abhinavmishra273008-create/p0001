@@ -13,21 +13,24 @@ function istDayKey(now = new Date()) {
 }
 
 export class RiskManagementService extends EventEmitter {
-    constructor({ brokerRouter, settingsStore, accountService, maxQty = 0, maxValue = 0, instrumentService = null } = {}) {
+    constructor({ brokerRouter, settingsStore, accountService, accountManager = null, maxQty = 0, maxValue = 0, instrumentService = null } = {}) {
         super();
         this.brokerRouter = brokerRouter;
         this.settingsStore = settingsStore;
         this.accountService = accountService;
+        this.accountManager = accountManager;
         this.maxQty = Number(maxQty) > 0 ? Number(maxQty) : Infinity;
         this.maxValue = Number(maxValue) > 0 ? Number(maxValue) : Infinity;
         this.instrumentService = instrumentService;
         this.positions = new Map();
         this.pendingExits = new Map();
+        this.exitingSymbols = new Set();
         this.consecutiveSlHits = 0;
         this.halted = false;
         this.haltReason = null;
         this.dayKey = istDayKey();
         this.lastUniversalCheck = 0;
+        this.lastDayPnl = 0;
         this.eventLog = [];
 
         this.stateFile = path.join(process.cwd(), '.data', 'risk-state.json');
@@ -80,15 +83,67 @@ export class RiskManagementService extends EventEmitter {
         return !this.halted;
     }
 
+    isExiting(symbol) {
+        return this.exitingSymbols.has(String(symbol || '').toUpperCase());
+    }
+
+    tryAcquireExit(symbol) {
+        const key = String(symbol || '').toUpperCase();
+        if (!key || this.exitingSymbols.has(key)) return false;
+        this.exitingSymbols.add(key);
+        return true;
+    }
+
+    releaseExit(symbol) {
+        this.exitingSymbols.delete(String(symbol || '').toUpperCase());
+    }
+
+    syncOpenPositionsWithSettings() {
+        const settings = this.getSettings();
+        const slPoints = Number(settings.sl_points || 0);
+        for (const position of this.positions.values()) {
+            if (position.ctcArmed) {
+                position.stopLoss = position.entryPrice;
+            } else if (settings.sl_enabled && slPoints > 0) {
+                position.stopLoss = position.side === 'BUY'
+                    ? Number((position.entryPrice - slPoints).toFixed(2))
+                    : Number((position.entryPrice + slPoints).toFixed(2));
+            } else {
+                position.stopLoss = null;
+            }
+        }
+        this.schedulePersist();
+        this.emit('risk:settings_updated', this.getStatus());
+    }
+
+    resetHalt() {
+        this.halted = false;
+        this.haltReason = null;
+        this.consecutiveSlHits = 0;
+        this.record('RISK_UNLOCKED', 'Risk halt manually reset; automation and trading resumed');
+        this.emit('risk:unlocked', this.getStatus());
+        return this.getStatus();
+    }
+
     getStatus() {
         this.resetDayIfNeeded();
+        const positions = Array.from(this.positions.values()).map((pos) => ({
+            ...pos,
+            pnl: Number(this.calculatePnl(pos, pos.lastLtp || pos.entryPrice).toFixed(2))
+        }));
+        const openPnl = positions.reduce((sum, pos) => sum + (Number(pos.pnl) || 0), 0);
+        const snapPnl = Number(this.accountService?.getSnapshot?.()?.dayPnl || 0);
+        const dayPnl = Number.isFinite(this.lastDayPnl) && this.lastDayPnl !== 0
+            ? this.lastDayPnl
+            : (snapPnl !== 0 ? snapPnl : openPnl);
         return {
             ok: true,
             halted: this.halted,
             haltReason: this.haltReason,
             consecutiveSlHits: this.consecutiveSlHits,
             dayKey: this.dayKey,
-            positions: Array.from(this.positions.values()),
+            dayPnl: Number(dayPnl.toFixed(2)),
+            positions,
             pendingExits: Array.from(this.pendingExits.values()),
             settings: this.getSettings(),
             events: this.eventLog.slice(0, 100)
@@ -103,7 +158,7 @@ export class RiskManagementService extends EventEmitter {
         logInfo(`RISK ${type}: ${message}`, extra);
     }
 
-    registerEntry({ symbol, side, quantity, entryPrice, exchange = 'NSE', token = '', productType = 'INTRADAY' }) {
+    registerEntry({ symbol, side, quantity, entryPrice, exchange = 'NSE', token = '', productType = 'INTRADAY', accountId = 'PRIMARY' }) {
         this.resetDayIfNeeded();
         const key = String(symbol).toUpperCase();
         const normalizedSide = String(side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
@@ -125,6 +180,7 @@ export class RiskManagementService extends EventEmitter {
                 exchange,
                 token: String(token),
                 productType,
+                accountId: accountId || 'PRIMARY',
                 ctcArmed: false,
                 profitLockArmed: false
             });
@@ -133,18 +189,22 @@ export class RiskManagementService extends EventEmitter {
         const settings = this.getSettings();
         const position = this.positions.get(key);
         position.stopLoss = settings.sl_enabled
-            ? (normalizedSide === 'BUY' ? entry - Number(settings.sl_points || 0) : entry + Number(settings.sl_points || 0))
+            ? (normalizedSide === 'BUY' ? position.entryPrice - Number(settings.sl_points || 0) : position.entryPrice + Number(settings.sl_points || 0))
             : null;
         this.record('POSITION_TRACKED', `${normalizedSide} ${key} tracked for risk management`, {
-            symbol: key, entryPrice: entry, quantity: qty, stopLoss: position.stopLoss
+            symbol: key, entryPrice: position.entryPrice, quantity: position.quantity, stopLoss: position.stopLoss
         });
         void this.persistNow();
     }
 
-    removePosition(symbol, reason) {
+    removePosition(symbol, reason, exitPrice = null) {
         const key = String(symbol).toUpperCase();
         const position = this.positions.get(key);
         if (position) {
+            const refPrice = Number(exitPrice || position.lastLtp || 0);
+            if (reason !== 'SL_HIT' && refPrice > 0 && this.calculatePnl(position, refPrice) > 0) {
+                this.onProfitableExit();
+            }
             this.positions.delete(key);
             this.pendingExits.delete(key);
             this.record(reason, `${key} position closed`, { symbol: key, side: position.side });
@@ -160,12 +220,18 @@ export class RiskManagementService extends EventEmitter {
     }
 
     async placeExit(position, reason, ltp) {
-        if (!position || !this.brokerRouter) return false;
-        const key = position.symbol;
+        if (!position) return false;
+        const targetRouter = (position.accountId && position.accountId !== 'PRIMARY' && this.accountManager?.getAccount?.(position.accountId)?.brokerRouter)
+            || this.brokerRouter;
+        if (!targetRouter) return false;
+
+        const key = String(position.symbol || '').toUpperCase();
+        if (!this.tryAcquireExit(key)) return false;
+
         const side = position.side === 'BUY' ? 'SELL' : 'BUY';
         try {
             const exitPrice = Number(ltp || position.lastLtp || position.entryPrice || 0);
-            const result = await this.brokerRouter.placeOrder({
+            const result = await targetRouter.placeOrder({
                 tradingsymbol: key,
                 symboltoken: position.token,
                 transactiontype: side,
@@ -181,8 +247,8 @@ export class RiskManagementService extends EventEmitter {
                 logWarn(`RISK EXIT_RETRY: ${key} exit failed`, { reason, ltp, detail: result?.message });
                 return false;
             }
-            this.removePosition(key, reason);
-            this.emit('risk:force_exit', { symboltoken: position.token, symbol: key, accountId: position.accountId || 'PRIMARY', reason });
+            this.removePosition(key, reason, exitPrice);
+            this.emit('risk:force_exit', { symboltoken: position.token, symbol: key, accountId: position.accountId || 'PRIMARY', reason, exitPrice });
             if (reason === 'SL_HIT') this.onSlExit();
             if (reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
             return true;
@@ -190,6 +256,8 @@ export class RiskManagementService extends EventEmitter {
             this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now() });
             logWarn(`RISK EXIT_RETRY: ${key} exit threw`, { reason, ltp, error: error?.message });
             return false;
+        } finally {
+            this.releaseExit(key);
         }
     }
 
@@ -225,13 +293,19 @@ export class RiskManagementService extends EventEmitter {
         position.lastLtp = price;
         const settings = this.getSettings();
 
-        // SL fires before CTC/profit lock.
-        if (settings.sl_enabled) {
+        // SL fires before CTC/profit lock (supports dynamic SL updates on already-open positions).
+        if (settings.sl_enabled && Number(settings.sl_points || 0) > 0) {
+            const effectiveSl = position.stopLoss != null
+                ? position.stopLoss
+                : (position.side === 'BUY'
+                    ? position.entryPrice - Number(settings.sl_points)
+                    : position.entryPrice + Number(settings.sl_points));
+            position.stopLoss = effectiveSl;
             const slHit = position.side === 'BUY'
-                ? price <= position.stopLoss
-                : price >= position.stopLoss;
+                ? price <= effectiveSl
+                : price >= effectiveSl;
             if (slHit) {
-                this.record('SL_HIT', `${key} stop loss hit`, { symbol: key, price, stopLoss: position.stopLoss });
+                this.record('SL_HIT', `${key} stop loss hit`, { symbol: key, price, stopLoss: effectiveSl });
                 await this.placeExit(position, 'SL_HIT', price);
                 return;
             }
@@ -314,6 +388,7 @@ export class RiskManagementService extends EventEmitter {
             dayPnl = Number(snapshot?.dayPnl || 0);
             capital = Number(snapshot?.margin?.netMargin ?? snapshot?.margin?.availableCash ?? 0);
         }
+        this.lastDayPnl = dayPnl;
 
         const maxLoss = Number(settings.ue_max_loss || 0);
         const maxProfit = Number(settings.ue_max_profit || 0);
@@ -391,9 +466,10 @@ export class RiskManagementService extends EventEmitter {
             return { allowed: false, reason: 'INVALID_ENTRY_PRICE' };
         }
 
-        const openPositionCount = this.positions.size;
-        if (settings.csl_enabled && openPositionCount >= Number(settings.csl_max_count || 3)) {
-            return { allowed: false, reason: 'MAX_OPEN_POSITIONS_REACHED' };
+        if (settings.csl_enabled && this.consecutiveSlHits >= Number(settings.csl_max_count || 3)) {
+            this.halted = true;
+            this.haltReason = 'CONSECUTIVE_SL_LIMIT';
+            return { allowed: false, reason: 'CONSECUTIVE_SL_LIMIT' };
         }
 
         let lotSize = 1;

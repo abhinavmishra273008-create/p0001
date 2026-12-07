@@ -78,16 +78,43 @@ export class InstrumentMasterService {
             .map((item) => this.mapToSymbol(item))
             .filter((v) => v !== null);
         this.indexSymbols();
+        try {
+            await mkdir(path.dirname(this.cachePath), { recursive: true });
+            await writeFile(this.cachePath, JSON.stringify(this.symbols));
+        } catch {
+            // Non-fatal disk cache write failure
+        }
     }
 
-    search(query, limit = 20) {
-        const q = query.trim().toUpperCase();
+    search(query, limit = 30) {
+        const q = String(query || '').trim().toUpperCase();
         if (!q) {
             return [];
         }
-        return this.symbols
-            .filter((s) => s.symbol.toUpperCase().includes(q))
-            .slice(0, limit);
+        const exactEq = `${q}-EQ`;
+        const exactBe = `${q}-BE`;
+        const tier0 = [];
+        const tier1 = [];
+        const tier2 = [];
+        const tier3 = [];
+
+        for (const s of this.symbols) {
+            const sym = s.symbol.toUpperCase();
+            const name = (s.name || '').toUpperCase();
+            const isCashOrIndex = !s.expiry && (s.exchange === 'NSE' || s.exchange === 'BSE');
+
+            if (sym === q || sym === exactEq || sym === exactBe || (isCashOrIndex && name === q)) {
+                tier0.push(s);
+            } else if (isCashOrIndex && (sym.startsWith(q) || name.startsWith(q))) {
+                if (tier1.length < limit * 2) tier1.push(s);
+            } else if (sym.startsWith(q) || name.startsWith(q)) {
+                if (tier2.length < limit * 2) tier2.push(s);
+            } else if (sym.includes(q) || name.includes(q)) {
+                if (tier3.length < limit) tier3.push(s);
+            }
+        }
+
+        return [...tier0, ...tier1, ...tier2, ...tier3].slice(0, limit);
     }
 
     getByToken(exchangeType, token) {
@@ -106,24 +133,34 @@ export class InstrumentMasterService {
     }
 
     getSpotInstrument(underlying = 'NIFTY') {
-        const target = underlying.trim().toUpperCase();
+        const target = String(underlying || '').trim().toUpperCase();
         if (!target) return null;
+
+        const indexAliases = {
+            NIFTY: ['NIFTY', 'NIFTY 50'],
+            BANKNIFTY: ['BANKNIFTY', 'NIFTY BANK'],
+            FINNIFTY: ['FINNIFTY', 'NIFTY FIN SERVICE'],
+            MIDCPNIFTY: ['MIDCPNIFTY', 'NIFTY MID SELECT'],
+            SENSEX: ['SENSEX']
+        }[target] || [target];
 
         // 1. Index spot instruments (AMXIDX on NSE/BSE)
         const indexMatch = this.symbols.find(
             (s) => s.instrumentType === 'AMXIDX'
                 && (s.exchange === 'NSE' || s.exchange === 'BSE')
-                && s.name === target
+                && (indexAliases.includes(s.name) || indexAliases.includes(s.symbol.toUpperCase()))
         );
         if (indexMatch) return indexMatch;
 
-        // 2. Equity spot instrument (<SYMBOL>-EQ on NSE)
-        const eqMatch = this.symbols.find(
-            (s) => s.exchange === 'NSE' && s.symbol.toUpperCase() === `${target}-EQ`
-        );
-        if (eqMatch) return eqMatch;
+        // 2. Equity / IPO spot instrument (<SYMBOL>-EQ, -BE, -BZ on NSE)
+        for (const suffix of ['-EQ', '-BE', '-BZ']) {
+            const eqMatch = this.symbols.find(
+                (s) => s.exchange === 'NSE' && s.symbol.toUpperCase() === `${target}${suffix}`
+            );
+            if (eqMatch) return eqMatch;
+        }
 
-        // 3. Exact symbol fallback on NSE/BSE
+        // 3. Exact cash symbol fallback on NSE/BSE (includes BSE-only IPOs & equities)
         return this.symbols.find(
             (s) => (s.exchange === 'NSE' || s.exchange === 'BSE')
                 && !s.expiry
@@ -145,6 +182,10 @@ export class InstrumentMasterService {
         const indices = Array.from(indexSet).sort((a, b) => a.localeCompare(b));
         const stocks = Array.from(stockSet).sort((a, b) => a.localeCompare(b));
         return [...indices, ...stocks];
+    }
+
+    getExpiries(underlying = 'NIFTY') {
+        return this.getOptionExpiries(underlying);
     }
 
     getOptionExpiries(underlying = 'NIFTY') {

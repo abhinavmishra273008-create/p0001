@@ -124,6 +124,22 @@ export async function registerApiRoutes(app, deps) {
         return { data };
     });
 
+    app.post('/api/instruments/refresh', async (request, reply) => {
+        try {
+            await deps.instrumentService.refresh();
+            return {
+                ok: true,
+                totalSymbols: deps.instrumentService.symbols.length,
+                optionUnderlyings: deps.instrumentService.getOptionUnderlyings().length
+            };
+        } catch (error) {
+            return reply.status(502).send({
+                ok: false,
+                error: error instanceof Error ? error.message : 'Failed to refresh instrument master'
+            });
+        }
+    });
+
     app.post('/api/watchlist', async (request, reply) => {
         const body = z.object({ symbol: z.string().min(1), mode: z.number().int().min(1).max(3).default(3) }).parse(request.body);
         const symbolRef = deps.instrumentService.getBySymbol(body.symbol);
@@ -653,6 +669,7 @@ export async function registerApiRoutes(app, deps) {
             changedBy: 'trader-dashboard',
             summary: body.summary || 'Updated indicator settings'
         });
+        deps.riskManagementService?.syncOpenPositionsWithSettings?.();
         return { ok: true, data: result.settings, warnings: result.warnings };
     });
 
@@ -721,14 +738,48 @@ export async function registerApiRoutes(app, deps) {
         return { ok: true, data: deps.indicatorSettingsStore.getLogs(userId, strategyId) };
     });
 
-    // Risk-management status and day reset APIs
+    // Risk-management status, live settings update, emergency exit & unlock APIs
     app.get('/api/risk/status', async () => deps.riskManagementService
         ? deps.riskManagementService.getStatus()
         : { ok: false, error: 'Risk management unavailable' });
 
+    app.post('/api/risk/settings', async (request, reply) => {
+        if (!deps.indicatorSettingsStore) {
+            return reply.status(503).send({ ok: false, error: 'Settings store unavailable' });
+        }
+        const body = z.object({
+            risk: z.record(z.any())
+        }).parse(request.body || {});
+        const current = deps.indicatorSettingsStore.getSettings('default', 'default')?.settings || {};
+        const saved = deps.indicatorSettingsStore.saveSettings({
+            userId: 'default',
+            strategyId: 'default',
+            settings: { ...current, risk: { ...(current.risk || {}), ...body.risk } },
+            changedBy: 'trader-dashboard',
+            summary: 'Updated risk management settings under automation'
+        });
+        deps.riskManagementService?.syncOpenPositionsWithSettings?.();
+        return {
+            ok: true,
+            risk: saved.settings?.risk || {},
+            status: deps.riskManagementService?.getStatus() || null
+        };
+    });
+
     app.post('/api/risk/reset-day', async () => {
-        if (deps.riskManagementService) deps.riskManagementService.resetDayIfNeeded();
+        if (deps.riskManagementService) {
+            deps.riskManagementService.resetDayIfNeeded();
+            deps.riskManagementService.resetHalt();
+        }
         return deps.riskManagementService?.getStatus() || { ok: false, error: 'Risk management unavailable' };
+    });
+
+    app.post('/api/risk/exit-all', async (request, reply) => {
+        if (!deps.riskManagementService) {
+            return reply.status(503).send({ ok: false, error: 'Risk management unavailable' });
+        }
+        await deps.riskManagementService.exitAll('MANUAL_RISK_EXIT');
+        return deps.riskManagementService.getStatus();
     });
 
     app.get('/api/accounts', async () => ({
@@ -911,6 +962,9 @@ export async function registerApiRoutes(app, deps) {
 
     app.delete('/api/algo/rules/:id', async (request) => {
         const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        if (deps.signalManager?.deleteRule) {
+            return await deps.signalManager.deleteRule(params.id);
+        }
         await deps.algoRuleStore?.deleteRule(params.id);
         return deps.signalManager?.getStatus?.() || { ok: true };
     });

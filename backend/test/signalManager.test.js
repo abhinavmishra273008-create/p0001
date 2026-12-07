@@ -5,6 +5,7 @@ import { MultiAccountManager } from '../src/accounts/multiAccountManager.js';
 import { PaperBroker } from '../src/broker/paperBroker.js';
 import { BrokerRouter } from '../src/broker/brokerAdapter.js';
 import { RiskManagementService } from '../src/services/riskManagementService.js';
+import { InstrumentMasterService } from '../src/services/instrumentMasterService.js';
 import path from 'node:path';
 import os from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -512,6 +513,211 @@ describe('CentralSignalManager', () => {
             });
             expect(paperBroker.orders).toHaveLength(1);
             expect(paperBroker.orders[0].transactiontype).toBe('BUY');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('automates newly listed IPO stocks and non-watchlist F&O stock options simultaneously', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-ipos-'));
+        try {
+            const master = new InstrumentMasterService();
+            master.symbols = [
+                { symbol: 'SWIGGY-EQ', token: '90001', name: 'SWIGGY LTD', expiry: '', strike: null, lotSize: 1, instrumentType: '', exchangeType: 1, exchange: 'NSE' },
+                { symbol: 'NTPCGREEN-BE', token: '90002', name: 'NTPC GREEN ENERGY', expiry: '', strike: null, lotSize: 1, instrumentType: '', exchangeType: 1, exchange: 'NSE' },
+                { symbol: '544280', token: '544280', name: 'HYUNDAI MOTOR INDIA', expiry: '', strike: null, lotSize: 1, instrumentType: '', exchangeType: 3, exchange: 'BSE' },
+                { symbol: 'RELIANCE-EQ', token: '2885', name: 'RELIANCE', expiry: '', strike: null, lotSize: 1, instrumentType: '', exchangeType: 1, exchange: 'NSE' },
+                { symbol: 'RELIANCE26DEC1300CE', token: '70001', name: 'RELIANCE', expiry: '26DEC2026', strike: 1300, lotSize: 500, instrumentType: 'OPTSTK', exchangeType: 2, exchange: 'NFO' },
+                { symbol: 'RELIANCE26DEC1320CE', token: '70002', name: 'RELIANCE', expiry: '26DEC2026', strike: 1320, lotSize: 500, instrumentType: 'OPTSTK', exchangeType: 2, exchange: 'NFO' }
+            ];
+            master.indexSymbols();
+
+            // Search by IPO company name finds BSE / NSE-BE / NSE-EQ IPOs cleanly
+            expect(master.search('HYUNDAI')[0].symbol).toBe('544280');
+            expect(master.search('NTPC GREEN')[0].symbol).toBe('NTPCGREEN-BE');
+            expect(master.getSpotInstrument('NTPCGREEN')?.symbol).toBe('NTPCGREEN-BE');
+
+            const paperBroker = new PaperBroker(1000000);
+            const primaryRouter = new BrokerRouter({ paperBroker });
+            const optionChainService = {
+                getOptionChain: async (underlying) => (
+                    underlying === 'RELIANCE' ? { spotPrice: 1302, atmStrike: 1300, rows: [] } : null
+                )
+            };
+            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const manager = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService: master,
+                optionChainService,
+                // Note: RELIANCE-EQ is NOT in latestTicks — spotPrice comes from optionChainService fallback!
+                getLatestTicks: () => ({
+                    'SWIGGY-EQ': { tick: { ltp: 465 } },
+                    '544280': { tick: { ltp: 1850 } },
+                    RELIANCE26DEC1300CE: { tick: { ltp: 28 } }
+                }),
+                ruleStore
+            });
+            await manager.init();
+
+            await manager.saveRule({
+                id: 'ipo-nse',
+                enabled: true,
+                tradingsymbol: 'SWIGGY-EQ',
+                timeframe: 'ONE_MINUTE',
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+            await manager.saveRule({
+                id: 'ipo-bse',
+                enabled: true,
+                tradingsymbol: '544280',
+                timeframe: 'ONE_MINUTE',
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+            const relRule = await manager.saveRule({
+                id: 'stock-opt',
+                enabled: true,
+                timeframe: 'ONE_MINUTE',
+                strikeSelection: { enabled: true, underlying: 'RELIANCE', optionType: 'CE', mode: 'ATM_OFFSET', moneyness: 'ATM' },
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+            expect(relRule.tradingsymbol).toBe('RELIANCE26DEC1300CE');
+
+            const tNow = createIstTimestamp('10:05');
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'SWIGGY-EQ', interval: 'ONE_MINUTE', now: tNow,
+                candle: { time: 600, open: 460, close: 465 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: '544280', interval: 'ONE_MINUTE', now: tNow,
+                candle: { time: 600, open: 1840, close: 1850 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'RELIANCE26DEC1300CE', interval: 'ONE_MINUTE', now: tNow,
+                candle: { time: 600, open: 25, close: 28 }
+            });
+
+            expect(paperBroker.orders).toHaveLength(3);
+            expect(paperBroker.positions.map((p) => p.tradingsymbol).sort()).toEqual([
+                '544280',
+                'RELIANCE26DEC1300CE',
+                'SWIGGY-EQ'
+            ]);
+
+            await manager.deleteRule('ipo-bse');
+            expect(manager.getStatus().rules).toHaveLength(2);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('runs Automation and Risk Management simultaneously without double-exits and supports live SL sync & unhalt', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-risk-sim-'));
+        try {
+            const paperBroker = new PaperBroker(100000);
+            const primaryRouter = new BrokerRouter({ paperBroker });
+            const liveRiskConfig = {
+                sl_enabled: false,
+                sl_points: 10,
+                ctc_enabled: false,
+                ctc_trigger_points: 10,
+                pl_enabled: false,
+                pl_trigger_amount: 500,
+                pl_lock_amount: 250,
+                ue_enabled: false,
+                ue_max_loss: 5000,
+                ue_max_profit: 0,
+                csl_enabled: true,
+                csl_max_count: 1
+            };
+            const settingsStore = { getSettings: () => ({ settings: { risk: liveRiskConfig } }) };
+            const inst = { symbol: 'SBIN-EQ', token: '3045', exchange: 'NSE', lotSize: 1 };
+            const inst2 = { symbol: 'INFY-EQ', token: '1594', exchange: 'NSE', lotSize: 1 };
+            const instrumentService = {
+                getBySymbol: (s) => (s === 'SBIN-EQ' ? inst : s === 'INFY-EQ' ? inst2 : null),
+                getByExchangeToken: (_ex, tok) => (tok === '3045' ? inst : tok === '1594' ? inst2 : null)
+            };
+            const activeCandles = new Map([['SBIN-EQ:ONE_MINUTE', { time: 1000, open: 800, close: 805 }]]);
+            const candleAggregator = {
+                getHistory: () => [],
+                getActiveCandle: (sym, tf) => activeCandles.get(`${sym}:${tf}`) || null
+            };
+            const riskService = new RiskManagementService({
+                brokerRouter: primaryRouter,
+                settingsStore,
+                instrumentService
+            });
+            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const manager = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService,
+                getLatestTicks: () => ({
+                    'SBIN-EQ': { tick: { ltp: 805 } },
+                    'INFY-EQ': { tick: { ltp: 1510 } }
+                }),
+                riskService,
+                ruleStore,
+                candleAggregator
+            });
+            await manager.init();
+
+            await manager.saveRule({
+                id: 'r-sbin',
+                enabled: true,
+                tradingsymbol: 'SBIN-EQ',
+                timeframe: 'ONE_MINUTE',
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+            await manager.saveRule({
+                id: 'r-infy',
+                enabled: true,
+                tradingsymbol: 'INFY-EQ',
+                timeframe: 'ONE_MINUTE',
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+
+            const tActive = createIstTimestamp('10:10');
+            // Enter BOTH positions simultaneously even though csl_max_count = 1 (0 SL hits so far)
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE', now: tActive,
+                candle: { time: 1000, open: 800, close: 805 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'INFY-EQ', interval: 'ONE_MINUTE', now: tActive,
+                candle: { time: 1000, open: 1500, close: 1510 }
+            });
+            expect(paperBroker.positions).toHaveLength(2);
+            expect(riskService.positions.get('SBIN-EQ')?.stopLoss).toBeNull();
+
+            // Enable Stop Loss live while positions are already open -> sync updates open positions immediately
+            liveRiskConfig.sl_enabled = true;
+            liveRiskConfig.sl_points = 10;
+            riskService.syncOpenPositionsWithSettings();
+            expect(riskService.positions.get('SBIN-EQ')?.stopLoss).toBe(795);
+
+            // Simultaneous tick drops SBIN-EQ to 794 (hits SL = 795 AND red candle tick < 800 concurrently)
+            await Promise.all([
+                riskService.processTick('SBIN-EQ', 794),
+                manager.processCandleEvent({
+                    type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE', now: tActive,
+                    candle: { time: 1000, open: 800, close: 794 }
+                })
+            ]);
+
+            // Exactly 1 SELL exit order placed for SBIN-EQ (no duplicate short!)
+            const sbinOrders = paperBroker.orders.filter((o) => o.tradingsymbol === 'SBIN-EQ');
+            expect(sbinOrders).toHaveLength(2); // 1 BUY + 1 SELL
+            expect(paperBroker.positions.find((p) => p.tradingsymbol === 'SBIN-EQ')).toBeUndefined();
+
+            // csl_max_count = 1 -> Risk halted & rules locked
+            expect(riskService.halted).toBe(true);
+            expect(manager.ruleStates.get('r-sbin')).toBe('RISK_LOCKED');
+
+            // Unlock risk halt under automation -> rules unlock immediately
+            riskService.resetHalt();
+            expect(riskService.halted).toBe(false);
+            expect(manager.ruleStates.get('r-sbin')).toBe('WAITING_FOR_START_TIME');
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

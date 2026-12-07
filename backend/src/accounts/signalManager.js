@@ -69,6 +69,8 @@ export class CentralSignalManager extends EventEmitter {
         if (this.riskService?.on) {
             this.riskService.on('risk:force_exit', (event) => void this.handleRiskForceExit(event));
             this.riskService.on('risk:locked', (event) => this.handleRiskLocked(event));
+            this.riskService.on('risk:unlocked', () => this.handleRiskUnlocked());
+            this.riskService.on('risk:settings_updated', () => this.emitStatus());
         }
         this.emitStatus();
     }
@@ -119,12 +121,24 @@ export class CentralSignalManager extends EventEmitter {
         if (!sel?.enabled) return { ok: false, error: 'Strike selection is not enabled' };
         const underlying = String(sel.underlying || 'NIFTY').trim().toUpperCase();
         const optionType = String(sel.optionType || 'CE').trim().toUpperCase() === 'PE' ? 'PE' : 'CE';
-        const expiries = this.instrumentService?.getExpiries?.(underlying) || [];
+        const expiries = this.instrumentService?.getOptionExpiries?.(underlying)
+            || this.instrumentService?.getExpiries?.(underlying)
+            || [];
         const expiry = sel.expiry || expiries[0] || '';
         if (!expiry) {
             return { ok: false, error: `No option expiries found for ${underlying}` };
         }
-        const spotPrice = this.getSpotPrice(underlying);
+        let spotPrice = this.getSpotPrice(underlying);
+        if (!(spotPrice > 0) && this.optionChainService?.getOptionChain && sel.mode !== 'EXACT_STRIKE') {
+            try {
+                const chain = await this.optionChainService.getOptionChain(underlying, expiry, 25);
+                if (Number(chain?.spotPrice) > 0) {
+                    spotPrice = Number(chain.spotPrice);
+                }
+            } catch {
+                // Fall back to existing tick or resolver message
+            }
+        }
 
         if (sel.mode === 'DELTA') {
             return resolveOptionContractByDelta({
@@ -277,6 +291,16 @@ export class CentralSignalManager extends EventEmitter {
         return saved;
     }
 
+    async deleteRule(id) {
+        if (this.ruleStore) await this.ruleStore.deleteRule(id);
+        this.ruleStates.delete(id);
+        this.activeEntries.delete(id);
+        this.lastExitedCandleTime.delete(id);
+        this.inFlightRules.delete(id);
+        this.emitStatus();
+        return this.getStatus();
+    }
+
     istMinutes(date = new Date()) {
         const parts = new Intl.DateTimeFormat('en-GB', {
             timeZone: 'Asia/Kolkata', hourCycle: 'h23', hour: '2-digit', minute: '2-digit'
@@ -339,16 +363,35 @@ export class CentralSignalManager extends EventEmitter {
         this.emitStatus(null, event?.reason || 'RISK_LOCKED');
     }
 
+    handleRiskUnlocked() {
+        const rules = this.ruleStore ? this.ruleStore.rules : [];
+        for (const rule of rules) {
+            const current = this.ruleStates.get(rule.id);
+            if (current === 'RISK_LOCKED' || !current) {
+                this.ruleStates.set(rule.id, rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+            }
+        }
+        this.emitStatus();
+    }
+
     async handleRiskForceExit(event) {
         // RiskManagementService already placed the broker exit order and removed the position.
-        // Do not place a duplicate exit order here; synchronize rule states instead.
+        // Do not place a duplicate exit order here; synchronize rule states & prevent same-candle re-entry.
         const symbol = String(event?.symbol || '').trim().toUpperCase();
         if (!symbol) return;
         const rules = this.ruleStore ? await this.ruleStore.list() : [];
         const halted = this.riskService?.canTrade?.() === false;
         for (const rule of rules) {
-            if (String(rule.tradingsymbol || '').toUpperCase() === symbol) {
+            const activeSym = String(this.activeEntries.get(rule.id)?.symbol || '').toUpperCase();
+            const ruleSym = String(rule.tradingsymbol || '').toUpperCase();
+            if (activeSym === symbol || ruleSym === symbol) {
                 this.activeEntries.delete(rule.id);
+                const signalInst = this.getSignalSourceInstrument(rule);
+                const signalSym = signalInst?.symbol || rule.tradingsymbol || symbol;
+                const activeCandleTime = this.candleAggregator?.getActiveCandle?.(signalSym, rule.timeframe)?.time;
+                if (activeCandleTime != null) {
+                    this.lastExitedCandleTime.set(rule.id, activeCandleTime);
+                }
                 const nextState = halted
                     ? 'RISK_LOCKED'
                     : (rule.enabled ? 'SCANNING_GREEN_ENTRY' : 'DISABLED');
@@ -589,6 +632,9 @@ export class CentralSignalManager extends EventEmitter {
                     entryPrice,
                     accountId: targetAccountId
                 });
+                if (typeof this.subscribeSymbol === 'function') {
+                    void Promise.resolve(this.subscribeSymbol(instrument)).catch(() => {});
+                }
                 if (!this.riskService?.positions?.has(instrument.symbol.toUpperCase())) {
                     this.riskService?.registerEntry?.({
                         symbol: instrument.symbol,
@@ -597,7 +643,8 @@ export class CentralSignalManager extends EventEmitter {
                         entryPrice,
                         exchange: instrument.exchange,
                         token: instrument.token,
-                        productType: 'INTRADAY'
+                        productType: 'INTRADAY',
+                        accountId: targetAccountId || 'PRIMARY'
                     });
                 }
             } else {
@@ -632,9 +679,17 @@ export class CentralSignalManager extends EventEmitter {
         if (!instrument) return { status: 'REJECTED', error: 'Instrument not found' };
 
         const symbolKey = instrument.symbol.toUpperCase();
-        const position = this.riskService?.positions?.get(symbolKey) || activeEntry;
+        if (this.riskService?.isExiting?.(symbolKey)) {
+            return { status: 'SKIPPED', error: 'Risk exit already in flight' };
+        }
+        const riskPosition = this.riskService?.positions?.get(symbolKey);
+        if (this.riskService?.positions && !riskPosition && !activeEntry) {
+            return { status: 'SKIPPED', error: 'Position already closed' };
+        }
+        const position = riskPosition || activeEntry;
         const exitSide = position?.side === 'SELL' ? 'BUY' : 'SELL';
-        const targetAccountId = accountId || position?.accountId || this.resolveTargetAccountId(rule);
+        const rawAccountId = accountId || position?.accountId || this.resolveTargetAccountId(rule);
+        const targetAccountId = rawAccountId && rawAccountId !== 'PRIMARY' ? rawAccountId : null;
         const isPaper = this.isPaperTarget(targetAccountId);
         const latestTick = this.getLatestTicks?.()?.[instrument.symbol]?.tick;
         const isSpotCandle = rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT';
@@ -648,6 +703,13 @@ export class CentralSignalManager extends EventEmitter {
         if (!isPaper && !(exitPrice > 0)) {
             this.emitStatus({ type: 'EXIT', symbol: instrument.symbol, reason, result: 'REJECTED', error: 'Valid positive price unavailable for automated LIMIT exit' });
             return { status: 'REJECTED', error: 'Valid positive price unavailable for automated LIMIT exit' };
+        }
+
+        const acquiredRiskExit = this.riskService?.tryAcquireExit
+            ? this.riskService.tryAcquireExit(symbolKey)
+            : true;
+        if (!acquiredRiskExit) {
+            return { status: 'SKIPPED', error: 'Risk exit already in flight' };
         }
 
         const quantity = Math.max(1, Number(position?.quantity || instrument.lotSize || 1));
@@ -696,20 +758,22 @@ export class CentralSignalManager extends EventEmitter {
 
             const rules = this.ruleStore ? await this.ruleStore.list() : (rule ? [rule] : []);
             if (executed.status === 'SUBMITTED') {
-                this.riskService?.removePosition?.(instrument.symbol, reason);
+                this.riskService?.removePosition?.(instrument.symbol, reason, exitPrice);
                 for (const item of rules) {
-                    if (String(item.tradingsymbol || '').toUpperCase() === symbolKey || (ruleId && item.id === ruleId)) {
+                    const itemActiveSym = String(this.activeEntries.get(item.id)?.symbol || '').toUpperCase();
+                    if (itemActiveSym === symbolKey || String(item.tradingsymbol || '').toUpperCase() === symbolKey || (ruleId && item.id === ruleId)) {
                         this.activeEntries.delete(item.id);
                         if (candle?.time != null) this.lastExitedCandleTime.set(item.id, candle.time);
                         const nextState = reason === 'SQUARE_OFF_TIME'
                             ? 'SQUARED_OFF'
-                            : (reason.includes('RISK') ? 'RISK_LOCKED' : (item.enabled ? 'SCANNING_GREEN_ENTRY' : 'DISABLED'));
-                        this.ruleStates.set(item.id, nextState);
+                            : (reason.includes('RISK') ? 'RISK_LOCKED' : (item.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED'));
+                        this.ruleStates.set(item.id, nextState === 'WAITING_FOR_START_TIME' ? 'SCANNING_GREEN_ENTRY' : nextState);
                     }
                 }
             } else {
                 for (const item of rules) {
-                    if (String(item.tradingsymbol || '').toUpperCase() === symbolKey || (ruleId && item.id === ruleId)) {
+                    const itemActiveSym = String(this.activeEntries.get(item.id)?.symbol || '').toUpperCase();
+                    if (itemActiveSym === symbolKey || String(item.tradingsymbol || '').toUpperCase() === symbolKey || (ruleId && item.id === ruleId)) {
                         this.ruleStates.set(item.id, 'IN_POSITION');
                     }
                 }
@@ -720,6 +784,7 @@ export class CentralSignalManager extends EventEmitter {
             );
             return executed;
         } finally {
+            this.riskService?.releaseExit?.(symbolKey);
             if (ruleId) this.inFlightRules.delete(ruleId);
         }
     }

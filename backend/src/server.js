@@ -73,6 +73,7 @@ const riskManagementService = new RiskManagementService({
     brokerRouter,
     settingsStore: indicatorSettingsStore,
     accountService,
+    accountManager,
     maxQty: env.MAX_ORDER_QTY,
     maxValue: env.MAX_ORDER_VALUE,
     instrumentService
@@ -119,11 +120,12 @@ const streamClient = new SmartStreamClient(sessionManager, {
             stale: false
         });
         feedHealthManager.onTickReceived();
-        candleAggregator.processTick(symbol, tick);
-        paperBroker.updateLtp?.(symbol.symbol, Number(tick?.ltp || 0));
-        if (Number(tick?.ltp) > 0) {
-            void riskManagementService.processTick(symbol.symbol, Number(tick.ltp));
+        const liveLtp = Number(tick?.ltp || 0);
+        paperBroker.updateLtp?.(symbol.symbol, liveLtp);
+        if (liveLtp > 0) {
+            void riskManagementService.processTick(symbol.symbol, liveLtp);
         }
+        candleAggregator.processTick(symbol, tick);
 
         broadcastChartTick(symbol.symbol);
     },

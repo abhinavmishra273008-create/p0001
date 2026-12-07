@@ -198,7 +198,7 @@ export class MultiAccountManager extends EventEmitter {
 
         let account = null;
         let router = primaryRouter;
-        if (accountId) {
+        if (accountId && accountId !== 'PRIMARY') {
             account = this.accounts.get(accountId);
             if (!account || !account.enabled) return { status: 'REJECTED', error: 'Trading account unavailable' };
             if (!account.credentials) return { status: 'REJECTED', error: 'Account credentials unavailable' };
@@ -216,7 +216,8 @@ export class MultiAccountManager extends EventEmitter {
                 entryPrice: Number(params.price || 0),
                 exchange: params.exchange,
                 token: params.symboltoken,
-                productType: params.producttype
+                productType: params.producttype,
+                accountId: accountId || 'PRIMARY'
             });
         }
         return {
