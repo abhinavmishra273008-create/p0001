@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    HistoricalCandleService,
     aggregateCandles,
     historyChunks,
     mergeCandles,
@@ -20,11 +21,11 @@ describe('historical candle cache policy', () => {
         const cache = {
             brokerDay: '2026-12-02',
             complete: false,
-            fetchedDays: ['2026-12-02'],
+            fetchedDays: ['2026-11-28'],
             candles: [{ time: 1 }]
         };
-        expect(shouldFetchBroker(cache, '2026-12-02', 'ONE_MINUTE', now)).toBe(true);
-        expect(pendingHistoryChunks('ONE_MINUTE', cache, now).map((chunk) => chunk.id)).not.toContain('2026-12-02');
+        expect(shouldFetchBroker(cache, '2026-12-02', 'ONE_MINUTE', now)).toBe(false);
+        expect(pendingHistoryChunks('ONE_MINUTE', cache, now)).toEqual([]);
     });
 
     it('uses a Windows-safe cache filename', () => {
@@ -33,12 +34,12 @@ describe('historical candle cache policy', () => {
         expect(key.includes(':')).toBe(false);
     });
 
-    it('requests the newest session before older days', () => {
+    it('requests the lookback window in a single chunk for ONE_MINUTE to avoid rate limits', () => {
         const chunks = historyChunks('ONE_MINUTE', new Date('2026-12-02T09:30:00.000Z'));
-        expect(chunks).toHaveLength(5);
-        expect(chunks[0].id).toBe('2026-12-02');
-        expect(chunks[0].fromdate.startsWith('2026-12-02')).toBe(true);
-        expect(chunks[4].id).toBe('2026-11-28');
+        expect(chunks).toHaveLength(1);
+        expect(chunks[0].id).toBe('2026-11-28');
+        expect(chunks[0].fromdate.startsWith('2026-11-28')).toBe(true);
+        expect(chunks[0].todate.startsWith('2026-12-02')).toBe(true);
     });
 
     it('merges cached history with a newer live candle and keeps one row per time', () => {
@@ -63,5 +64,19 @@ describe('historical candle cache policy', () => {
             { time: 120, open: 10, high: 12, low: 9, close: 11.5, volume: 12, status: 'finalized' },
             { time: 240, open: 11.5, high: 13, low: 11, close: 12, volume: 9, status: 'finalized' }
         ]);
+    });
+
+    it('reports rateLimited and retryAfterMs during cooldown so charts can auto-retry', async () => {
+        const service = new HistoricalCandleService({ getValidSession: async () => ({}), getSdk: () => ({}) });
+        service.rateLimitedUntil = Date.now() + 10_000;
+        const result = await service.getCandles({
+            exchange: 'NFO',
+            symboltoken: '999999',
+            interval: 'ONE_MINUTE',
+            symbol: 'TEST-OPT',
+            allowBroker: true
+        });
+        expect(result.rateLimited).toBe(true);
+        expect(result.retryAfterMs).toBeGreaterThan(0);
     });
 });

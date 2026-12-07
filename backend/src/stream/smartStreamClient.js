@@ -18,6 +18,7 @@ export class SmartStreamClient {
     subscriptions = new Map();
     running = false;
     connectPromise = null;
+    hasCountedConnection = false;
     constructor(sessionManager, callbacks) {
         this.sessionManager = sessionManager;
         this.callbacks = callbacks;
@@ -43,6 +44,10 @@ export class SmartStreamClient {
             this.ws.removeAllListeners();
             this.ws.close();
             this.ws = null;
+        }
+        if (this.hasCountedConnection) {
+            this.decrementConnectionCount();
+            this.hasCountedConnection = false;
         }
         this.updateState('DISCONNECTED');
     }
@@ -106,7 +111,11 @@ export class SmartStreamClient {
                 }
             });
             this.ws.on('open', () => {
-                SmartStreamClient.connectionCountByClient.set(env.ANGELONE_CLIENT_CODE, currentCount + 1);
+                if (!this.hasCountedConnection) {
+                    const active = SmartStreamClient.connectionCountByClient.get(env.ANGELONE_CLIENT_CODE) ?? 0;
+                    SmartStreamClient.connectionCountByClient.set(env.ANGELONE_CLIENT_CODE, active + 1);
+                    this.hasCountedConnection = true;
+                }
                 this.reconnectAttempt = 0;
                 this.updateState('CONNECTED');
                 this.startPing();
@@ -121,7 +130,10 @@ export class SmartStreamClient {
             });
             this.ws.on('close', () => {
                 this.stopPing();
-                this.decrementConnectionCount();
+                if (this.hasCountedConnection) {
+                    this.decrementConnectionCount();
+                    this.hasCountedConnection = false;
+                }
                 this.updateState('DISCONNECTED');
                 if (this.running) {
                     this.scheduleReconnect();

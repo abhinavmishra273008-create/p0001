@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { apiPost } from '../lib/api';
+import { useEffect, useState } from 'react';
+import { apiGet, apiPost } from '../lib/api';
 
 export function ProfileSettings() {
     const [oldPassword, setOldPassword] = useState('');
@@ -8,6 +8,36 @@ export function ProfileSettings() {
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
     const [success, setSuccess] = useState('');
+    const [dashboardType, setDashboardType] = useState('');
+    const [accountStatus, setAccountStatus] = useState('');
+    const [sessionDuration, setSessionDuration] = useState('');
+    const [paperCoins, setPaperCoins] = useState(10000);
+    const [paperLoading, setPaperLoading] = useState(false);
+
+    useEffect(() => {
+        const fetchData = async () => {
+            setLoading(true);
+            try {
+                const response = await apiGet('/api/profile');
+                const { dashboardType, accountStatus, sessionDuration } = response.data;
+                setDashboardType(dashboardType);
+                setAccountStatus(accountStatus);
+                setSessionDuration(sessionDuration);
+            } catch (err) {
+                setError(err instanceof Error ? err.message : 'Failed to fetch profile data');
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        fetchData();
+    }, []);
+
+    useEffect(() => {
+        void apiGet('/api/paper/settings')
+            .then((result) => setPaperCoins(Number(result.startingCoins || 10000)))
+            .catch(() => {});
+    }, []);
 
     const handleChangePassword = async (e) => {
         e.preventDefault();
@@ -53,6 +83,27 @@ export function ProfileSettings() {
             setError(err instanceof Error ? err.message : 'Failed to change password');
         } finally {
             setLoading(false);
+        }
+    };
+
+    const handleSavePaperCoins = async (event) => {
+        event.preventDefault();
+        setError('');
+        setSuccess('');
+        const amount = Number(paperCoins);
+        if (!Number.isFinite(amount) || amount <= 0) {
+            setError('Paper trading amount must be greater than zero');
+            return;
+        }
+        setPaperLoading(true);
+        try {
+            const result = await apiPost('/api/paper/settings', { startingCoins: amount });
+            setPaperCoins(Number(result.startingCoins));
+            setSuccess(`Paper trading balance updated to ₹${amount.toLocaleString('en-IN')}`);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to update paper trading balance');
+        } finally {
+            setPaperLoading(false);
         }
     };
 
@@ -170,21 +221,49 @@ export function ProfileSettings() {
                         </form>
                     </div>
 
+                    {/* Paper Trading Balance Section */}
+                    <div className="mb-8">
+                        <h3 className="text-lg font-semibold text-gray-900 mb-2">Paper Trading Balance</h3>
+                        <p className="text-gray-600 text-sm mb-4">Set the starting virtual balance. Saving resets paper positions and trades to this amount.</p>
+                        <form onSubmit={handleSavePaperCoins} className="flex flex-col gap-3 sm:flex-row">
+                            <div className="flex-1">
+                                <label htmlFor="paperCoins" className="block text-sm font-medium text-gray-700 mb-2">Starting Balance (₹)</label>
+                                <input
+                                    type="number"
+                                    id="paperCoins"
+                                    min="1"
+                                    step="0.01"
+                                    value={paperCoins}
+                                    onChange={(event) => setPaperCoins(event.target.value)}
+                                    className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition"
+                                    disabled={paperLoading}
+                                />
+                            </div>
+                            <button
+                                type="submit"
+                                disabled={paperLoading}
+                                className="sm:self-end bg-amber-500 hover:bg-amber-600 disabled:bg-gray-400 text-slate-950 font-medium py-2 px-5 rounded-lg transition"
+                            >
+                                {paperLoading ? 'Saving...' : 'Save Paper Balance'}
+                            </button>
+                        </form>
+                    </div>
+
                     {/* Additional Info */}
                     <div className="border-t border-gray-200 pt-6">
                         <h3 className="text-lg font-semibold text-gray-900 mb-4">Account Information</h3>
                         <div className="bg-gray-50 rounded-lg p-4 space-y-3">
                             <div className="flex justify-between items-center">
                                 <span className="text-gray-600 text-sm">Dashboard Type:</span>
-                                <span className="text-gray-900 font-medium text-sm">Trading Dashboard</span>
+                                <span className="text-gray-900 font-medium text-sm">{dashboardType}</span>
                             </div>
                             <div className="flex justify-between items-center">
                                 <span className="text-gray-600 text-sm">Account Status:</span>
-                                <span className="text-green-600 font-medium text-sm">Active</span>
+                                <span className="text-green-600 font-medium text-sm">{accountStatus}</span>
                             </div>
                             <div className="flex justify-between items-center">
                                 <span className="text-gray-600 text-sm">Session Duration:</span>
-                                <span className="text-gray-900 font-medium text-sm">12 hours</span>
+                                <span className="text-gray-900 font-medium text-sm">{sessionDuration}</span>
                             </div>
                         </div>
                     </div>

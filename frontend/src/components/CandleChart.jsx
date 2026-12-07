@@ -38,7 +38,10 @@ const CHART_TYPES = [
     { id: 'heikin', label: 'Heikin' },
     { id: 'line', label: 'Line' },
     { id: 'area', label: 'Area' },
-    { id: 'baseline', label: 'Baseline' }
+    { id: 'baseline', label: 'Baseline' },
+    { id: 'histogram', label: 'Histogram' },
+    { id: 'mountain', label: 'Mountain' },
+    { id: 'step', label: 'Step Line' }
 ];
 
 const INDICATORS = [
@@ -309,8 +312,16 @@ export function CandleChart({
         }
         if (enabled.vwap) wanted.set('vwap', lineSpec(indicatorStyles.vwap, studies.vwap));
         if (enabled.supertrend && studies.supertrend) {
-            wanted.set('stUp', lineSpec(indicatorStyles.supertrendUp, studies.supertrend.up));
-            wanted.set('stDn', lineSpec(indicatorStyles.supertrendDown, studies.supertrend.down));
+            const stPoints = studies.supertrend.map((pt) => (
+                Number.isFinite(pt.value)
+                    ? {
+                        time: pt.time,
+                        value: pt.value,
+                        color: pt.trend === 1 ? indicatorStyles.supertrendUp : indicatorStyles.supertrendDown
+                    }
+                    : { time: pt.time }
+            ));
+            wanted.set('supertrend', lineSpec(indicatorStyles.supertrendUp, stPoints));
         }
         if (enabled.ichimoku && studies.ichimoku) {
             wanted.set('tenkan', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.tenkan, LineStyle.Solid, 1));
@@ -750,6 +761,15 @@ function createPriceSeries(chart, kind, basePrice) {
             bottomFillColor1: 'rgba(239,68,68,0.02)',
             bottomFillColor2: 'rgba(239,68,68,0.28)'
         });
+    }
+    if (kind === 'histogram') {
+        return chart.addHistogramSeries({ color: '#22d3ee', priceFormat: { type: 'price', precision: 2, minMove: 0.01 } });
+    }
+    if (kind === 'mountain') {
+        return chart.addAreaSeries({ lineColor: '#22d3ee', topColor: 'rgba(34,211,238,0.45)', bottomColor: 'rgba(34,211,238,0.06)', lineType: 1 });
+    }
+    if (kind === 'step') {
+        return chart.addLineSeries({ color: '#22d3ee', lineWidth: 2, lineType: 2 });
     }
     return chart.addLineSeries({ color: '#22d3ee', lineWidth: 2 });
 }

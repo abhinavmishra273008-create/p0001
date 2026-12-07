@@ -22,7 +22,7 @@ export const BROKER_LIMITS = {
     getHolding: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getOrderBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getTradeBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
-    getCandleData: { perSecond: 1, perMinute: 30, perHour: 1500, perDay: 1500 },
+    getCandleData: { perSecond: 1, perMinute: 15, perHour: 500, perDay: 1500 },
     optionGreek: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     quote: { perSecond: 8, perMinute: 400, perHour: 4000, perDay: 4000 },
     orderMutations: { perSecond: 7, perMinute: 400, perHour: 800, perDay: 800 },
@@ -62,6 +62,7 @@ export class AngelRateGate {
         this.sleep = sleep;
         this.history = new Map();
         this.pausedUntil = new Map();
+        this.lastGlobalReadAt = 0;
         this.queue = [];
         this.pumping = false;
         this.inflight = new Map();
@@ -88,6 +89,9 @@ export class AngelRateGate {
         if (limits.perSecond <= 1 && last !== undefined && now - last < 1_100) {
             return 1_100 - (now - last);
         }
+        if (bucket !== 'orderMutations' && this.lastGlobalReadAt > 0 && now - this.lastGlobalReadAt < 350) {
+            return 350 - (now - this.lastGlobalReadAt);
+        }
         return 0;
     }
 
@@ -96,6 +100,9 @@ export class AngelRateGate {
         const kept = stamps.filter((stamp) => now - stamp < DAY);
         kept.push(now);
         this.history.set(bucket, kept);
+        if (bucket !== 'orderMutations') {
+            this.lastGlobalReadAt = now;
+        }
     }
 
     pause(bucket, until) {
@@ -176,14 +183,16 @@ export class AngelRateGate {
             }
             item.resolve(value);
         } catch (error) {
-            if (item.retryable && item.attempt < 2 && isBrokerRateLimit(error)) {
-                item.attempt += 1;
-                const delay = retryDelayMs(error, item.attempt);
-                item.notBefore = this.now() + delay;
-                this.pause(item.bucket, item.notBefore);
-                this.queue.push(item);
-                void this.pump();
-                return;
+            if (isBrokerRateLimit(error)) {
+                const delay = retryDelayMs(error, item.attempt + 1);
+                this.pause(item.bucket, this.now() + delay);
+                if (item.retryable && item.attempt < 2) {
+                    item.attempt += 1;
+                    item.notBefore = this.now() + delay;
+                    this.queue.push(item);
+                    void this.pump();
+                    return;
+                }
             }
             item.reject(error);
         }

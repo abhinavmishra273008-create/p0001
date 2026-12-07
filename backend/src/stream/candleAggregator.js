@@ -308,21 +308,21 @@ export class CandleAggregator extends EventEmitter {
     }
 
     async persistLiveCandle(symbol, interval, candle) {
-        await mkdir(this.storageDir, { recursive: true });
         const safeSymbol = String(symbol).replace(/[^a-z0-9_-]/gi, '_').toUpperCase();
         const filePath = path.join(this.storageDir, `${safeSymbol}-${interval}.json`);
-        const tempPath = `${filePath}.tmp`;
-        let existing = [];
-        try {
-            const parsed = JSON.parse(await readFile(filePath, 'utf8'));
-            existing = Array.isArray(parsed?.candles) ? parsed.candles : [];
-        } catch {
-            existing = [];
-        }
-        const map = new Map(existing.map((item) => [item.time, item]));
-        map.set(candle.time, candle);
-        const candles = Array.from(map.values()).sort((a, b) => a.time - b.time).slice(-2500);
+        const tempPath = `${filePath}.${process.pid}.tmp`;
         const operation = this.persistQueue.catch(() => {}).then(async () => {
+            await mkdir(this.storageDir, { recursive: true });
+            let existing = [];
+            try {
+                const parsed = JSON.parse(await readFile(filePath, 'utf8'));
+                existing = Array.isArray(parsed?.candles) ? parsed.candles : [];
+            } catch {
+                existing = [];
+            }
+            const map = new Map(existing.map((item) => [item.time, item]));
+            map.set(candle.time, candle);
+            const candles = Array.from(map.values()).sort((a, b) => a.time - b.time).slice(-2500);
             await writeFile(tempPath, JSON.stringify({ symbol, interval, updatedAt: Date.now(), candles }, null, 2), { mode: 0o600 });
             await rename(tempPath, filePath);
         });

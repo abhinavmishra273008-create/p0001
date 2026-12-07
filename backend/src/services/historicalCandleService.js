@@ -19,15 +19,15 @@ const LOOKBACK_DAYS = {
     ONE_DAY: 365
 };
 const CHUNK_DAYS = {
-    ONE_MINUTE: 1,
-    TWO_MINUTE: 1,
-    THREE_MINUTE: 2,
-    FIVE_MINUTE: 4,
-    TEN_MINUTE: 8,
-    FIFTEEN_MINUTE: 12,
-    THIRTY_MINUTE: 30,
-    ONE_HOUR: 30,
-    ONE_DAY: 180
+    ONE_MINUTE: 5,
+    TWO_MINUTE: 5,
+    THREE_MINUTE: 10,
+    FIVE_MINUTE: 20,
+    TEN_MINUTE: 30,
+    FIFTEEN_MINUTE: 30,
+    THIRTY_MINUTE: 60,
+    ONE_HOUR: 120,
+    ONE_DAY: 365
 };
 const CHART_LIMIT = {
     ONE_MINUTE: 2000,
@@ -179,8 +179,30 @@ export class HistoricalCandleService {
         const today = istDay();
         const canUseCache = cached && !shouldFetchBroker(cached, today, normalizedInterval);
 
-        if (!allowBroker || !exchange || !symboltoken || canUseCache || Date.now() < this.rateLimitedUntil) {
-            return this.cachedResult(merged, canUseCache);
+        const cooldownRemaining = Math.max(0, this.rateLimitedUntil - Date.now());
+        if (!allowBroker || !exchange || !symboltoken || canUseCache || cooldownRemaining > 0) {
+            if (merged.length === 0 && exchange && symboltoken && normalizedInterval !== 'ONE_MINUTE' && normalizedInterval !== 'ONE_DAY') {
+                const oneMin = await this.readCache(this.cacheKey(exchange, symboltoken, 'ONE_MINUTE'));
+                if (oneMin?.candles?.length) {
+                    const aggregated = aggregateCandles(this.withLive(symbol, 'ONE_MINUTE', oneMin.candles), normalizedInterval);
+                    if (aggregated.length > 0) {
+                        return this.cachedResult(aggregated, canUseCache, cooldownRemaining);
+                    }
+                }
+            }
+            return this.cachedResult(merged, canUseCache, allowBroker && !canUseCache ? cooldownRemaining : 0);
+        }
+
+        // For TWO_MINUTE, reuse fresh ONE_MINUTE cache directly without burning an extra broker call
+        if (normalizedInterval === 'TWO_MINUTE') {
+            const oneMinKey = this.cacheKey(exchange, symboltoken, 'ONE_MINUTE');
+            const oneMin = await this.readCache(oneMinKey);
+            if (oneMin && !shouldFetchBroker(oneMin, today, 'ONE_MINUTE')) {
+                const aggregated = aggregateCandles(this.withLive(symbol, 'ONE_MINUTE', oneMin.candles), 'TWO_MINUTE');
+                if (aggregated.length > 0) {
+                    return this.cachedResult(aggregated, true);
+                }
+            }
         }
 
         const pending = this.inflight.get(key);
@@ -256,7 +278,7 @@ export class HistoricalCandleService {
                         fromdate: chunk.fromdate,
                         todate: chunk.todate
                     }), {
-                        retryable: false,
+                        retryable: true,
                         dedupeKey: `candle:${key}:${chunk.id}`
                     });
                     candles = mergeCandles(candles, this.normalizeBrokerCandles(response?.data, interval));
@@ -273,12 +295,12 @@ export class HistoricalCandleService {
                         error: lastError
                     });
                     if (limited) {
-                        this.rateLimitedUntil = Date.now() + 60_000;
+                        this.rateLimitedUntil = Date.now() + 30_000;
                         rateLimited = true;
-                    } else {
-                        failedDays.add(chunk.id);
+                        break;
                     }
-                    break;
+                    failedDays.add(chunk.id);
+                    continue;
                 }
             }
 
@@ -287,8 +309,8 @@ export class HistoricalCandleService {
                 symboltoken: String(symboltoken),
                 interval,
                 symbol,
-                brokerDay: today,
-                complete: !rateLimited && pendingHistoryChunks(interval, {
+                brokerDay: fetchedDays.size > 0 ? today : (existing?.brokerDay || null),
+                complete: !rateLimited && fetchedDays.size > 0 && pendingHistoryChunks(interval, {
                     brokerDay: today,
                     complete: false,
                     fetchedDays: [...fetchedDays],
@@ -306,24 +328,30 @@ export class HistoricalCandleService {
                     this.candleAggregator.reconcileWithBroker(symbol, interval, candles);
                     this.candleAggregator.seedFromHistory(symbol, interval, candles);
                 }
-                return {
-                    ok: true,
-                    fromCache: false,
-                    source: 'broker-once',
-                    stale: !record.complete,
-                    message: record.complete
-                        ? null
-                        : 'Jo history mili woh chart par hai. Live candle WebSocket se update ho rahi hai.',
-                    candles: this.withLive(symbol, interval, candles)
-                };
+                if (fetchedDays.size > 0) {
+                    return {
+                        ok: true,
+                        fromCache: false,
+                        source: 'broker-once',
+                        stale: !record.complete,
+                        message: record.complete
+                            ? null
+                            : 'Jo history mili woh chart par hai. Live candle WebSocket se update ho rahi hai.',
+                        candles: this.withLive(symbol, interval, candles)
+                    };
+                }
             }
 
-            logError('Failed to fetch historical candles from broker', { symbol, interval, error: lastError || 'Historical request failed' });
+            if (!rateLimited) {
+                logError('Failed to fetch historical candles from broker', { symbol, interval, error: lastError || 'Historical request failed' });
+            }
             return {
                 ok: fallback.length > 0,
                 fromCache: true,
                 source: 'cache',
                 stale: true,
+                rateLimited,
+                retryAfterMs: rateLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 0,
                 error: lastError,
                 message: fallback.length > 0
                     ? 'Broker history nahi aayi. Saved candles dikha rahe hain. Live update WebSocket se aayega.'
@@ -332,13 +360,16 @@ export class HistoricalCandleService {
             };
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Historical request failed';
-            if (error?.rateLimited) this.rateLimitedUntil = Date.now() + 60_000;
+            const isLimited = Boolean(error?.rateLimited) || error?.status === 403 || error?.status === 429;
+            if (isLimited) this.rateLimitedUntil = Date.now() + 30_000;
             logError('Failed to fetch historical candles from broker', { symbol, interval, error: message });
             return {
                 ok: fallback.length > 0,
                 fromCache: true,
                 source: 'cache',
                 stale: true,
+                rateLimited: isLimited,
+                retryAfterMs: isLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 0,
                 error: message,
                 message: fallback.length > 0
                     ? 'Broker history nahi aayi. Saved candles dikha rahe hain. Live update WebSocket se aayega.'
@@ -348,12 +379,14 @@ export class HistoricalCandleService {
         }
     }
 
-    cachedResult(candles, fresh) {
+    cachedResult(candles, fresh, cooldownMs = 0) {
         return {
             ok: candles.length > 0,
             fromCache: true,
             source: fresh ? 'disk' : 'websocket',
             stale: !fresh,
+            rateLimited: cooldownMs > 0,
+            retryAfterMs: cooldownMs,
             message: candles.length === 0
                 ? 'Historical cache nahi mila. Live ticks se candle banegi.'
                 : (fresh ? null : 'Saved candles dikha rahe hain. Live update WebSocket se aayega.'),
@@ -445,7 +478,9 @@ export function safeCacheKey(exchange, symboltoken, interval) {
 async function fetchAngelCandles(sdk, params) {
     const token = sdk?.access_token;
     if (!token) throw new Error('SmartAPI session missing');
-    const response = await fetch(ANGEL_CANDLE_URL, {
+    const root = String(sdk?.root || 'https://apiconnect.angelone.in').replace(/\/+$/, '');
+    const url = `${root}/rest/secure/angelbroking/historical/v1/getCandleData` || ANGEL_CANDLE_URL;
+    const response = await fetch(url, {
         method: 'POST',
         headers: await angelHeaders(token),
         body: JSON.stringify(params)

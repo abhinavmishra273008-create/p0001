@@ -267,7 +267,11 @@ export class OptionChainService {
             }
         }
 
-        const visibleRawStrikes = sortedRawStrikes;
+        const atmIdx = Math.max(0, sortedRawStrikes.findIndex((item) => item.strikePrice === atmStrike));
+        const halfWindow = Math.max(10, Number(strikeRange) || 20);
+        const startIdx = Math.max(0, atmIdx - halfWindow);
+        const endIdx = Math.min(sortedRawStrikes.length, atmIdx + halfWindow + 1);
+        const visibleRawStrikes = sortedRawStrikes.slice(startIdx, endIdx);
 
         // Fetch live FULL marketData quotes for every contract that is not already in WebSocket ticks.
         if (!quoteMap && sdk) {

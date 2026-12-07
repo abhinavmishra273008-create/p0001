@@ -18,7 +18,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
         ctc_enabled: false, ctc_trigger_points: 10,
         sl_enabled: false, sl_points: 10,
         pl_enabled: false, pl_trigger_amount: 1000, pl_lock_amount: 1000,
-        ue_enabled: false, ue_max_loss: 5000, ue_max_profit: 5000,
+        ue_enabled: false, ue_max_loss: 5000, ue_max_profit: 5000, ue_profit_mode: 'AMOUNT',
         csl_enabled: false, csl_max_count: 3
     });
     const [riskStatus, setRiskStatus] = useState(null);
@@ -264,15 +264,31 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                             <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
                                 Lots
                             </label>
-                            <input
-                                type="number"
-                                min="1"
-                                max="50"
-                                required
-                                value={quantity}
-                                onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
-                            />
+                            <div className="flex items-center gap-1">
+                                <button
+                                    type="button"
+                                    onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+                                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-sm font-bold text-slate-200 hover:bg-slate-800"
+                                >
+                                    -
+                                </button>
+                                <input
+                                    type="number"
+                                    min="1"
+                                    step="1"
+                                    required
+                                    value={quantity}
+                                    onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-center text-sm text-slate-100"
+                                />
+                                <button
+                                    type="button"
+                                    onClick={() => setQuantity((q) => q + 1)}
+                                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-2 text-sm font-bold text-slate-200 hover:bg-slate-800"
+                                >
+                                    +
+                                </button>
+                            </div>
                             <div className="mt-1 text-[10px] text-slate-500">
                                 1 lot = {lotSize} units · {orderQuantity} units
                             </div>
@@ -283,6 +299,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                             </label>
                             <input
                                 type="number"
+                                min="0"
                                 step="0.05"
                                 disabled={orderType === 'MARKET'}
                                 placeholder={orderType === 'MARKET' ? 'Market Price' : '0.00'}
@@ -360,7 +377,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                     <div className="panel max-w-sm w-full space-y-4 border border-cyan-500/30">
                         <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
                             <span className={`inline-block w-2.5 h-2.5 rounded-full ${side === 'BUY' ? 'bg-emerald-400' : 'bg-rose-400'}`} />
-                            Confirm Live {side} Order
+                            Confirm {brokerMode === 'PAPER' ? 'Paper' : 'Live'} {side} Order
                         </h3>
                         <div className="rounded-lg bg-slate-950 p-3 space-y-2 text-xs">
                             <div className="flex justify-between">
@@ -427,27 +444,31 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                 </div>
 
                 {/*
-                    Toggle and input fields for risk management settings
+                    Toggle and input fields for all 5 risk management settings
                 */}
-                {['ctc_enabled', 'sl_enabled', 'pl_enabled', 'ue_enabled', 'csl_enabled'].map((key) => {
-                    const isEnabled = risk[key];
-                    const valueKey = key.replace('_enabled', '_trigger_points');
-                    const unit = key === 'pl_enabled' || key === 'ue_enabled' ? '₹' : 'points';
+                {[
+                    { enabledKey: 'ctc_enabled', valueKey: 'ctc_trigger_points', label: 'CTC Trigger', unit: 'points' },
+                    { enabledKey: 'sl_enabled', valueKey: 'sl_points', label: 'Stop Loss', unit: 'points' },
+                    { enabledKey: 'pl_enabled', valueKey: 'pl_trigger_amount', label: 'Profit Lock Trigger', unit: '₹' },
+                    { enabledKey: 'ue_enabled', valueKey: 'ue_max_loss', label: 'Universal Max Loss', unit: '₹' },
+                    { enabledKey: 'csl_enabled', valueKey: 'csl_max_count', label: 'Consecutive SL Count', unit: 'hits' }
+                ].map(({ enabledKey, valueKey, label, unit }) => {
+                    const isEnabled = risk[enabledKey];
                     return (
-                        <div key={key} className="grid grid-cols-[1fr_72px] items-center gap-2">
+                        <div key={enabledKey} className="grid grid-cols-[1fr_72px] items-center gap-2">
                             <label className="flex items-center gap-2 text-[11px] text-slate-300">
                                 <input
                                     type="checkbox"
                                     checked={Boolean(isEnabled)}
-                                    onChange={(e) => updateRisk(key, e.target.checked)}
+                                    onChange={(e) => updateRisk(enabledKey, e.target.checked)}
                                     className="accent-cyan-500"
                                 />
-                                {key === 'ctc_enabled' ? 'CTC Trigger' : key === 'sl_enabled' ? 'Stop Loss' : key === 'pl_enabled' ? 'Profit Lock Trigger' : key === 'ue_enabled' ? 'Universal Max Loss' : 'Consecutive SL Count'}
+                                {label}
                             </label>
                             <input
                                 type="number"
-                                min="0"
-                                value={risk[valueKey]}
+                                min={enabledKey === 'csl_enabled' ? '1' : '0'}
+                                value={risk[valueKey] ?? 0}
                                 onChange={(e) => updateRisk(valueKey, Number(e.target.value) || 0)}
                                 className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
                                 title={unit}
@@ -468,10 +489,33 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                         />
                     </label>
                     <label className="text-[10px] text-slate-400">
-                        Universal Max Profit (₹, 0 off)
+                        <div className="flex items-center justify-between gap-1">
+                            <span>Universal Max Profit ({risk.ue_profit_mode === 'PERCENT' ? '%' : '₹'}, 0 off)</span>
+                            <span className="inline-flex rounded border border-slate-700 bg-slate-900 overflow-hidden">
+                                <button
+                                    type="button"
+                                    onClick={() => updateRisk('ue_profit_mode', 'AMOUNT')}
+                                    className={`px-1.5 py-0.5 text-[10px] font-bold ${
+                                        risk.ue_profit_mode !== 'PERCENT' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'
+                                    }`}
+                                >
+                                    ₹
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => updateRisk('ue_profit_mode', 'PERCENT')}
+                                    className={`px-1.5 py-0.5 text-[10px] font-bold ${
+                                        risk.ue_profit_mode === 'PERCENT' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'
+                                    }`}
+                                >
+                                    %
+                                </button>
+                            </span>
+                        </div>
                         <input
                             type="number"
                             min="0"
+                            step={risk.ue_profit_mode === 'PERCENT' ? '0.1' : '1'}
                             value={risk.ue_max_profit}
                             onChange={(e) => updateRisk('ue_max_profit', Number(e.target.value) || 0)}
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"

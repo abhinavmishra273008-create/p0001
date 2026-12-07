@@ -9,6 +9,10 @@ function tickVolume(row) {
     return row?.tick?.volume ?? row?.volume;
 }
 
+function tickOi(row) {
+    return row?.tick?.openInterest ?? row?.openInterest;
+}
+
 function sameTicks(prev, next) {
     const prevKeys = Object.keys(prev || {});
     const nextKeys = Object.keys(next || {});
@@ -16,7 +20,7 @@ function sameTicks(prev, next) {
     for (const key of nextKeys) {
         const a = prev[key];
         const b = next[key];
-        if (!a || tickLtp(a) !== tickLtp(b) || tickVolume(a) !== tickVolume(b) || a.stale !== b.stale) return false;
+        if (!a || tickLtp(a) !== tickLtp(b) || tickVolume(a) !== tickVolume(b) || tickOi(a) !== tickOi(b) || a.stale !== b.stale) return false;
     }
     return true;
 }

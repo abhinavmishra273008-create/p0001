@@ -141,6 +141,7 @@ export const DEFAULT_INDICATOR_SETTINGS = {
         ue_enabled: false,
         ue_max_loss: 5000,
         ue_max_profit: 5000,
+        ue_profit_mode: 'AMOUNT',
         csl_enabled: false,
         csl_max_count: 3
     }
@@ -330,6 +331,7 @@ export function sanitizeIndicatorSettings(input) {
             ue_enabled: typeof rawRisk.ue_enabled === 'boolean' ? rawRisk.ue_enabled : defRisk.ue_enabled,
             ue_max_loss: riskNumber('ue_max_loss', defRisk.ue_max_loss, false),
             ue_max_profit: riskNumber('ue_max_profit', defRisk.ue_max_profit, true),
+            ue_profit_mode: rawRisk.ue_profit_mode === 'PERCENT' ? 'PERCENT' : 'AMOUNT',
             csl_enabled: typeof rawRisk.csl_enabled === 'boolean' ? rawRisk.csl_enabled : defRisk.csl_enabled,
             csl_max_count: Math.max(1, Math.round(riskNumber('csl_max_count', defRisk.csl_max_count, false)))
         };

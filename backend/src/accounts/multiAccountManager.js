@@ -25,7 +25,7 @@ export class MultiAccountManager extends EventEmitter {
     async restore(record) {
         if (!record?.id || this.accounts.size >= 3) return;
         const sessionManager = new SessionManager(record.credentials);
-        const paperBroker = new PaperBroker();
+        const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS);
         const liveBroker = new LiveBroker(
             sessionManager,
             () => false,
@@ -53,13 +53,15 @@ export class MultiAccountManager extends EventEmitter {
     async addAccount({ label, apiKey, clientCode, pin, totpSecret, quantity = 1, lotSize = 1, enabled = true }) {
         if (this.accounts.size >= 3) throw new Error('Maximum of 3 trading accounts allowed');
         if (!apiKey || !clientCode || !pin || !totpSecret) throw new Error('apiKey, clientCode, pin and totpSecret are required');
+        const normalizedQuantity = Math.max(1, Math.trunc(Number(quantity) || 1));
+        const normalizedLotSize = Math.max(1, Math.trunc(Number(lotSize) || 1));
         const id = `ACC-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
         await this.restore({
             id,
             label: String(label || clientCode),
             enabled,
-            quantity,
-            lotSize,
+            quantity: normalizedQuantity,
+            lotSize: normalizedLotSize,
             mode: BROKER_MODES.PAPER,
             credentials: { apiKey, clientCode, pin, totpSecret }
         });
@@ -189,8 +191,8 @@ export class MultiAccountManager extends EventEmitter {
         return account.snapshot;
     }
 
-    async executeOrder({ accountId = null, riskService = null, primaryRouter = null, params = {} }) {
-        if (riskService && !riskService.canTrade()) {
+    async executeOrder({ accountId = null, riskService = null, primaryRouter = null, bypassRisk = false, isExit = false, params = {} }) {
+        if (!bypassRisk && riskService && !riskService.canTrade()) {
             return { status: 'REJECTED', error: 'Risk halt active' };
         }
 
@@ -206,7 +208,7 @@ export class MultiAccountManager extends EventEmitter {
 
         const response = await router.placeOrder(params);
         const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
-        if (success && riskService) {
+        if (success && riskService && !isExit) {
             riskService.registerEntry({
                 symbol: params.tradingsymbol,
                 side: params.transactiontype,

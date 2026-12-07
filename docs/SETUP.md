@@ -110,3 +110,10 @@ The encryption key and encrypted account file must be restored together. Losing 
 - Paper trading and market data can still operate
 - Switching an account to LIVE is rejected
 - It does not replace broker-side controls, IP whitelisting or exchange risk controls
+
+## Hosted frontend/backend setup
+
+- Leave `VITE_BACKEND_HTTP_URL` and `VITE_BACKEND_WS_URL` blank for a same-origin deployment.
+- If frontend and backend are on separate domains, set the frontend variables to the deployed backend HTTP and WSS URLs.
+- Set backend `FRONTEND_ORIGIN` to the exact deployed frontend HTTPS origin(s), separated by commas.
+- Localhost values are automatically ignored when the frontend is opened from a hosted domain.

@@ -47,7 +47,7 @@ export function OptionChain({
                 if (!active || !res.ok || !Array.isArray(res.data)) return;
                 const available = res.data.map((item) => String(item).trim().toUpperCase()).filter(Boolean);
                 setUnderlyingOptions(available);
-                setUnderlying((current) => current || available[0] || '');
+                setUnderlying((current) => current || (available.includes('NIFTY') ? 'NIFTY' : available[0]) || '');
             } catch {
                 if (active) setUnderlyingOptions([]);
             }
@@ -58,10 +58,11 @@ export function OptionChain({
 
     // Fetch expiries whenever underlying changes
     useEffect(() => {
+        setSelectedExpiry('');
+        setChainData(null);
+        setError(null);
         if (!underlying) {
             setExpiries([]);
-            setSelectedExpiry('');
-            setChainData(null);
             setLoading(false);
             return undefined;
         }
@@ -188,8 +189,15 @@ export function OptionChain({
                     setOptionCandles(sanitizeCandles(event.candles));
                     setOptionLive(null);
                     setChartNotice(event.stale ? (event.message || '') : '');
-                } else if (event.message) {
-                    setChartNotice(event.message);
+                } else {
+                    const fallbackLtp = Number(selectedContract?.ltp || 0);
+                    if (fallbackLtp > 0) {
+                        const bucket = bucketTime(Date.now(), candleInterval);
+                        setOptionLive((prev) => prev || applyTickToBar(null, fallbackLtp, bucket));
+                    }
+                    if (event.message) {
+                        setChartNotice(event.message);
+                    }
                 }
             }
         });

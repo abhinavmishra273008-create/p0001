@@ -12,6 +12,11 @@ export class PaperBroker {
     virtualBalance = 10000;
     realizedPnl = 0;
 
+    constructor(startingBalance = 10000) {
+        this.startingBalance = Number(startingBalance || 10000);
+        this.virtualBalance = this.startingBalance;
+    }
+
     async reset(startingBalance = 10000) {
         this.orders = [];
         this.trades = [];
@@ -24,11 +29,20 @@ export class PaperBroker {
     }
 
     async placeOrder(params) {
+        const symbol = String(params?.tradingsymbol || '').trim().toUpperCase();
+        const qty = Number(params?.quantity || 0);
+        if (!symbol) throw new Error('Paper trading symbol is required');
+        if (!Number.isFinite(qty) || !Number.isInteger(qty) || qty <= 0) {
+            throw new Error('Paper trading quantity must be a positive integer');
+        }
         const orderid = `PAPER-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const ordertype = params.ordertype ? String(params.ordertype).toUpperCase() : 'LIMIT';
         const side = String(params.transactiontype || 'BUY').toUpperCase();
-        const qty = Number(params.quantity || 0);
-        const price = Number(params.price || 0) || (ordertype === 'MARKET' ? 100 : 0);
+        if (!['BUY', 'SELL'].includes(side)) throw new Error('Paper trading side must be BUY or SELL');
+        if (ordertype !== 'MARKET' && ordertype !== 'LIMIT') throw new Error('Paper trading order type must be MARKET or LIMIT');
+        const existingPos = this.positions.find((p) => p.tradingsymbol === params.tradingsymbol);
+        const fallbackPrice = Number(existingPos?.ltp || existingPos?.buyavgprice || existingPos?.sellavgprice || 0) || 100;
+        const price = Number(params.price || 0) || (ordertype === 'MARKET' ? fallbackPrice : 0);
         const isMarket = ordertype === 'MARKET';
 
         const order = {
@@ -109,6 +123,13 @@ export class PaperBroker {
             const orderDelta = order.transactiontype === 'BUY' ? order.quantity : -order.quantity;
             const nextNet = currentNet + orderDelta;
 
+            // If scaling into the same direction, update weighted average entry price
+            if (currentNet > 0 && orderDelta > 0) {
+                pos.buyavgprice = ((Number(pos.buyavgprice || 0) * currentNet) + (fillPrice * orderDelta)) / nextNet;
+            } else if (currentNet < 0 && orderDelta < 0) {
+                pos.sellavgprice = ((Number(pos.sellavgprice || 0) * Math.abs(currentNet)) + (fillPrice * Math.abs(orderDelta))) / Math.abs(nextNet);
+            }
+
             // If reducing/closing position, calculate realized P&L
             if ((currentNet > 0 && orderDelta < 0) || (currentNet < 0 && orderDelta > 0)) {
                 const closedQty = Math.min(Math.abs(currentNet), Math.abs(orderDelta));
@@ -120,6 +141,22 @@ export class PaperBroker {
 
             pos.netqty = nextNet;
             pos.quantity = Math.abs(nextNet);
+            if (nextNet > 0) {
+                pos.buyavgprice = fillPrice;
+                pos.sellavgprice = 0;
+                pos.ltp = fillPrice;
+                pos.pnl = 0;
+            } else if (nextNet < 0) {
+                pos.sellavgprice = fillPrice;
+                pos.buyavgprice = 0;
+                pos.ltp = fillPrice;
+                pos.pnl = 0;
+            } else {
+                pos.ltp = fillPrice;
+                pos.pnl = currentNet > 0
+                    ? (fillPrice - Number(pos.buyavgprice || fillPrice)) * nextNet
+                    : (Number(pos.sellavgprice || fillPrice) - fillPrice) * Math.abs(nextNet);
+            }
             if (nextNet === 0) {
                 // Closed position: retain it in position history
                 pos.status = 'Closed';
@@ -205,13 +242,30 @@ export class PaperBroker {
     updateLtp(symbol, ltp) {
         const price = Number(ltp);
         if (!Number.isFinite(price) || price <= 0) return;
-        const position = this.positions.find((p) => p.tradingsymbol === String(symbol).toUpperCase());
-        if (position) {
+        const target = String(symbol).toUpperCase();
+        for (const position of this.positions) {
+            if (position.tradingsymbol !== target) continue;
             position.ltp = price;
             const net = Number(position.netqty || 0);
             position.pnl = net > 0
                 ? (price - Number(position.buyavgprice || 0)) * net
                 : (Number(position.sellavgprice || 0) - price) * Math.abs(net);
         }
+        for (const order of [...this.orders]) {
+            if (order.status !== 'trigger pending' || String(order.tradingsymbol || '').toUpperCase() !== target) continue;
+            if (order.ordertype !== 'LIMIT') continue;
+            const limitPrice = Number(order.price || 0);
+            if (!(limitPrice > 0)) continue;
+            const shouldFill = order.transactiontype === 'BUY' ? price <= limitPrice : price >= limitPrice;
+            if (!shouldFill) continue;
+            order.status = 'complete';
+            this.executeFill(order, limitPrice);
+        }
+    }
+
+    async setCapital(startingBalance) {
+        const amount = Number(startingBalance);
+        if (!Number.isFinite(amount) || amount <= 0) throw new Error('Paper trading amount must be greater than zero');
+        return this.reset(amount);
     }
 }

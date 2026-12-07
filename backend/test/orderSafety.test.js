@@ -30,4 +30,17 @@ describe('central live order safety', () => {
         await expect(broker.placeOrder({ quantity: 1, price: 100, ordertype: 'LIMIT', automated: true })).resolves.toMatchObject({ status: true });
         expect(sdk.placeOrder).toHaveBeenCalledTimes(1);
     });
+
+    it('allows unlimited quantity and price when no upper limits are configured', async () => {
+        const sdk = { placeOrder: vi.fn(async (params) => ({ status: true, data: { orderid: 'UNLIM-1' }, params })) };
+        const sessionManager = { getValidSession: vi.fn(async () => ({})), getSdk: () => sdk };
+        const broker = new LiveBroker(
+            sessionManager,
+            () => false,
+            () => true,
+            () => ({ state: 'LIVE', isStale: false })
+        );
+        await expect(broker.placeOrder({ quantity: 15000, price: 75000, ordertype: 'LIMIT', automated: true })).resolves.toMatchObject({ status: true });
+        expect(sdk.placeOrder).toHaveBeenCalledTimes(1);
+    });
 });

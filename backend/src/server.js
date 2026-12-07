@@ -27,6 +27,9 @@ import { CentralSignalManager } from './accounts/signalManager.js';
 import { DurableOrderStore } from './services/durableOrderStore.js';
 import { BrokerReconciliationService } from './services/brokerReconciliationService.js';
 import { isMutatingOriginAllowed } from './auth/requestSecurity.js';
+import { AlgoRuleStore } from './accounts/algoRuleStore.js';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 
 const app = Fastify({
     logger: false,
@@ -47,14 +50,14 @@ const accountService = new AccountPollingService(sessionManager);
 
 const feedHealthManager = new FeedHealthManager();
 
-const paperBroker = new PaperBroker();
+const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS);
 let brokerRouter;
 const liveBroker = new LiveBroker(
     sessionManager,
     () => brokerRouter?.isPaperMode?.() ?? true,
     () => env.ENABLE_TRADING,
     () => feedHealthManager.getState(),
-    { maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE }
+    { maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE, instrumentService }
 );
 brokerRouter = new BrokerRouter({
     paperBroker,
@@ -69,7 +72,10 @@ const indicatorSettingsStore = new IndicatorSettingsStore();
 const riskManagementService = new RiskManagementService({
     brokerRouter,
     settingsStore: indicatorSettingsStore,
-    accountService
+    accountService,
+    maxQty: env.MAX_ORDER_QTY,
+    maxValue: env.MAX_ORDER_VALUE,
+    instrumentService
 });
 const durableOrderStore = new DurableOrderStore();
 const brokerReconciliationService = new BrokerReconciliationService({
@@ -84,11 +90,19 @@ function getLatestTickRecord() {
     return Object.fromEntries(latestTicks.entries());
 }
 
+const algoRuleStore = new AlgoRuleStore();
+
 const signalManager = new CentralSignalManager({
     accountManager,
+    primaryRouter: brokerRouter,
     instrumentService,
     getLatestTicks: getLatestTickRecord,
-    riskService: riskManagementService
+    riskService: riskManagementService,
+    ruleStore: algoRuleStore,
+    indicatorStore: indicatorSettingsStore,
+    candleAggregator,
+    historicalCandleService,
+    subscribeSymbol: (instrument) => streamClient?.upsertSubscription?.(instrument, 3)
 });
 
 const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
@@ -113,18 +127,28 @@ const streamClient = new SmartStreamClient(sessionManager, {
 
         broadcastChartTick(symbol.symbol);
     },
-    onStatus: (state) => logInfo('Angel order stream state', { state }),
+    onStatus: (state) => {
+        streamState = state;
+        feedHealthManager.onBrokerStateChange(state);
+    },
     onError: (message) => {
         logError(message);
     }
 });
 
 const orderStreamClient = new OrderStreamClient(sessionManager, {
+    onStatus: (state) => logInfo('Angel order stream state', { state }),
     onUpdate: (update) => {
         void durableOrderStore.applyOrderUpdate(update).then((intent) => {
             if (!intent) return;
             if (String(intent.status).toUpperCase() === 'COMPLETE') {
-                riskManagementService.removePosition(intent.params?.tradingsymbol, 'ORDER_COMPLETE');
+                const sym = String(intent.params?.tradingsymbol || '').toUpperCase();
+                const orderSide = String(intent.params?.transactiontype || '').toUpperCase();
+                const existing = riskManagementService.positions.get(sym);
+                if (existing && orderSide && existing.side !== orderSide) {
+                    riskManagementService.removePosition(sym, 'ORDER_COMPLETE');
+                }
+                void brokerReconciliationService.reconcile();
             }
             const payload = JSON.stringify({ type: 'order:update', order: intent, update });
             for (const client of wsClients) {
@@ -138,8 +162,23 @@ const orderStreamClient = new OrderStreamClient(sessionManager, {
 const wsClients = new Set();
 // Map of WebSocket client -> Set of "SYMBOL:INTERVAL" subscription keys
 const clientChartSubscriptions = new Map();
+const chartRetryTimers = new Map();
 const chartBroadcastAt = new Map();
 const dashboardAuth = { record: null };
+
+function clearChartRetry(socket, key = null) {
+    const map = chartRetryTimers.get(socket);
+    if (!map) return;
+    if (key) {
+        const timer = map.get(key);
+        if (timer) clearTimeout(timer);
+        map.delete(key);
+        return;
+    }
+    for (const timer of map.values()) clearTimeout(timer);
+    map.clear();
+    chartRetryTimers.delete(socket);
+}
 
 function localChartCandles(symbol, interval) {
     const history = candleAggregator.getHistory(symbol, interval) || [];
@@ -184,12 +223,14 @@ function broadcastChartTick(symbolName) {
     }
 }
 
-function publishChart(socket, symbolRef, interval, canonical, { allowBroker = true } = {}) {
+function publishChart(socket, symbolRef, interval, canonical, { allowBroker = true, retryCount = 0 } = {}) {
+    const key = `${canonical}:${interval}`;
+    clearChartRetry(socket, key);
     const send = (payload) => {
         if (socket.readyState === 1) socket.send(JSON.stringify(payload));
     };
     const local = localChartCandles(canonical, interval);
-    if (local.length > 0) {
+    if (local.length > 0 && retryCount === 0) {
         send({
             type: 'chart:init',
             symbol: canonical,
@@ -218,9 +259,7 @@ function publishChart(socket, symbolRef, interval, canonical, { allowBroker = tr
                 source: result.source || 'disk',
                 message: result.message || null
             });
-            return;
-        }
-        if (local.length === 0) {
+        } else if (local.length === 0) {
             send({
                 type: 'chart:init',
                 symbol: canonical,
@@ -230,6 +269,25 @@ function publishChart(socket, symbolRef, interval, canonical, { allowBroker = tr
                 source: 'websocket',
                 message: result?.message || 'Historical cache nahi mila. Live ticks se candle banegi.'
             });
+        }
+
+        if (allowBroker && result?.rateLimited && retryCount < 2) {
+            const delayMs = Math.max(2_000, Number(result.retryAfterMs || 30_000)) + 500;
+            let map = chartRetryTimers.get(socket);
+            if (!map) {
+                map = new Map();
+                chartRetryTimers.set(socket, map);
+            }
+            const timer = setTimeout(() => {
+                map.delete(key);
+                if (socket.readyState !== 1) return;
+                if (!clientChartSubscriptions.get(socket)?.has(key)) return;
+                void publishChart(socket, symbolRef, interval, canonical, {
+                    allowBroker: true,
+                    retryCount: retryCount + 1
+                }).catch(() => {});
+            }, delayMs);
+            map.set(key, timer);
         }
     });
 }
@@ -260,6 +318,17 @@ function parseCookieHeader(header) {
         }
     }
     return cookies;
+}
+
+function parseQueryToken(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    try {
+        const parsed = new URL(rawUrl, 'http://localhost');
+        const token = parsed.searchParams.get('token');
+        return token && token.trim() ? token.trim() : null;
+    } catch {
+        return null;
+    }
 }
 
 function extractToken(request) {
@@ -327,6 +396,7 @@ async function syncBrokerSubscriptions() {
 
 // Wire Candle Aggregator broadcasts to subscribed chart clients
 candleAggregator.on('candle:update', ({ symbol, interval, candle }) => {
+    void signalManager.processCandleEvent({ type: 'candle:tick', symbol, interval, candle });
     const key = `${symbol}:${interval}`;
     const payload = JSON.stringify({
         type: 'chart:update',
@@ -343,7 +413,7 @@ candleAggregator.on('candle:update', ({ symbol, interval, candle }) => {
 });
 
 candleAggregator.on('candle:final', (event) => {
-    void historicalCandleService.appendLiveCandle(event.symbol, event.interval, event.candle);
+    void signalManager.processCandleEvent({ type: 'candle:final', symbol: event.symbol, interval: event.interval, candle: event.candle });
     const key = `${event.symbol}:${event.interval}`;
     const payload = JSON.stringify({
         type: 'candle:final',
@@ -354,6 +424,7 @@ candleAggregator.on('candle:final', (event) => {
     for (const [client, subs] of clientChartSubscriptions.entries()) {
         if (client.readyState === 1 && subs.has(key)) client.send(payload);
     }
+    void historicalCandleService.appendLiveCandle(event.symbol, event.interval, event.candle);
 });
 
 // Wire Feed Health state transitions
@@ -370,8 +441,7 @@ feedHealthManager.on('state:change', (event) => {
     }
 });
 
-// Broadcast account updates over WebSocket to eliminate REST polling
-accountService.on('snapshot', (snapshot) => {
+function broadcastAccountPayload(snapshot) {
     const payload = JSON.stringify({
         type: 'account:snapshot',
         snapshot
@@ -381,6 +451,43 @@ accountService.on('snapshot', (snapshot) => {
             client.send(payload);
         }
     }
+}
+
+async function publishAccountSnapshot() {
+    if (brokerRouter.isPaperMode()) {
+        const [paperRes, posRes, closedRes] = await Promise.all([
+            brokerRouter.getAccountSummary().catch(() => null),
+            brokerRouter.getPositions().catch(() => ({ data: [] })),
+            brokerRouter.getClosedPositions().catch(() => ({ data: [] }))
+        ]);
+        const data = paperRes?.data || paperRes || {};
+        const positions = Array.isArray(posRes?.data) ? posRes.data : [];
+        const closedPositions = Array.isArray(closedRes?.data) ? closedRes.data : [];
+        const coins = data.coins ?? 10000;
+        broadcastAccountPayload({
+            isPaper: true,
+            currency: 'INR',
+            coins,
+            margin: {
+                availableCash: coins,
+                usedMargin: data.usedMargin ?? 0
+            },
+            dayPnl: data.dayPnl ?? 0,
+            realizedPnl: data.realizedPnl ?? 0,
+            unrealizedPnl: data.unrealizedPnl ?? 0,
+            positions: { data: positions },
+            positionHistory: [...positions.map((position) => ({ ...position, status: 'Open' })), ...closedPositions],
+            updatedAt: Date.now()
+        });
+        return;
+    }
+    broadcastAccountPayload(accountService.getSnapshot());
+}
+
+// Broadcast account updates over WebSocket to eliminate REST polling
+accountService.on('snapshot', (snapshot) => {
+    if (brokerRouter.isPaperMode()) return;
+    broadcastAccountPayload(snapshot);
 });
 
 // Gap reconciliation on broker reconnect
@@ -410,7 +517,7 @@ function isOriginAllowed(origin) {
     if (env.NODE_ENV !== 'production' && allowedOrigins.includes('*')) return true;
     if (allowedOrigins.includes(clean)) return true;
     if (env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(clean)) return true;
-    if (clean === 'https://p001-78zy.vercel.app') return true;
+    if (/^https:\/\/p001(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(clean)) return true;
     return false;
 }
 
@@ -424,6 +531,7 @@ async function bootstrap() {
     }
     await candleAggregator.init();
     await riskManagementService.init();
+    await signalManager.init();
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
@@ -510,6 +618,7 @@ async function bootstrap() {
         signalManager,
         riskManagementService,
         durableOrderStore,
+        algoRuleStore,
         verifyDashboardPassword: (password) => verifyDashboardPassword(password, dashboardAuth.record),
         updateDashboardPassword: async (newPassword) => {
             dashboardAuth.record = hashDashboardPassword(newPassword);
@@ -529,6 +638,15 @@ async function bootstrap() {
         addToWatchlist: (symbolRef) => {
             watchlist.set(symbolRef.symbol, symbolRef);
             broadcastWatchlist();
+            if (Date.now() >= historicalCandleService.rateLimitedUntil) {
+                void historicalCandleService.getCandles({
+                    exchange: symbolRef.exchange,
+                    symboltoken: symbolRef.token,
+                    interval: 'ONE_MINUTE',
+                    symbol: symbolRef.symbol,
+                    allowBroker: true
+                }).catch(() => {});
+            }
         },
         removeFromWatchlist: (symbol) => {
             watchlist.delete(symbol);
@@ -539,7 +657,10 @@ async function bootstrap() {
     });
 
     const wsHandler = (socket, req) => {
-        const token = extractToken(req) || parseCookieHeader(req.headers?.cookie)?.dash_auth;
+        const token = extractToken(req)
+            || req.query?.token
+            || parseQueryToken(req.url)
+            || parseCookieHeader(req.headers?.cookie)?.dash_auth;
 
         if (!token || !hasDashboardSession(token)) {
             socket.close(1008, 'Unauthorized');
@@ -550,6 +671,7 @@ async function bootstrap() {
         clientChartSubscriptions.set(socket, new Set());
 
         socket.on('close', () => {
+            clearChartRetry(socket);
             wsClients.delete(socket);
             clientChartSubscriptions.delete(socket);
             void syncBrokerSubscriptions();
@@ -574,7 +696,7 @@ async function bootstrap() {
     app.get('/wss', { websocket: true }, wsHandler);
 
     // 250ms periodic tick broadcast for live watchlist & status
-    setInterval(() => {
+    const tickBroadcastTimer = setInterval(() => {
         const now = Date.now();
         for (const [symbol, value] of latestTicks.entries()) {
             const stale = now - value.updatedAt > 10_000;
@@ -637,13 +759,13 @@ async function bootstrap() {
 
     const shutdown = async (signal) => {
         logInfo(`Shutting down (${signal})`);
+        clearInterval(tickBroadcastTimer);
         accountManager.stopPolling();
         clearInterval(reconciliationTimer);
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();
         orderStreamClient.stop();
-        clearInterval(reconciliationTimer);
         await app.close();
         process.exit(0);
     };
@@ -703,7 +825,10 @@ async function handleClientMessage(socket, raw) {
                     const name = splitAt >= 0 ? key.slice(0, splitAt) : key;
                     const keyInterval = splitAt >= 0 ? key.slice(splitAt + 1) : '';
                     if (name.toUpperCase() !== upper) continue;
-                    if (!interval || keyInterval === interval) subs.delete(key);
+                    if (!interval || keyInterval === interval) {
+                        subs.delete(key);
+                        clearChartRetry(socket, key);
+                    }
                 }
             }
             void syncBrokerSubscriptions();
@@ -717,6 +842,15 @@ async function handleClientMessage(socket, raw) {
             void streamClient.upsertSubscription(symbolRef, message.mode ?? 3);
             watchlist.set(symbolRef.symbol, symbolRef);
             broadcastWatchlist();
+            if (Date.now() >= historicalCandleService.rateLimitedUntil) {
+                void historicalCandleService.getCandles({
+                    exchange: symbolRef.exchange,
+                    symboltoken: symbolRef.token,
+                    interval: 'ONE_MINUTE',
+                    symbol: symbolRef.symbol,
+                    allowBroker: true
+                }).catch(() => {});
+            }
             return;
         }
 
@@ -751,3 +885,19 @@ void bootstrap().catch((error) => {
     logError('Fatal bootstrap error', error);
     process.exit(1);
 });
+
+signalManager.on('algo:status', (status) => {
+    const payload = JSON.stringify(status);
+    for (const client of wsClients) {
+        if (client.readyState === 1) client.send(payload);
+    }
+});
+
+try {
+        const paperSettings = JSON.parse(await readFile(path.join(process.cwd(), '.data', 'paper-settings.json'), 'utf8'));
+        if (Number(paperSettings?.startingCoins) > 0) {
+            await paperBroker.setCapital(Number(paperSettings.startingCoins));
+        }
+    } catch (error) {
+        if (error?.code !== 'ENOENT') logError('Saved paper capital could not be restored', { error: error?.message });
+    }

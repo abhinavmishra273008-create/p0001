@@ -47,7 +47,7 @@ export class FeedHealthManager extends EventEmitter {
      */
     onTickReceived() {
         this.lastTickTimestamp = Date.now();
-        if (this.state === FEED_STATES.STALE || this.state === FEED_STATES.CONNECTING) {
+        if (this.state !== FEED_STATES.LIVE) {
             this.setState(FEED_STATES.LIVE);
         }
     }

@@ -156,4 +156,34 @@ describe('Stage 1: Broker Adapter & Live-Order Guard', () => {
         expect(closed.data[0].pnl).toBe(250);
         expect(closed.data[0].exitPrice).toBe(130);
     });
+
+    it('rejects invalid paper orders and fills LIMIT orders on matching ticks', async () => {
+        const paperBroker = new PaperBroker();
+
+        await expect(paperBroker.placeOrder({
+            tradingsymbol: 'SBIN-EQ', transactiontype: 'BUY', ordertype: 'MARKET', quantity: 0
+        })).rejects.toThrow('positive integer');
+        await expect(paperBroker.placeOrder({
+            tradingsymbol: '', transactiontype: 'BUY', ordertype: 'MARKET', quantity: 1
+        })).rejects.toThrow('symbol is required');
+
+        await paperBroker.placeOrder({
+            tradingsymbol: 'SBIN-EQ', transactiontype: 'BUY', ordertype: 'LIMIT', quantity: 5, price: 510
+        });
+        expect((await paperBroker.getOrderBook()).data[0].status).toBe('trigger pending');
+
+        paperBroker.updateLtp('SBIN-EQ', 505);
+        expect((await paperBroker.getOrderBook()).data[0].status).toBe('complete');
+        expect((await paperBroker.getPositions()).data[0]).toMatchObject({
+            tradingsymbol: 'SBIN-EQ', buyavgprice: 510, netqty: 5
+        });
+
+        await paperBroker.placeOrder({
+            tradingsymbol: 'SBIN-EQ', transactiontype: 'SELL', ordertype: 'LIMIT', quantity: 5, price: 520
+        });
+        paperBroker.updateLtp('SBIN-EQ', 525);
+        const positions = (await paperBroker.getPositions()).data;
+        expect(positions).toHaveLength(0);
+        expect((await paperBroker.getClosedPositions()).data).toHaveLength(1);
+    });
 });

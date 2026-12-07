@@ -86,6 +86,25 @@ describe('Risk management state machine', () => {
         expect(service.canTrade()).toBe(false);
     });
 
+    it('supports Universal Max Profit in percentage mode based on capital', async () => {
+        const { service, brokerRouter } = createRisk({
+            ue_enabled: true,
+            ue_max_loss: 5000,
+            ue_max_profit: 5,
+            ue_profit_mode: 'PERCENT'
+        });
+        brokerRouter.getAccountSummary.mockResolvedValue({ data: { startingCoins: 10000, dayPnl: 400 } });
+        service.registerEntry({ symbol: 'PCTTEST', side: 'BUY', quantity: 1, entryPrice: 100 });
+        await service.processTick('PCTTEST', 102);
+        expect(service.halted).toBe(false);
+
+        service.lastUniversalCheck = 0;
+        brokerRouter.getAccountSummary.mockResolvedValue({ data: { startingCoins: 10000, dayPnl: 500 } });
+        await service.processTick('PCTTEST', 105);
+        expect(service.halted).toBe(true);
+        expect(service.haltReason).toBe('UNIVERSAL_MAX_PROFIT');
+    });
+
     it('consecutive SL count stops the algo and profitable exit resets it', async () => {
         const { service, brokerRouter } = createRisk({ sl_enabled: true, sl_points: 10, csl_enabled: true, csl_max_count: 2 });
         service.registerEntry({ symbol: 'ONE', side: 'BUY', quantity: 1, entryPrice: 100 });

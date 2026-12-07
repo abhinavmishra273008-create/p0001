@@ -21,8 +21,8 @@ export class LiveBroker {
             ? isFeedTradingAllowed
             : () => Boolean(isFeedTradingAllowed);
         this.orderLimits = {
-            maxQty: Number(orderLimits.maxQty || 50),
-            maxValue: Number(orderLimits.maxValue || 500000)
+            maxQty: Number(orderLimits.maxQty) > 0 ? Number(orderLimits.maxQty) : Infinity,
+            maxValue: Number(orderLimits.maxValue) > 0 ? Number(orderLimits.maxValue) : Infinity
         };
     }
 
@@ -51,14 +51,14 @@ export class LiveBroker {
 
     validateOrderParams(params = {}) {
         const quantity = Number(params.quantity || 0);
-        if (quantity > 0 && (!Number.isFinite(quantity) || quantity > this.orderLimits.maxQty)) {
+        if (quantity > 0 && (!Number.isFinite(quantity) || (Number.isFinite(this.orderLimits.maxQty) && quantity > this.orderLimits.maxQty))) {
             throw new Error(`ORDER_QTY_LIMIT: quantity must be 1-${this.orderLimits.maxQty}.`);
         }
         if (quantity === 0 && !params.orderid && params.automated !== true) {
-            throw new Error(`ORDER_QTY_LIMIT: quantity must be 1-${this.orderLimits.maxQty}.`);
+            throw new Error(`ORDER_QTY_LIMIT: quantity must be at least 1.`);
         }
         const price = Number(params.price || params.limitprice || params.ltp || 0);
-        if (price > 0 && quantity * price > this.orderLimits.maxValue) {
+        if (price > 0 && Number.isFinite(this.orderLimits.maxValue) && quantity * price > this.orderLimits.maxValue) {
             throw new Error(`ORDER_VALUE_LIMIT: estimated order value exceeds ₹${this.orderLimits.maxValue}.`);
         }
         if (params.automated === true) {

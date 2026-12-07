@@ -104,6 +104,13 @@ export class BrokerRouter {
         return null;
     }
 
+    async setPaperCapital(coins) {
+        if (typeof this.paperBroker?.setCapital === 'function') {
+            return this.paperBroker.setCapital(coins);
+        }
+        return null;
+    }
+
     getClosedPositions() {
         if (typeof this.paperBroker?.getClosedPositions === 'function' && this.isPaperMode()) {
             return this.paperBroker.getClosedPositions();

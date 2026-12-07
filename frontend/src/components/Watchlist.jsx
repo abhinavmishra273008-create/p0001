@@ -6,6 +6,7 @@ export function Watchlist({ watchlist, ticks, onAdd, onRemove, onSelect, selecte
     const [suggestions, setSuggestions] = useState([]);
     const [searching, setSearching] = useState(false);
     const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
     const dropdownRef = useRef(null);
 
     // Debounced search on input change
@@ -46,11 +47,14 @@ export function Watchlist({ watchlist, ticks, onAdd, onRemove, onSelect, selecte
 
     const handleSelectSuggestion = async (sym) => {
         setBusy(true);
+        setError('');
         setSuggestions([]);
         setInput('');
         try {
             await onAdd(sym);
             if (onSelect) onSelect(sym);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to add symbol');
         } finally {
             setBusy(false);
         }
@@ -97,7 +101,10 @@ export function Watchlist({ watchlist, ticks, onAdd, onRemove, onSelect, selecte
                         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 placeholder-slate-500 uppercase focus:border-cyan-500 focus:outline-none"
                         placeholder="Search e.g. TATA, INFY, SBIN..."
                         value={input}
-                        onChange={(e) => setInput(e.target.value)}
+                        onChange={(e) => {
+                            setInput(e.target.value);
+                            if (error) setError('');
+                        }}
                     />
                     <button
                         type="submit"
@@ -107,6 +114,8 @@ export function Watchlist({ watchlist, ticks, onAdd, onRemove, onSelect, selecte
                         {busy ? '...' : 'Add'}
                     </button>
                 </form>
+
+                {error && <p className="mt-1.5 text-[11px] text-rose-400">{error}</p>}
 
                 {/* Suggestions Dropdown */}
                 {suggestions.length > 0 && (

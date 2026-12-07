@@ -1,4 +1,4 @@
-import { appendFile, mkdir } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { env } from '../config.js';
@@ -161,11 +161,13 @@ export async function registerApiRoutes(app, deps) {
             const positions = Array.isArray(posRes?.data) ? posRes.data : [];
             const closedRes = await deps.brokerRouter.getClosedPositions().catch(() => ({ data: [] }));
             const closedPositions = Array.isArray(closedRes?.data) ? closedRes.data : [];
-            const coins = data.coins ?? 10000;
+            const coins = data.coins ?? env.PAPER_TRADING_COINS;
+            const startingCoins = data.startingCoins ?? env.PAPER_TRADING_COINS;
             return {
                 isPaper: true,
                 currency: 'INR',
                 coins,
+                startingCoins,
                 margin: {
                     availableCash: coins,
                     usedMargin: data.usedMargin ?? 0
@@ -276,12 +278,6 @@ export async function registerApiRoutes(app, deps) {
         return { ok: true, data: summary?.data || summary };
     });
 
-    app.post('/api/broker/reset-paper', async () => {
-        if (!deps.brokerRouter) return { ok: false, error: 'Broker router unavailable' };
-        const res = await deps.brokerRouter.resetPaper(10000);
-        return { ok: true, data: res?.data || res, message: 'Paper balance reset to ₹10,000' };
-    });
-
     // Option Chain & F&O APIs
     app.get('/api/options/expiries', async (request) => {
         const query = z.object({ underlying: z.string().default('NIFTY') }).parse(request.query);
@@ -362,7 +358,7 @@ export async function registerApiRoutes(app, deps) {
         }
         recentOrderFingerprints.set(fingerprint, now);
 
-        if (body.quantity > env.MAX_ORDER_QTY) {
+        if (env.MAX_ORDER_QTY > 0 && body.quantity > env.MAX_ORDER_QTY) {
             return reply.status(400).send({
                 error: `Order quantity (${body.quantity}) exceeds configured safety limit (${env.MAX_ORDER_QTY}).`
             });
@@ -377,7 +373,7 @@ export async function registerApiRoutes(app, deps) {
         const estPrice = body.price || latestTick?.ltp || 0;
         const totalValue = body.quantity * estPrice;
 
-        if (totalValue > env.MAX_ORDER_VALUE) {
+        if (env.MAX_ORDER_VALUE > 0 && totalValue > env.MAX_ORDER_VALUE) {
             return reply.status(400).send({
                 error: `Estimated order value (₹${totalValue.toFixed(2)}) exceeds configured safety limit (₹${env.MAX_ORDER_VALUE}).`
             });
@@ -416,6 +412,9 @@ export async function registerApiRoutes(app, deps) {
                 if (executed.status === 'REJECTED') {
                     return reply.status(423).send({ ok: false, error: executed.error || 'Order rejected by risk or broker' });
                 }
+            }
+            if (deps.streamClient?.upsertSubscription) {
+                void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
             }
             return {
                 ok: true,
@@ -523,15 +522,20 @@ export async function registerApiRoutes(app, deps) {
             if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
                 cachedOrderBook.updatedAt = 0; // Invalidate cache so next fetch gets fresh book immediately
                 const orderId = response.data?.orderid || response.data?.uniqueorderid || 'ORDER_PLACED';
-                deps.riskManagementService?.registerEntry({
-                    symbol: symbolRef.symbol,
-                    side: body.side,
-                    quantity: body.quantity,
-                    entryPrice: estPrice,
-                    exchange: symbolRef.exchange,
-                    token: symbolRef.token,
-                    productType: body.productType
-                });
+                if (!deps.accountManager) {
+                    deps.riskManagementService?.registerEntry({
+                        symbol: symbolRef.symbol,
+                        side: body.side,
+                        quantity: body.quantity,
+                        entryPrice: estPrice,
+                        exchange: symbolRef.exchange,
+                        token: symbolRef.token,
+                        productType: body.productType
+                    });
+                }
+                if (deps.streamClient?.upsertSubscription) {
+                    void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
+                }
 
                 return {
                     ok: true,
@@ -830,6 +834,88 @@ export async function registerApiRoutes(app, deps) {
             return reply.status(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
+
+    app.get('/api/algo/status', async () => deps.signalManager?.getStatus?.() || { ok: false, enabled: false });
+
+    app.post('/api/algo/master', async (request, reply) => {
+        const body = z.object({ enabled: z.boolean() }).parse(request.body);
+        if (!deps.signalManager) {
+            return reply.status(503).send({ ok: false, error: 'Algo manager unavailable' });
+        }
+        try {
+            return await deps.signalManager.setMasterEnabled(body.enabled);
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/algo/rules', async (request, reply) => {
+        const body = z.object({
+            id: z.string().optional(), enabled: z.boolean().optional(),
+            accountId: z.string().nullable().optional(),
+            lots: z.number().int().min(1).optional(),
+            symboltoken: z.string().optional(), exchange: z.string().optional(), tradingsymbol: z.string().optional(),
+            timeframe: z.enum(['ONE_MINUTE', 'FIVE_MINUTE', 'FIFTEEN_MINUTE']).optional(),
+            schedule: z.object({ startTime: z.string().optional(), noNewEntryAfter: z.string().optional(), squareOffTime: z.string().optional() }).optional(),
+            entryTrigger: z.object({ mode: z.enum(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'INDICATOR']).optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional(),
+            exitTrigger: z.object({ mode: z.enum(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'INDICATOR']).optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional()
+        }).parse(request.body);
+        try {
+            const saved = await deps.signalManager.saveRule(body);
+            return { ok: true, rule: saved };
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.delete('/api/algo/rules/:id', async (request) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        await deps.algoRuleStore?.deleteRule(params.id);
+        return deps.signalManager?.getStatus?.() || { ok: true };
+    });
+
+    app.get('/api/paper/settings', async () => {
+        const filePath = path.join(process.cwd(), '.data', 'paper-settings.json');
+        let startingCoins = env.PAPER_TRADING_COINS;
+        try {
+            const parsed = JSON.parse(await readFile(filePath, 'utf8'));
+            if (Number(parsed?.startingCoins) > 0) startingCoins = Number(parsed.startingCoins);
+        } catch (error) {
+            if (error?.code !== 'ENOENT') logError('Paper settings could not be loaded', { error: error?.message });
+        }
+        return { ok: true, startingCoins };
+    });
+
+    app.post('/api/paper/settings', async (request, reply) => {
+        const body = z.object({ startingCoins: z.number().positive() }).parse(request.body);
+        if (deps.brokerRouter?.isPaperMode?.() === false) {
+            return reply.status(409).send({ ok: false, error: 'Switch to Paper mode before changing paper trading capital.' });
+        }
+        const startingCoins = Math.round(body.startingCoins * 100) / 100;
+        const result = await deps.brokerRouter.setPaperCapital(startingCoins);
+        if (deps.accountManager?.accounts instanceof Map) {
+            for (const account of deps.accountManager.accounts.values()) {
+                if (account?.brokerRouter?.isPaperMode?.()) {
+                    await account.brokerRouter.setPaperCapital(startingCoins);
+                }
+            }
+        }
+        const filePath = path.join(process.cwd(), '.data', 'paper-settings.json');
+        await mkdir(path.dirname(filePath), { recursive: true });
+        const tempPath = `${filePath}.tmp`;
+        await writeFile(tempPath, JSON.stringify({ version: 1, startingCoins, updatedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
+        await rename(tempPath, filePath);
+        return { ok: true, startingCoins, data: result?.data || result };
+    });
+
+    app.get('/api/profile', async () => ({
+        ok: true,
+        data: {
+            dashboardType: 'Trading Dashboard',
+            accountStatus: 'Active',
+            sessionDuration: '12 hours'
+        }
+    }));
 }
 
 function computeMarketHoursIst() {

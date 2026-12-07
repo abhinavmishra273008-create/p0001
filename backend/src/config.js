@@ -16,10 +16,11 @@ const envSchema = z.object({
     ANGELONE_TOTP_SECRET: z.string().min(1),
     ACCOUNT_ENCRYPTION_KEY: z.string().min(32).optional(),
     ENABLE_TRADING: z.string().default('false'),
-    MAX_ORDER_QTY: z.coerce.number().int().positive().default(50),
-    MAX_ORDER_VALUE: z.coerce.number().positive().default(500000),
+    MAX_ORDER_QTY: z.coerce.number().int().nonnegative().default(0),
+    MAX_ORDER_VALUE: z.coerce.number().nonnegative().default(0),
     INSTRUMENT_MASTER_URL: z.string().url().default('https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json'),
     TRUST_PROXY: z.string().default('false'),
+    PAPER_TRADING_COINS: z.coerce.number().positive().default(10000),
 });
 const parsed = envSchema.safeParse(process.env);
 if (!parsed.success) {

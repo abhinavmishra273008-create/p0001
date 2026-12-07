@@ -2,6 +2,7 @@ import { logInfo, logWarn } from '../logger.js';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 
 function istDayKey(now = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
@@ -11,11 +12,15 @@ function istDayKey(now = new Date()) {
     return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
-export class RiskManagementService {
-    constructor({ brokerRouter, settingsStore, accountService }) {
+export class RiskManagementService extends EventEmitter {
+    constructor({ brokerRouter, settingsStore, accountService, maxQty = 0, maxValue = 0, instrumentService = null } = {}) {
+        super();
         this.brokerRouter = brokerRouter;
         this.settingsStore = settingsStore;
         this.accountService = accountService;
+        this.maxQty = Number(maxQty) > 0 ? Number(maxQty) : Infinity;
+        this.maxValue = Number(maxValue) > 0 ? Number(maxValue) : Infinity;
+        this.instrumentService = instrumentService;
         this.positions = new Map();
         this.pendingExits = new Map();
         this.consecutiveSlHits = 0;
@@ -159,6 +164,7 @@ export class RiskManagementService {
         const key = position.symbol;
         const side = position.side === 'BUY' ? 'SELL' : 'BUY';
         try {
+            const exitPrice = Number(ltp || position.lastLtp || position.entryPrice || 0);
             const result = await this.brokerRouter.placeOrder({
                 tradingsymbol: key,
                 symboltoken: position.token,
@@ -167,7 +173,7 @@ export class RiskManagementService {
                 ordertype: 'MARKET',
                 producttype: position.productType,
                 quantity: position.quantity,
-                price: 0
+                price: Number.isFinite(exitPrice) && exitPrice > 0 ? exitPrice : 0
             });
             const success = result && (result.status === true || result.status === 'success' || result.data?.orderid);
             if (!success) {
@@ -176,6 +182,7 @@ export class RiskManagementService {
                 return false;
             }
             this.removePosition(key, reason);
+            this.emit('risk:force_exit', { symboltoken: position.token, symbol: key, accountId: position.accountId || 'PRIMARY', reason });
             if (reason === 'SL_HIT') this.onSlExit();
             if (reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
             return true;
@@ -196,6 +203,7 @@ export class RiskManagementService {
             this.record('ALGO_STOPPED', 'Algo stopped for the rest of the day: consecutive SL limit reached', {
                 consecutiveSlHits: this.consecutiveSlHits
             });
+            this.emit('risk:locked', { reason: 'CONSECUTIVE_SL_LIMIT' });
         }
     }
 
@@ -214,6 +222,7 @@ export class RiskManagementService {
 
         const price = Number(ltp);
         if (!Number.isFinite(price) || price <= 0) return;
+        position.lastLtp = price;
         const settings = this.getSettings();
 
         // SL fires before CTC/profit lock.
@@ -283,38 +292,60 @@ export class RiskManagementService {
         if (!settings.ue_enabled) return;
 
         let dayPnl = 0;
+        let capital = 0;
+        const snapshot = this.accountService?.getSnapshot?.();
         try {
             const summary = await this.brokerRouter?.getAccountSummary?.();
             dayPnl = Number(summary?.data?.dayPnl ?? summary?.dayPnl ?? 0);
             if (!Number.isFinite(dayPnl) || dayPnl === 0) {
-                const snapshot = this.accountService?.getSnapshot?.();
                 dayPnl = Number(snapshot?.dayPnl || 0);
             }
+            capital = Number(
+                summary?.data?.startingCoins
+                ?? summary?.data?.balance
+                ?? summary?.data?.availableFunds
+                ?? summary?.rms?.data?.net
+                ?? summary?.rms?.data?.availablecash
+                ?? snapshot?.margin?.netMargin
+                ?? snapshot?.margin?.availableCash
+                ?? 0
+            );
         } catch {
-            const snapshot = this.accountService?.getSnapshot?.();
             dayPnl = Number(snapshot?.dayPnl || 0);
+            capital = Number(snapshot?.margin?.netMargin ?? snapshot?.margin?.availableCash ?? 0);
         }
 
         const maxLoss = Number(settings.ue_max_loss || 0);
         const maxProfit = Number(settings.ue_max_profit || 0);
+        const profitMode = settings.ue_profit_mode === 'PERCENT' ? 'PERCENT' : 'AMOUNT';
+        const effectiveMaxProfit = profitMode === 'PERCENT'
+            ? (capital > 0 && maxProfit > 0 ? (capital * maxProfit) / 100 : 0)
+            : maxProfit;
         const lossHit = maxLoss > 0 && dayPnl <= -maxLoss;
-        const profitHit = maxProfit > 0 && dayPnl >= maxProfit;
+        const profitHit = effectiveMaxProfit > 0 && dayPnl >= effectiveMaxProfit;
         if (!lossHit && !profitHit) return;
 
         const reason = lossHit ? 'UNIVERSAL_MAX_LOSS' : 'UNIVERSAL_MAX_PROFIT';
-        this.record(reason, `Universal exit triggered; day P&L is ₹${dayPnl.toFixed(2)}`, { dayPnl, maxLoss, maxProfit });
+        this.record(reason, `Universal exit triggered; day P&L is ₹${dayPnl.toFixed(2)}`, {
+            dayPnl,
+            maxLoss,
+            maxProfit,
+            profitMode,
+            effectiveMaxProfit
+        });
         this.halted = true;
         this.haltReason = reason;
 
         for (const position of Array.from(this.positions.values())) {
-            await this.placeExit(position, 'UNIVERSAL_EXIT', position.entryPrice);
+            await this.placeExit(position, 'UNIVERSAL_EXIT', position.lastLtp || position.entryPrice);
         }
         this.record('ALGO_STOPPED', 'Algo stopped for the rest of the day after universal exit', { reason });
+        this.emit('risk:locked', { reason });
     }
 
     async exitAll(reason = 'MANUAL_RISK_EXIT') {
         for (const position of Array.from(this.positions.values())) {
-            await this.placeExit(position, reason, position.entryPrice);
+            await this.placeExit(position, reason, position.lastLtp || position.entryPrice);
         }
     }
 
@@ -346,5 +377,48 @@ export class RiskManagementService {
         });
         this.persistQueue = operation.catch(() => {});
         await operation;
+    }
+
+    validateAndSizeEntry({ accountId = 'PRIMARY', symboltoken = '', exchange = 'NSE', side = 'BUY', entryPrice = 0, candle = null, lots = 1 } = {}) {
+        this.resetDayIfNeeded();
+        if (this.halted) {
+            return { allowed: false, reason: this.haltReason || 'RISK_LOCKED' };
+        }
+
+        const settings = this.getSettings();
+        const price = Number(entryPrice || candle?.close || 0);
+        if (!Number.isFinite(price) || price <= 0) {
+            return { allowed: false, reason: 'INVALID_ENTRY_PRICE' };
+        }
+
+        const openPositionCount = this.positions.size;
+        if (settings.csl_enabled && openPositionCount >= Number(settings.csl_max_count || 3)) {
+            return { allowed: false, reason: 'MAX_OPEN_POSITIONS_REACHED' };
+        }
+
+        let lotSize = 1;
+        if (this.instrumentService?.getByExchangeToken) {
+            const instrument = this.instrumentService.getByExchangeToken(exchange, symboltoken);
+            lotSize = Math.max(1, Number(instrument?.lotSize || 1));
+        }
+
+        const requestedLots = Math.max(1, Math.floor(Number(lots) || 1));
+        const units = requestedLots * lotSize;
+
+        if (Number.isFinite(this.maxValue) && units * price > this.maxValue) {
+            return { allowed: false, reason: 'ORDER_VALUE_LIMIT' };
+        }
+        if (Number.isFinite(this.maxQty) && units > this.maxQty) {
+            return { allowed: false, reason: 'ORDER_QTY_LIMIT' };
+        }
+
+        const stopLoss = settings.sl_enabled
+            ? (String(side).toUpperCase() === 'SELL' ? price + Number(settings.sl_points || 0) : price - Number(settings.sl_points || 0))
+            : null;
+        const target = settings.pl_enabled
+            ? (String(side).toUpperCase() === 'SELL' ? price - Number(settings.pl_trigger_amount || 0) : price + Number(settings.pl_trigger_amount || 0))
+            : null;
+
+        return { allowed: true, units, stopLoss, target, lotSize, accountId };
     }
 }

@@ -1,4 +1,10 @@
-const rawHttp = import.meta.env.VITE_BACKEND_HTTP_URL || 'http://localhost:8080';
+const configuredHttp = String(import.meta.env.VITE_BACKEND_HTTP_URL || '').trim();
+const pageOrigin = typeof window !== 'undefined'
+    ? `${window.location.protocol}//${window.location.host}`
+    : 'http://localhost:8080';
+const configuredHttpIsLocal = /^https?:\/\/((localhost)|(127\.0\.0\.1))(:\d+)?/i.test(configuredHttp);
+const pageIsLocal = /^https?:\/\/((localhost)|(127\.0\.0\.1))(:\d+)?/i.test(pageOrigin);
+const rawHttp = configuredHttp && (pageIsLocal || !configuredHttpIsLocal) ? configuredHttp : pageOrigin;
 const backendHttp = rawHttp.replace(/\/+$/, '');
 
 export function getAuthToken() {
@@ -102,10 +108,14 @@ export async function apiDelete(path) {
 }
 
 export function backendWsUrl() {
-    let base = (import.meta.env.VITE_BACKEND_WS_URL || 'ws://localhost:8080/ws').trim();
-    if (base.endsWith('/wss')) {
-        base = base.replace(/\/wss$/, '/ws');
-    }
+    const configuredWs = String(import.meta.env.VITE_BACKEND_WS_URL || '').trim();
+    const sameOriginWs = typeof window !== 'undefined'
+        ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`
+        : 'ws://localhost:8080/ws';
+    const configuredWsIsLocal = /^wss?:\/\/((localhost)|(127\.0\.0\.1))(:\d+)?/i.test(configuredWs);
+    const pageIsLocal = typeof window !== 'undefined'
+        && /^https?:\/\/((localhost)|(127\.0\.0\.1))(:\d+)?/i.test(window.location.origin);
+    let base = configuredWs && (pageIsLocal || !configuredWsIsLocal) ? configuredWs : sameOriginWs;
     const token = getAuthToken();
     if (token) {
         const separator = base.includes('?') ? '&' : '?';

@@ -10,15 +10,16 @@ import { TradingPanel } from './components/TradingPanel';
 import { OptionChain } from './components/OptionChain';
 import { MultiAccountPanel } from './components/MultiAccountPanel';
 import { ProfileSettings } from './components/ProfileSettings';
+import { AlgoAutomationPanel } from './components/AlgoAutomationPanel';
 
-function App() {
+export default function App() {
     const [password, setPassword] = useState('');
     const [authenticated, setAuthenticated] = useState(false);
     const [authResolved, setAuthResolved] = useState(false);
     const [error, setError] = useState(null);
     const [activeNav, setActiveNav] = useState(() => {
         const savedNav = localStorage.getItem('activeNav') || 'terminal';
-        return ['terminal', 'options', 'positions', 'accounts', 'orders', 'profile'].includes(savedNav) ? savedNav : 'terminal';
+        return ['terminal', 'options', 'positions', 'accounts', 'automation', 'orders', 'profile'].includes(savedNav) ? savedNav : 'terminal';
     }); // 'terminal' | 'options' | 'positions' | 'orders' | 'profile'
     const [selectedSymbol, setSelectedSymbol] = useState(null);
     const [accountSnapshot, setAccountSnapshot] = useState(null);
@@ -141,15 +142,6 @@ function App() {
             }
         } catch (err) {
             setModeError(err instanceof Error ? err.message : 'Failed to switch to Real Trading');
-        }
-    };
-
-    const handleResetPaperCoins = async () => {
-        try {
-            await apiPost('/api/broker/reset-paper', {});
-            void fetchAccount();
-        } catch {
-            // silent fail
         }
     };
 
@@ -448,18 +440,10 @@ function App() {
                     <div className="flex items-center gap-2">
                         <span className="text-sm font-bold text-amber-400">📝 PAPER TRADING ACTIVE:</span>
                         <span className="text-amber-300/90">
-                            Trading with <strong className="text-amber-300 font-mono font-bold">₹{(accountSnapshot?.coins ?? 10000).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} virtual balance</strong>. No real money is used in this mode.
+                            Trading with <strong className="text-amber-300 font-mono font-bold">₹{Number(accountSnapshot?.coins ?? accountSnapshot?.startingCoins ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} virtual balance</strong>. No real money is used in this mode.
                         </span>
                     </div>
                     <div className="flex items-center gap-2">
-                        <button
-                            type="button"
-                            onClick={handleResetPaperCoins}
-                            className="px-2.5 py-1 text-[11px] font-bold rounded bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/30 transition-colors"
-                            title="Reset balance to ₹10,000"
-                        >
-                            🔄 Reset (₹10,000)
-                        </button>
                         <button
                             type="button"
                             onClick={() => handleToggleMode('LIVE')}
@@ -502,6 +486,7 @@ function App() {
                     { id: 'options', label: 'Option Chain & Charts' },
                     { id: 'positions', label: 'Positions' },
                     { id: 'accounts', label: 'Trading Accounts' },
+                    { id: 'automation', label: 'Algo Automation' },
                     { id: 'orders', label: 'Order History' },
                     { id: 'profile', label: 'Profile Settings' }
                 ].map((tab) => (
@@ -615,6 +600,14 @@ function App() {
                 <ProfileSettings />
             )}
 
+            {/* View: Algo Automation */}
+            {activeNav === 'automation' && (
+                <AlgoAutomationPanel
+                    selectedSymbol={selectedSymbol || ''}
+                    onOpenRiskSettings={() => navigateTo('profile')}
+                />
+            )}
+
             {/* Confirmation Modal for Switching to Real Mode */}
             {showLiveConfirmModal && (
                 <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
@@ -661,7 +654,7 @@ function App() {
             )}
 
             <footer className="mt-2 flex items-center justify-end border-t border-slate-800/80 pt-3 text-[11px] text-slate-500">
-                <span>Version 1.0.0</span>
+                <span>Version 2.00</span>
             </footer>
         </main>
     );
@@ -695,11 +688,8 @@ function computeLiveDayPnl(accountSnapshot, ticks) {
         const netQty = parseInt(pos.netqty ?? pos.quantity ?? '0', 10);
         if (!netQty) continue;
         const snapLtp = Number(pos.ltp ?? pos.lastprice ?? pos.averageprice ?? 0);
-        if (snapLtp > 0) {
-            delta += (liveLtp - snapLtp) * netQty;
-        }
+        if (!Number.isFinite(snapLtp) || snapLtp <= 0) continue;
+        delta += (liveLtp - snapLtp) * netQty;
     }
     return baseDayPnl + delta;
 }
-
-export default App;

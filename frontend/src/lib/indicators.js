@@ -331,8 +331,7 @@ export function supertrend(candles, period = 10, multiplier = 3) {
     const length = clampPeriod(period);
     const mult = Number.isFinite(Number(multiplier)) ? Number(multiplier) : 3;
     const atrs = atrArray(candles, length);
-    const up = [];
-    const down = [];
+    const line = [];
     let prevUpper = 0;
     let prevLower = 0;
     let prevTrend = 1;
@@ -341,8 +340,7 @@ export function supertrend(candles, period = 10, multiplier = 3) {
     for (let i = 0; i < candles.length; i += 1) {
         const time = candles[i].time;
         if (atrs[i] == null) {
-            up.push({ time });
-            down.push({ time });
+            line.push({ time });
             continue;
         }
         const mid = (candles[i].high + candles[i].low) / 2;
@@ -359,14 +357,17 @@ export function supertrend(candles, period = 10, multiplier = 3) {
         if (started && prevTrend === 1 && candles[i].close < finalLower) trend = -1;
         else if (started && prevTrend === -1 && candles[i].close > finalUpper) trend = 1;
 
-        up.push(trend === 1 ? { time, value: finalLower } : { time });
-        down.push(trend === -1 ? { time, value: finalUpper } : { time });
+        line.push({
+            time,
+            value: trend === 1 ? finalLower : finalUpper,
+            trend
+        });
         prevUpper = finalUpper;
         prevLower = finalLower;
         prevTrend = trend;
         started = true;
     }
-    return { up, down };
+    return line;
 }
 
 export function volumeBars(candles) {
