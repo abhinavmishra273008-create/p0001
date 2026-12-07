@@ -1,9 +1,11 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { apiGet, apiPost, apiPut, apiDelete } from '../lib/api';
 
-export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOrderPlaced }) {
+export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOrderPlaced, onAutomateSymbol }) {
     const [side, setSide] = useState('BUY');
     const [symbol, setSymbol] = useState(selectedSymbol || '');
+    const [symbolSuggestions, setSymbolSuggestions] = useState([]);
+    const [typingSymbol, setTypingSymbol] = useState(false);
     const [orderType, setOrderType] = useState('MARKET');
     const [productType, setProductType] = useState('INTRADAY');
     const [quantity, setQuantity] = useState(1);
@@ -22,10 +24,13 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
         csl_enabled: false, csl_max_count: 3
     });
     const [riskStatus, setRiskStatus] = useState(null);
+    const riskDirtyRef = useRef(false);
 
     useEffect(() => {
         if (selectedSymbol) {
             setSymbol(selectedSymbol);
+            setTypingSymbol(false);
+            setSymbolSuggestions([]);
             const currentLtp = ticks[selectedSymbol]?.tick?.ltp;
             if (currentLtp && orderType === 'LIMIT' && !price) {
                 setPrice(currentLtp.toString());
@@ -99,22 +104,26 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
         }).catch(() => {});
         void apiGet('/api/risk/status').then((res) => setRiskStatus(res)).catch(() => {});
         const interval = setInterval(() => {
-            void apiGet('/api/risk/status').then((res) => setRiskStatus(res)).catch(() => {});
+            void apiGet('/api/risk/status').then((res) => {
+                setRiskStatus(res);
+                if (!riskDirtyRef.current && res?.settings) {
+                    setRisk((current) => ({ ...current, ...res.settings }));
+                }
+            }).catch(() => {});
         }, 3000);
         return () => clearInterval(interval);
     }, []);
 
-    const updateRisk = (key, value) => setRisk((current) => ({ ...current, [key]: value }));
+    const updateRisk = (key, value) => {
+        riskDirtyRef.current = true;
+        setRisk((current) => ({ ...current, [key]: value }));
+    };
 
     const saveRisk = async () => {
         try {
-            const settingsRes = await apiGet('/api/indicators/settings');
-            const settings = settingsRes?.data || {};
-            await apiPut('/api/indicators/settings', {
-                settings: { ...settings, risk },
-                summary: 'Updated trading risk management settings'
-            });
-            setFeedback({ type: 'success', message: 'Risk settings saved successfully' });
+            await apiPost('/api/risk/settings', { risk });
+            riskDirtyRef.current = false;
+            setFeedback({ type: 'success', message: 'Risk settings saved & synced with Automation' });
             const status = await apiGet('/api/risk/status');
             setRiskStatus(status);
         } catch (err) {
@@ -126,16 +135,22 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
         const lookup = symbol.trim();
         if (!lookup) {
             setLotSize(1);
+            setSymbolSuggestions([]);
             return;
         }
         const timeout = setTimeout(() => {
             void apiGet(`/api/instruments/search?q=${encodeURIComponent(lookup)}`).then((res) => {
-                const exact = res?.data?.find((item) => item.symbol?.toUpperCase() === lookup.toUpperCase());
+                const list = Array.isArray(res?.data) ? res.data : [];
+                const exact = list.find((item) => item.symbol?.toUpperCase() === lookup.toUpperCase());
                 setLotSize(Math.max(1, Number(exact?.lotSize || 1)));
-            }).catch(() => setLotSize(1));
+                setSymbolSuggestions(typingSymbol && lookup.length >= 2 ? list.slice(0, 8) : []);
+            }).catch(() => {
+                setLotSize(1);
+                setSymbolSuggestions([]);
+            });
         }, 250);
         return () => clearTimeout(timeout);
-    }, [symbol]);
+    }, [symbol, typingSymbol]);
 
     return (
         <section className="panel">
@@ -214,18 +229,55 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                     </div>
 
                     {/* Symbol input */}
-                    <div>
-                        <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1">
-                            Trading Symbol
-                        </label>
+                    <div className="relative">
+                        <div className="flex items-center justify-between mb-1">
+                            <label className="block text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                                Trading Symbol (Stocks / IPOs / F&amp;O)
+                            </label>
+                            {onAutomateSymbol && symbol.trim() && (
+                                <button
+                                    type="button"
+                                    onClick={() => onAutomateSymbol(symbol.trim().toUpperCase())}
+                                    className="rounded border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-2 py-0.5 text-[10px] font-bold text-cyan-300"
+                                >
+                                    ⚡ Automate
+                                </button>
+                            )}
+                        </div>
                         <input
                             type="text"
                             required
-                            placeholder="e.g. SBIN-EQ, RELIANCE-EQ"
+                            placeholder="Search any stock, IPO, or F&O..."
                             value={symbol}
-                            onChange={(e) => setSymbol(e.target.value.toUpperCase())}
+                            onChange={(e) => {
+                                setTypingSymbol(true);
+                                setSymbol(e.target.value.toUpperCase());
+                            }}
                             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 uppercase"
                         />
+                        {symbolSuggestions.length > 0 && (
+                            <div className="absolute left-0 right-0 top-full mt-1 z-30 max-h-48 overflow-y-auto rounded-lg border border-slate-700 bg-slate-900 shadow-xl">
+                                {symbolSuggestions.map((item, idx) => (
+                                    <button
+                                        key={`${item.exchange}-${item.token}-${idx}`}
+                                        type="button"
+                                        onClick={() => {
+                                            setTypingSymbol(false);
+                                            setSymbol(item.symbol);
+                                            setLotSize(Math.max(1, Number(item.lotSize || 1)));
+                                            setSymbolSuggestions([]);
+                                        }}
+                                        className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800 border-b border-slate-800/60 last:border-0"
+                                    >
+                                        <span>
+                                            <strong className="text-slate-100">{item.symbol}</strong>
+                                            {item.name && item.name !== item.symbol ? <span className="ml-1.5 text-[10px] text-slate-400">{item.name}</span> : null}
+                                        </span>
+                                        <span className="text-[10px] text-cyan-400">{item.exchange}{item.lotSize > 1 ? ` · Lot ${item.lotSize}` : ''}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        )}
                     </div>
 
                     {/* Product & Order Type */}

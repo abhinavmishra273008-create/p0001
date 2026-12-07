@@ -34,6 +34,7 @@ export default function App() {
     const [showLiveConfirmModal, setShowLiveConfirmModal] = useState(false);
     const [modeError, setModeError] = useState(null);
     const [navHistory, setNavHistory] = useState([]);
+    const [automationPreset, setAutomationPreset] = useState(null);
 
     const {
         connectionState,
@@ -176,6 +177,9 @@ export default function App() {
     }, [watchlist, selectedSymbol]);
 
     // Subscribe to chart room and receive live updates
+    const selectedExchange = selected?.exchange;
+    const selectedToken = selected?.token;
+
     useEffect(() => {
         if (!selectedSymbol) {
             prevChartSymbolRef.current = null;
@@ -191,8 +195,8 @@ export default function App() {
         switchingTimeframeRef.current = isSameSymbol;
 
         subscribeChart(selectedSymbol, candleInterval, {
-            exchange: selected?.exchange,
-            symboltoken: selected?.token
+            exchange: selectedExchange,
+            symboltoken: selectedToken
         });
         if (!isSameSymbol) {
             setCandles([]);
@@ -244,7 +248,7 @@ export default function App() {
             unsubscribeChart(selectedSymbol, candleInterval);
             removeListener();
         };
-    }, [selectedSymbol, selected, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
+    }, [selectedSymbol, selectedExchange, selectedToken, candleInterval, subscribeChart, unsubscribeChart, addCandleListener]);
 
     const selectedTick = selectedSymbol ? ticks[selectedSymbol] ?? null : null;
 
@@ -537,6 +541,10 @@ export default function App() {
                                 ticks={ticks}
                                 brokerMode={brokerMode}
                                 onOrderPlaced={() => void fetchAccount()}
+                                onAutomateSymbol={(sym) => {
+                                    setAutomationPreset({ key: Date.now(), mode: 'DIRECT', tradingsymbol: sym });
+                                    navigateTo('automation');
+                                }}
                             />
                         </div>
 
@@ -559,6 +567,10 @@ export default function App() {
             {activeNav === 'options' && (
                 <OptionChain
                     onTradeOption={handleTradeOption}
+                    onAutomateOption={(preset) => {
+                        setAutomationPreset({ key: Date.now(), mode: 'OPTION', ...preset });
+                        navigateTo('automation');
+                    }}
                     feedState={feedState}
                     ticks={ticks}
                     subscribeChart={subscribeChart}
@@ -586,6 +598,10 @@ export default function App() {
                         ticks={ticks}
                         brokerMode={brokerMode}
                         onOrderPlaced={() => void fetchAccount()}
+                        onAutomateSymbol={(sym) => {
+                            setAutomationPreset({ key: Date.now(), mode: 'DIRECT', tradingsymbol: sym });
+                            navigateTo('automation');
+                        }}
                     />
                 </div>
             )}
@@ -604,6 +620,7 @@ export default function App() {
             {activeNav === 'automation' && (
                 <AlgoAutomationPanel
                     selectedSymbol={selectedSymbol || ''}
+                    preset={automationPreset}
                     onOpenRiskSettings={() => navigateTo('profile')}
                 />
             )}

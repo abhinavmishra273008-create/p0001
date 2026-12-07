@@ -157,6 +157,8 @@ export function CandleChart({
     const fitKeyRef = useRef('');
     const syncRef = useRef({ key: '', length: 0, lastTime: 0 });
     const layoutRef = useRef('');
+    const styleKeyRef = useRef('');
+    const hoverFrameRef = useRef(0);
 
     const saved = useRef(loadPrefs()).current;
 
@@ -215,8 +217,24 @@ export function CandleChart({
                 secondsVisible: false,
                 rightOffset: 5,
                 barSpacing: 8,
-                minBarSpacing: 3,
-                shiftVisibleRangeOnNewBar: true
+                minBarSpacing: 2,
+                shiftVisibleRangeOnNewBar: true,
+                tickMarkFormatter: (time) => {
+                    const d = new Date(Number(time) * 1000);
+                    if (interval === 'ONE_DAY') {
+                        return d.toLocaleDateString('en-IN', {
+                            timeZone: 'Asia/Kolkata',
+                            day: '2-digit',
+                            month: 'short'
+                        });
+                    }
+                    return d.toLocaleTimeString('en-IN', {
+                        timeZone: 'Asia/Kolkata',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false
+                    });
+                }
             },
             kineticScroll: { mouse: true, touch: true },
             handleScroll: { vertTouchDrag: false },
@@ -235,17 +253,21 @@ export function CandleChart({
 
         chartRef.current = chart;
         chart.subscribeCrosshairMove((param) => {
-            const priceSeries = bagRef.current.price;
-            if (!param?.time || !priceSeries) {
-                setHover(null);
-                return;
-            }
-            const bar = param.seriesData.get(priceSeries);
-            if (!bar) {
-                setHover(null);
-                return;
-            }
-            setHover({ time: param.time, bar });
+            if (hoverFrameRef.current) cancelAnimationFrame(hoverFrameRef.current);
+            hoverFrameRef.current = requestAnimationFrame(() => {
+                hoverFrameRef.current = 0;
+                const priceSeries = bagRef.current.price;
+                if (!param?.time || !priceSeries) {
+                    setHover((prev) => (prev === null ? prev : null));
+                    return;
+                }
+                const bar = param.seriesData.get(priceSeries);
+                if (!bar) {
+                    setHover((prev) => (prev === null ? prev : null));
+                    return;
+                }
+                setHover({ time: param.time, bar });
+            });
         });
 
         const resizeObserver = new ResizeObserver((entries) => {
@@ -256,6 +278,7 @@ export function CandleChart({
         setChartReady((value) => value + 1);
 
         return () => {
+            if (hoverFrameRef.current) cancelAnimationFrame(hoverFrameRef.current);
             resizeObserver.disconnect();
             chart.remove();
             chartRef.current = null;
@@ -263,6 +286,7 @@ export function CandleChart({
             fitKeyRef.current = '';
             syncRef.current = { key: '', length: 0, lastTime: 0 };
             layoutRef.current = '';
+            styleKeyRef.current = '';
         };
     }, []);
 
@@ -331,15 +355,16 @@ export function CandleChart({
             wanted.set('chikou', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.chikou, LineStyle.Dashed, 1));
         }
 
+        const showVolume = Boolean(enabled.volume && volumeAvailable);
         const panes = [];
-        if (enabled.volume) panes.push('volume');
+        if (showVolume) panes.push('volume');
         if (enabled.rsi) panes.push('rsi');
         if (enabled.macd) panes.push('macd');
         if (enabled.stoch) panes.push('stoch');
         if (enabled.atr) panes.push('atr');
         if (enabled.obv) panes.push('obv');
 
-        if (enabled.volume) {
+        if (showVolume) {
             wanted.set('volume', {
                 type: 'hist',
                 options: { color: indicatorStyles.volume, priceScaleId: 'volume', priceLineVisible: false, lastValueVisible: false },
@@ -385,6 +410,8 @@ export function CandleChart({
             }
         }
 
+        const currentStyleKey = JSON.stringify(indicatorStyles);
+        const stylesChanged = styleKeyRef.current !== currentStyleKey;
         for (const [key, spec] of wanted) {
             const created = !bag.extras[key];
             if (created) {
@@ -403,9 +430,12 @@ export function CandleChart({
                         });
                     }
                 }
+            } else if (stylesChanged) {
+                bag.extras[key].applyOptions(spec.options);
             }
-            safeApplySeries(bag.extras[key], spec.data, canLivePatch && !created);
+            safeApplySeries(bag.extras[key], spec.data, canLivePatch && !created && !stylesChanged);
         }
+        styleKeyRef.current = currentStyleKey;
 
         const layoutKey = panes.join('|');
         if (layoutRef.current !== layoutKey) {
@@ -431,6 +461,24 @@ export function CandleChart({
         syncRef.current = { key: structureKey, length: data.length, lastTime };
         const fitKey = `${symbol}|${interval}|${data[0]?.time || 0}`;
         if (data.length && fitKeyRef.current !== fitKey) {
+            chart.timeScale().applyOptions({
+                tickMarkFormatter: (time) => {
+                    const d = new Date(Number(time) * 1000);
+                    if (interval === 'ONE_DAY') {
+                        return d.toLocaleDateString('en-IN', {
+                            timeZone: 'Asia/Kolkata',
+                            day: '2-digit',
+                            month: 'short'
+                        });
+                    }
+                    return d.toLocaleTimeString('en-IN', {
+                        timeZone: 'Asia/Kolkata',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        hour12: false
+                    });
+                }
+            });
             const last = data.length - 1;
             const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
             chart.timeScale().setVisibleLogicalRange({
@@ -477,8 +525,22 @@ export function CandleChart({
         enabled.ichimoku ? `Tenkan ${fmt(lastValue(studies.ichimoku?.tenkan))}` : null
     ].filter(Boolean);
 
-    const flatOnly = data.length > 0 && data.every((bar) => bar.high - bar.low < 0.05 && Math.abs(bar.close - bar.open) < 0.05);
     const chartNotice = notice || '';
+    const latestBar = data[data.length - 1] || null;
+    const activeReadoutText = hover
+        ? formatHover(hover, chartType)
+        : (latestBar ? formatHover({ time: latestBar.time, bar: latestBar }, chartType) : '');
+
+    const handleFitChart = () => {
+        const chart = chartRef.current;
+        if (!chart || data.length === 0) return;
+        const last = data.length - 1;
+        const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
+        chart.timeScale().setVisibleLogicalRange({
+            from: Math.max(0, last - visibleBars),
+            to: last + 5
+        });
+    };
 
     return (
         <div className="space-y-2">
@@ -551,6 +613,14 @@ export function CandleChart({
                 >
                     ⚙ Indicator Settings
                 </button>
+                <button
+                    type="button"
+                    onClick={handleFitChart}
+                    className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
+                    title="Reset zoom & jump to latest candle"
+                >
+                    ⤢ Fit
+                </button>
             </div>
 
             <div className="flex flex-wrap gap-1">
@@ -588,6 +658,17 @@ export function CandleChart({
                 <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">{chartNotice}</p>
             )}
 
+            {(activeReadoutText || readouts.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-900/60 px-2.5 py-1 text-[11px] font-mono text-slate-300">
+                    <span className="text-slate-200">{activeReadoutText}</span>
+                    {readouts.length > 0 && (
+                        <span className="flex flex-wrap gap-2 text-cyan-300">
+                            {readouts.map((r) => <span key={r}>{r}</span>)}
+                        </span>
+                    )}
+                </div>
+            )}
+
             <div className="relative w-full">
                 <div ref={hostRef} className="w-full" />
                 {data.length === 0 && (
@@ -608,11 +689,24 @@ export function CandleChart({
                         </div>
 
                         <div className="flex border-b border-slate-800 px-4">
-                            {{
-                                inputs: 'Inputs',
-                                style: 'Style',
-                                visibility: 'Visibility'
-                            }[settingsTab]}
+                            {[
+                                ['inputs', 'Inputs'],
+                                ['style', 'Style'],
+                                ['visibility', 'Visibility']
+                            ].map(([id, label]) => (
+                                <button
+                                    key={id}
+                                    type="button"
+                                    onClick={() => setSettingsTab(id)}
+                                    className={`border-b-2 px-3 py-2 text-xs font-bold transition-colors ${
+                                        settingsTab === id
+                                            ? 'border-cyan-400 text-cyan-300'
+                                            : 'border-transparent text-slate-400 hover:text-slate-200'
+                                    }`}
+                                >
+                                    {label}
+                                </button>
+                            ))}
                         </div>
 
                         <div className="max-h-[55vh] overflow-y-auto p-4">
@@ -727,6 +821,7 @@ function createPriceSeries(chart, kind, basePrice) {
             wickDownColor: '#ef4444',
             priceLineVisible: true,
             lastValueVisible: true,
+            priceFormat: { type: 'price', precision: 2, minMove: 0.05 },
             autoscaleInfoProvider: (original) => {
                 const info = original();
                 if (!info?.priceRange) return info;

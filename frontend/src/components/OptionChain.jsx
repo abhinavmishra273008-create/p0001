@@ -5,6 +5,7 @@ import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitize
 
 export function OptionChain({
     onTradeOption,
+    onAutomateOption,
     feedState = null,
     ticks = {},
     subscribeChart,
@@ -300,36 +301,64 @@ export function OptionChain({
             {/* Top Control Bar: Underlyings & Expiry */}
             <div className="panel space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                    {/* Dynamic product/underlying search */}
-                    <form
-                        onSubmit={(e) => {
-                            e.preventDefault();
-                            const query = customInput.trim().toUpperCase();
-                            if (!query) return;
-                            const exact = underlyingOptions.find((item) => item === query);
-                            const partial = underlyingOptions.find((item) => item.includes(query));
-                            setUnderlying(exact || partial || query);
-                            setCustomInput('');
-                        }}
-                        className="flex items-center gap-1"
-                    >
-                        <input
-                            type="text"
-                            list="option-product-list"
-                            placeholder="Search product"
-                            value={customInput}
-                            onChange={(e) => setCustomInput(e.target.value.toUpperCase())}
-                            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 uppercase w-44 focus:border-cyan-500 focus:outline-none"
-                        />
-                        <datalist id="option-product-list">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <label className="text-xs font-semibold text-slate-400">Underlying:</label>
+                        <select
+                            value={underlying}
+                            onChange={(e) => setUnderlying(e.target.value)}
+                            disabled={underlyingOptions.length === 0}
+                            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs font-bold text-cyan-300 focus:border-cyan-500 focus:outline-none max-w-44"
+                        >
                             {underlyingOptions.map((item) => (
-                                <option key={item} value={item} />
+                                <option key={item} value={item}>{item}</option>
                             ))}
-                        </datalist>
-                        <button type="submit" className="rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-200">
-                            Search
+                        </select>
+
+                        {/* Dynamic product/underlying search */}
+                        <form
+                            onSubmit={(e) => {
+                                e.preventDefault();
+                                const query = customInput.trim().toUpperCase();
+                                if (!query) return;
+                                const exact = underlyingOptions.find((item) => item === query);
+                                const partial = underlyingOptions.find((item) => item.includes(query));
+                                setUnderlying(exact || partial || query);
+                                setCustomInput('');
+                            }}
+                            className="flex items-center gap-1"
+                        >
+                            <input
+                                type="text"
+                                list="option-product-list"
+                                placeholder="Search F&O / IPO..."
+                                value={customInput}
+                                onChange={(e) => setCustomInput(e.target.value.toUpperCase())}
+                                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 uppercase w-44 focus:border-cyan-500 focus:outline-none"
+                            />
+                            <datalist id="option-product-list">
+                                {underlyingOptions.map((item) => (
+                                    <option key={item} value={item} />
+                                ))}
+                            </datalist>
+                            <button type="submit" className="rounded-lg bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-xs font-semibold text-slate-200">
+                                Search
+                            </button>
+                        </form>
+                    </div>
+
+                    {onAutomateOption && underlying && (
+                        <button
+                            type="button"
+                            onClick={() => onAutomateOption({
+                                underlying,
+                                expiry: selectedExpiry,
+                                optionType: activeContract?.symbol?.endsWith('PE') ? 'PE' : 'CE'
+                            })}
+                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1 text-xs font-bold text-cyan-300"
+                        >
+                            ⚡ Automate {underlying}
                         </button>
-                    </form>
+                    )}
                 </div>
 
                 {/* Expiry Selector and Sub-Views Navigation */}
@@ -510,6 +539,23 @@ export function OptionChain({
                                             className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors"
                                         >
                                             Buy {activeContract.symbol.endsWith('PE') ? 'Put' : 'Call'}
+                                        </button>
+                                    )}
+                                    {onAutomateOption && (
+                                        <button
+                                            type="button"
+                                            onClick={() => onAutomateOption({
+                                                underlying,
+                                                expiry: selectedExpiry,
+                                                optionType: activeContract.symbol.endsWith('PE') ? 'PE' : 'CE',
+                                                strikePrice: selectedStrikeRow?.strikePrice || 0,
+                                                symbol: activeContract.symbol,
+                                                token: activeContract.token,
+                                                exchange: activeContract.exchange || 'NFO'
+                                            })}
+                                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1.5 text-xs font-bold text-cyan-300"
+                                        >
+                                            ⚡ Automate
                                         </button>
                                     )}
                                     <button
@@ -701,16 +747,36 @@ export function OptionChain({
                                                         <span>₹{c?.ltp ? c.ltp.toFixed(2) : '-'}</span>
                                                     </div>
                                                 </td>
-                                                {/* Call Chart Icon */}
+                                                {/* Call Chart & Automate Icons */}
                                                 <td className={`py-2 px-1 ${callBg}`}>
                                                     {c && (
-                                                        <button
-                                                            onClick={() => handleSelectContractForChart(c)}
-                                                            className="text-[10px] text-cyan-400 hover:text-cyan-300 px-1 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/40"
-                                                            title={`Open ${c.symbol} chart`}
-                                                        >
-                                                            📈
-                                                        </button>
+                                                        <div className="flex items-center justify-center gap-1">
+                                                            <button
+                                                                onClick={() => handleSelectContractForChart(c)}
+                                                                className="text-[10px] text-cyan-400 hover:text-cyan-300 px-1 py-0.5 rounded bg-cyan-950/60 border border-cyan-800/40"
+                                                                title={`Open ${c.symbol} chart`}
+                                                            >
+                                                                📈
+                                                            </button>
+                                                            {onAutomateOption && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => onAutomateOption({
+                                                                        underlying,
+                                                                        expiry: selectedExpiry,
+                                                                        optionType: 'CE',
+                                                                        strikePrice: row.strikePrice,
+                                                                        symbol: c.symbol,
+                                                                        token: c.token,
+                                                                        exchange: c.exchange || 'NFO'
+                                                                    })}
+                                                                    className="text-[10px] text-amber-300 hover:text-amber-200 px-1 py-0.5 rounded bg-amber-950/50 border border-amber-700/40"
+                                                                    title={`Automate ${c.symbol}`}
+                                                                >
+                                                                    ⚡
+                                                                </button>
+                                                            )}
+                                                        </div>
                                                     )}
                                                 </td>
 
@@ -722,16 +788,36 @@ export function OptionChain({
                                                     {isAtm && <span className="text-[9px] block text-cyan-400 font-bold uppercase">ATM</span>}
                                                 </td>
 
-                                                {/* Put Chart Icon */}
+                                                {/* Put Chart & Automate Icons */}
                                                 <td className={`py-2 px-1 ${putBg}`}>
                                                     {p && (
-                                                        <button
-                                                            onClick={() => handleSelectContractForChart(p)}
-                                                            className="text-[10px] text-rose-400 hover:text-rose-300 px-1 py-0.5 rounded bg-rose-950/60 border border-rose-800/40"
-                                                            title={`Open ${p.symbol} chart`}
-                                                        >
-                                                            📈
-                                                        </button>
+                                                        <div className="flex items-center justify-center gap-1">
+                                                            <button
+                                                                onClick={() => handleSelectContractForChart(p)}
+                                                                className="text-[10px] text-rose-400 hover:text-rose-300 px-1 py-0.5 rounded bg-rose-950/60 border border-rose-800/40"
+                                                                title={`Open ${p.symbol} chart`}
+                                                            >
+                                                                📈
+                                                            </button>
+                                                            {onAutomateOption && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => onAutomateOption({
+                                                                        underlying,
+                                                                        expiry: selectedExpiry,
+                                                                        optionType: 'PE',
+                                                                        strikePrice: row.strikePrice,
+                                                                        symbol: p.symbol,
+                                                                        token: p.token,
+                                                                        exchange: p.exchange || 'NFO'
+                                                                    })}
+                                                                    className="text-[10px] text-amber-300 hover:text-amber-200 px-1 py-0.5 rounded bg-amber-950/50 border border-amber-700/40"
+                                                                    title={`Automate ${p.symbol}`}
+                                                                >
+                                                                    ⚡
+                                                                </button>
+                                                            )}
+                                                        </div>
                                                     )}
                                                 </td>
                                                 {/* Put LTP */}
