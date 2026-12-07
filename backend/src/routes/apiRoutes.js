@@ -34,19 +34,23 @@ function authTokenFromHeader(header) {
 
 const loginFailures = new Map();
 
-export async function registerApiRoutes(app, deps) {
-    app.get('/api/health', async () => {
-        return {
-            ok: true,
-            streamState: deps.getConnectionState(),
-            watchlistSize: deps.getWatchlist().length,
-            serverTime: Date.now(),
-            tradingEnabled: env.ENABLE_TRADING,
-            maxOrderQty: env.MAX_ORDER_QTY,
-            maxOrderValue: env.MAX_ORDER_VALUE,
-            marketHoursIst: computeMarketHoursIst()
-        };
+export async function registerHealthRoutes(app, deps) {
+    const handler = async () => ({
+        ok: true,
+        streamState: deps.getConnectionState(),
+        watchlistSize: deps.getWatchlist().length,
+        serverTime: Date.now(),
+        tradingEnabled: env.ENABLE_TRADING,
+        maxOrderQty: env.MAX_ORDER_QTY,
+        maxOrderValue: env.MAX_ORDER_VALUE,
+        marketHoursIst: computeMarketHoursIst()
     });
+
+    app.get('/health', handler);
+    app.get('/api/health', handler);
+}
+
+export async function registerApiRoutes(app, deps) {
 
     app.post('/api/auth/relogin-smartapi', async () => {
         await deps.sessionManager.forceRelogin();

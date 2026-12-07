@@ -11,7 +11,7 @@ import { AccountPollingService } from './services/accountPollingService.js';
 import { OptionChainService } from './services/optionChainService.js';
 import { SmartStreamClient } from './stream/smartStreamClient.js';
 import { OrderStreamClient } from './stream/orderStreamClient.js';
-import { registerApiRoutes } from './routes/apiRoutes.js';
+import { registerApiRoutes, registerHealthRoutes } from './routes/apiRoutes.js';
 import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
 import { HistoricalCandleService, chartCandleLimit } from './services/historicalCandleService.js';
@@ -578,32 +578,40 @@ async function bootstrap() {
         });
     });
 
-    app.addHook('preHandler', async (request, reply) => {
-        if (request.method === 'OPTIONS') {
-            return;
-        }
-        const pathname = request.url.split('?')[0];
-        if (
-            pathname === '/api/health'
-            || pathname === '/api/dashboard/login'
-            || pathname === '/api/dashboard/session'
-            || pathname === '/ws'
-            || pathname === '/wss'
-        ) {
-            return;
-        }
-        const sessionId = extractToken(request);
-        if (!sessionId || !hasDashboardSession(sessionId)) {
-            return reply.status(401).send({ error: 'Unauthorized' });
-        }
-        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
-            if (!isMutatingOriginAllowed(request.headers, allowedOrigins)) {
-                return reply.status(403).send({ error: 'Cross-origin mutation rejected' });
-            }
-        }
+    // Public health endpoints registered above authorization middleware
+    await registerHealthRoutes(app, {
+        getConnectionState: () => feedHealthManager.getState().state,
+        getWatchlist: () => Array.from(watchlist.values())
     });
 
-    await registerApiRoutes(app, {
+    await app.register(async (authedApp) => {
+        authedApp.addHook('preHandler', async (request, reply) => {
+            if (request.method === 'OPTIONS') {
+                return;
+            }
+            const pathname = request.url.split('?')[0];
+            if (
+                pathname === '/health'
+                || pathname === '/api/health'
+                || pathname === '/api/dashboard/login'
+                || pathname === '/api/dashboard/session'
+                || pathname === '/ws'
+                || pathname === '/wss'
+            ) {
+                return;
+            }
+            const sessionId = extractToken(request);
+            if (!sessionId || !hasDashboardSession(sessionId)) {
+                return reply.status(401).send({ error: 'Unauthorized' });
+            }
+            if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) {
+                if (!isMutatingOriginAllowed(request.headers, allowedOrigins)) {
+                    return reply.status(403).send({ error: 'Cross-origin mutation rejected' });
+                }
+            }
+        });
+
+        await registerApiRoutes(authedApp, {
         sessionManager,
         instrumentService,
         accountService,
@@ -654,6 +662,7 @@ async function bootstrap() {
             broadcastWatchlist();
         },
         getLatestTicks: getLatestTickRecord
+        });
     });
 
     const wsHandler = (socket, req) => {
