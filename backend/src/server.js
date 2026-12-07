@@ -91,6 +91,7 @@ function getLatestTickRecord() {
 }
 
 const algoRuleStore = new AlgoRuleStore();
+const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
 
 const signalManager = new CentralSignalManager({
     accountManager,
@@ -102,10 +103,9 @@ const signalManager = new CentralSignalManager({
     indicatorStore: indicatorSettingsStore,
     candleAggregator,
     historicalCandleService,
+    optionChainService,
     subscribeSymbol: (instrument) => streamClient?.upsertSubscription?.(instrument, 3)
 });
-
-const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const dashboardSessions = new Map();
 let streamState = 'DISCONNECTED';

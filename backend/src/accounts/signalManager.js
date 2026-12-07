@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import { env } from '../config.js';
 import { EventEmitter } from 'node:events';
 import { evaluateIndicatorCondition } from './indicatorEvaluator.js';
+import {
+    resolveOptionContract,
+    resolveOptionContractByDelta,
+    resolveOptionContractByStrike
+} from '../services/optionStrikeService.js';
 
 function istDayKey(date = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
@@ -22,6 +27,7 @@ export class CentralSignalManager extends EventEmitter {
         indicatorStore = null,
         candleAggregator = null,
         historicalCandleService = null,
+        optionChainService = null,
         subscribeSymbol = null
     }) {
         super();
@@ -34,6 +40,7 @@ export class CentralSignalManager extends EventEmitter {
         this.indicatorStore = indicatorStore;
         this.candleAggregator = candleAggregator;
         this.historicalCandleService = historicalCandleService;
+        this.optionChainService = optionChainService;
         this.subscribeSymbol = subscribeSymbol;
         this.stopAll = false;
         this.executions = new Map();
@@ -83,31 +90,124 @@ export class CentralSignalManager extends EventEmitter {
         return null;
     }
 
-    async prepareRuleData(rule) {
-        const instrument = this.resolveInstrument(rule);
-        if (!instrument) return;
-        try {
-            if (typeof this.subscribeSymbol === 'function') {
-                await this.subscribeSymbol(instrument);
-            }
-        } catch {
-            // Best-effort subscription warm-up
+    getSpotInstrumentForUnderlying(underlying = 'NIFTY') {
+        const key = String(underlying || 'NIFTY').trim().toUpperCase();
+        const fromMaster = this.instrumentService?.getSpotInstrument?.(key);
+        if (fromMaster) return fromMaster;
+        const spotNameMap = {
+            NIFTY: 'Nifty 50',
+            BANKNIFTY: 'Nifty Bank',
+            FINNIFTY: 'Nifty Fin Service',
+            MIDCPNIFTY: 'NIFTY MID SELECT',
+            SENSEX: 'SENSEX'
+        };
+        const candidate = spotNameMap[key] || key;
+        return this.instrumentService?.getBySymbol?.(candidate) || null;
+    }
+
+    getSpotPrice(underlying = 'NIFTY') {
+        const spotInst = this.getSpotInstrumentForUnderlying(underlying);
+        const ticks = this.getLatestTicks?.() || {};
+        if (spotInst?.symbol && Number(ticks[spotInst.symbol]?.tick?.ltp) > 0) {
+            return Number(ticks[spotInst.symbol].tick.ltp);
         }
-        try {
-            const existing = this.candleAggregator?.getHistory?.(instrument.symbol, rule.timeframe) || [];
-            if (existing.length < 60 && this.historicalCandleService?.getCandles) {
-                const bars = await this.historicalCandleService.getCandles({
-                    exchange: instrument.exchange,
-                    symbol: instrument.symbol,
-                    symboltoken: instrument.token,
-                    interval: rule.timeframe
+        return 0;
+    }
+
+    async resolveStrikeForRule(rule) {
+        const sel = rule?.strikeSelection;
+        if (!sel?.enabled) return { ok: false, error: 'Strike selection is not enabled' };
+        const underlying = String(sel.underlying || 'NIFTY').trim().toUpperCase();
+        const optionType = String(sel.optionType || 'CE').trim().toUpperCase() === 'PE' ? 'PE' : 'CE';
+        const expiries = this.instrumentService?.getExpiries?.(underlying) || [];
+        const expiry = sel.expiry || expiries[0] || '';
+        if (!expiry) {
+            return { ok: false, error: `No option expiries found for ${underlying}` };
+        }
+        const spotPrice = this.getSpotPrice(underlying);
+
+        if (sel.mode === 'DELTA') {
+            return resolveOptionContractByDelta({
+                instrumentService: this.instrumentService,
+                optionChainService: this.optionChainService,
+                underlying,
+                expiry,
+                optionType,
+                targetDelta: sel.targetDelta ?? 0.5,
+                spotPrice
+            });
+        }
+        if (sel.mode === 'EXACT_STRIKE') {
+            return resolveOptionContractByStrike({
+                instrumentService: this.instrumentService,
+                underlying,
+                expiry,
+                optionType,
+                strikePrice: sel.strikePrice,
+                spotPrice
+            });
+        }
+        return resolveOptionContract({
+            instrumentService: this.instrumentService,
+            underlying,
+            expiry,
+            optionType,
+            selection: sel.moneyness || 'ATM',
+            spotPrice
+        });
+    }
+
+    getSignalSourceInstrument(rule) {
+        if (rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT') {
+            return this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
+        }
+        return this.resolveInstrument(rule);
+    }
+
+    async prepareRuleData(rule) {
+        const instruments = [];
+        const signalInst = this.getSignalSourceInstrument(rule);
+        if (signalInst) instruments.push(signalInst);
+
+        if (rule?.strikeSelection?.enabled) {
+            const res = await this.resolveStrikeForRule(rule);
+            if (res?.ok && res.contract) {
+                instruments.push({
+                    symbol: res.contract.symbol,
+                    token: res.contract.token,
+                    exchange: res.contract.exchange,
+                    lotSize: res.contract.lotSize
                 });
-                if (Array.isArray(bars) && bars.length > 0) {
-                    this.candleAggregator?.seedFromHistory?.(instrument.symbol, rule.timeframe, bars);
-                }
             }
-        } catch {
-            // Live ticks still aggregate candles even if historical warm-up fails
+        } else {
+            const tradeInst = this.resolveInstrument(rule);
+            if (tradeInst && tradeInst.symbol !== signalInst?.symbol) instruments.push(tradeInst);
+        }
+
+        for (const instrument of instruments) {
+            try {
+                if (typeof this.subscribeSymbol === 'function') {
+                    await this.subscribeSymbol(instrument);
+                }
+            } catch {
+                // Best-effort subscription warm-up
+            }
+            try {
+                const existing = this.candleAggregator?.getHistory?.(instrument.symbol, rule.timeframe) || [];
+                if (existing.length < 60 && this.historicalCandleService?.getCandles) {
+                    const bars = await this.historicalCandleService.getCandles({
+                        exchange: instrument.exchange,
+                        symbol: instrument.symbol,
+                        symboltoken: instrument.token,
+                        interval: rule.timeframe
+                    });
+                    if (Array.isArray(bars) && bars.length > 0) {
+                        this.candleAggregator?.seedFromHistory?.(instrument.symbol, rule.timeframe, bars);
+                    }
+                }
+            } catch {
+                // Live ticks still aggregate candles even if historical warm-up fails
+            }
         }
     }
 
@@ -116,9 +216,9 @@ export class CentralSignalManager extends EventEmitter {
         const nextEnabled = Boolean(enabled);
         const existingRules = await this.ruleStore.list();
         if (nextEnabled) {
-            const hasConfiguredRule = existingRules.some((r) => r.tradingsymbol || r.symboltoken);
+            const hasConfiguredRule = existingRules.some((r) => r.tradingsymbol || r.symboltoken || r.strikeSelection?.enabled);
             if (!hasConfiguredRule) {
-                throw new Error('Set a trading symbol and save the automation rule before enabling automation');
+                throw new Error('Set a trading symbol or option strike selection and save the rule before enabling automation');
             }
         }
         await this.ruleStore.setEnabled(nextEnabled);
@@ -138,17 +238,34 @@ export class CentralSignalManager extends EventEmitter {
 
     async saveRule(rule) {
         if (!this.ruleStore) throw new Error('Algo rule store unavailable');
-        const resolved = this.resolveInstrument(rule);
-        const enriched = resolved
-            ? {
-                ...rule,
-                tradingsymbol: resolved.symbol,
-                symboltoken: resolved.token,
-                exchange: resolved.exchange
+        let enriched = { ...rule };
+        if (enriched.strikeSelection?.enabled) {
+            const resolvedStrike = await this.resolveStrikeForRule(enriched);
+            if (resolvedStrike?.ok && resolvedStrike.contract) {
+                enriched = {
+                    ...enriched,
+                    tradingsymbol: resolvedStrike.contract.symbol,
+                    symboltoken: resolvedStrike.contract.token,
+                    exchange: resolvedStrike.contract.exchange,
+                    strikeSelection: {
+                        ...enriched.strikeSelection,
+                        expiry: resolvedStrike.contract.expiry || enriched.strikeSelection.expiry || ''
+                    }
+                };
             }
-            : rule;
-        if (enriched.enabled && !enriched.tradingsymbol && !enriched.symboltoken) {
-            throw new Error('Trading symbol is required to enable an automation rule');
+        } else {
+            const resolved = this.resolveInstrument(enriched);
+            if (resolved) {
+                enriched = {
+                    ...enriched,
+                    tradingsymbol: resolved.symbol,
+                    symboltoken: resolved.token,
+                    exchange: resolved.exchange
+                };
+            }
+        }
+        if (enriched.enabled && !enriched.tradingsymbol && !enriched.symboltoken && !enriched.strikeSelection?.enabled) {
+            throw new Error('Trading symbol or option strike selection is required to enable an automation rule');
         }
         const saved = await this.ruleStore.saveRule(enriched);
         this.lastExitedCandleTime.delete(saved.id);
@@ -253,18 +370,74 @@ export class CentralSignalManager extends EventEmitter {
         return Array.from(map.values()).sort((a, b) => a.time - b.time);
     }
 
+    toHeikinAshiSeries(candles) {
+        const out = [];
+        let prevOpen = 0;
+        let prevClose = 0;
+        candles.forEach((c, index) => {
+            const close = (Number(c.open) + Number(c.high) + Number(c.low) + Number(c.close)) / 4;
+            const open = index === 0 ? (Number(c.open) + Number(c.close)) / 2 : (prevOpen + prevClose) / 2;
+            out.push({
+                time: c.time,
+                open,
+                high: Math.max(Number(c.high ?? close), open, close),
+                low: Math.min(Number(c.low ?? close), open, close),
+                close,
+                volume: c.volume || 0
+            });
+            prevOpen = open;
+            prevClose = close;
+        });
+        return out;
+    }
+
+    getChartSeriesAndBar(rule, candle) {
+        const signalInst = this.getSignalSourceInstrument(rule);
+        const symbol = signalInst?.symbol || rule.tradingsymbol || candle?.symbol;
+        const rawSeries = this.buildIndicatorSeries(symbol, rule.timeframe, candle);
+        const chartType = String(rule.chartType || 'candle').toLowerCase();
+        if (chartType === 'heikin' && rawSeries.length > 0) {
+            const haSeries = this.toHeikinAshiSeries(rawSeries);
+            return {
+                chartType,
+                series: haSeries,
+                activeBar: haSeries[haSeries.length - 1],
+                prevBar: haSeries.length >= 2 ? haSeries[haSeries.length - 2] : null
+            };
+        }
+        return {
+            chartType,
+            series: rawSeries,
+            activeBar: candle,
+            prevBar: rawSeries.length >= 2 ? rawSeries[rawSeries.length - 2] : null
+        };
+    }
+
     evaluateIndicator(rule, candle, mode, isClose = true) {
         const indicator = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
         if (!indicator.useLiveCandle && !isClose) return false;
         const trigger = mode === 'ENTRY' ? rule.entryTrigger : rule.exitTrigger;
-        const symbol = rule.tradingsymbol || candle?.symbol;
-        const series = this.buildIndicatorSeries(symbol, rule.timeframe, candle);
+        const { series } = this.getChartSeriesAndBar(rule, candle);
         return evaluateIndicatorCondition({
             condition: trigger?.indicatorCondition,
             candles: series,
             indicatorSettings: indicator,
             mode
         });
+    }
+
+    isBullishBar(chartType, activeBar, prevBar, buffer) {
+        const close = Number(activeBar.close);
+        const isLineCurve = ['line', 'area', 'baseline', 'histogram', 'mountain', 'step'].includes(chartType);
+        const ref = isLineCurve && prevBar ? Number(prevBar.close) : Number(activeBar.open);
+        return buffer > 0 ? close >= ref + buffer : close > ref;
+    }
+
+    isBearishBar(chartType, activeBar, prevBar, buffer) {
+        const close = Number(activeBar.close);
+        const isLineCurve = ['line', 'area', 'baseline', 'histogram', 'mountain', 'step'].includes(chartType);
+        const ref = isLineCurve && prevBar ? Number(prevBar.close) : Number(activeBar.open);
+        return buffer > 0 ? close <= ref - buffer : close < ref;
     }
 
     evaluateEntry(rule, candle, tickMode) {
@@ -274,30 +447,26 @@ export class CentralSignalManager extends EventEmitter {
         }
         const trigger = rule.entryTrigger || {};
         const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
-        if (trigger.mode === 'CANDLE_GREEN_CLOSE') {
-            if (tickMode) return false;
-            return buffer > 0 ? candle.close >= candle.open + buffer : candle.close > candle.open;
-        }
         if (trigger.mode === 'INDICATOR') {
             return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode);
         }
-        if (!tickMode) return false;
-        return buffer > 0 ? candle.close >= candle.open + buffer : candle.close > candle.open;
+        if (trigger.mode === 'CANDLE_GREEN_CLOSE' && tickMode) return false;
+        if (trigger.mode !== 'CANDLE_GREEN_CLOSE' && !tickMode) return false;
+        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle);
+        return this.isBullishBar(chartType, activeBar, prevBar, buffer);
     }
 
     evaluateExit(rule, candle, tickMode) {
         if (!candle || !Number.isFinite(Number(candle.open)) || !Number.isFinite(Number(candle.close))) return false;
         const trigger = rule.exitTrigger || {};
         const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
-        if (trigger.mode === 'CANDLE_RED_CLOSE') {
-            if (tickMode) return false;
-            return buffer > 0 ? candle.close <= candle.open - buffer : candle.close < candle.open;
-        }
         if (trigger.mode === 'INDICATOR') {
             return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode);
         }
-        if (!tickMode) return false;
-        return buffer > 0 ? candle.close <= candle.open - buffer : candle.close < candle.open;
+        if (trigger.mode === 'CANDLE_RED_CLOSE' && tickMode) return false;
+        if (trigger.mode !== 'CANDLE_RED_CLOSE' && !tickMode) return false;
+        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle);
+        return this.isBearishBar(chartType, activeBar, prevBar, buffer);
     }
 
     isPaperTarget(accountId) {
@@ -325,14 +494,32 @@ export class CentralSignalManager extends EventEmitter {
         if (this.inFlightRules.has(rule.id)) {
             return { status: 'SKIPPED', error: 'Order already in flight' };
         }
-        const instrument = this.resolveInstrument(rule);
+        let instrument = null;
+        if (rule?.strikeSelection?.enabled) {
+            const strikeRes = await this.resolveStrikeForRule(rule);
+            if (strikeRes?.ok && strikeRes.contract) {
+                instrument = {
+                    symbol: strikeRes.contract.symbol,
+                    token: strikeRes.contract.token,
+                    exchange: strikeRes.contract.exchange,
+                    lotSize: strikeRes.contract.lotSize
+                };
+            }
+        }
         if (!instrument) {
-            this.emitStatus({ type: 'ERROR', symbol: rule.tradingsymbol }, `Instrument not found: ${rule.tradingsymbol}`);
+            instrument = this.resolveInstrument(rule);
+        }
+        if (!instrument) {
+            this.emitStatus({ type: 'ERROR', symbol: rule.tradingsymbol || rule.strikeSelection?.underlying }, `Instrument not found: ${rule.tradingsymbol || rule.strikeSelection?.underlying}`);
             return { status: 'REJECTED', error: 'Instrument not found' };
         }
 
         const latestTick = this.getLatestTicks?.()?.[instrument.symbol]?.tick;
-        const entryPrice = Number(candle?.close || candle?.ltp || latestTick?.ltp || 0);
+        const isSpotCandle = rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT';
+        const entryPrice = Number(
+            (isSpotCandle ? (latestTick?.ltp || candle?.close) : (candle?.close || candle?.ltp || latestTick?.ltp))
+            || 0
+        );
         const targetAccountId = this.resolveTargetAccountId(rule);
 
         const requestedLots = Math.max(1, Math.floor(Number(rule.lots) || 1));
@@ -432,24 +619,31 @@ export class CentralSignalManager extends EventEmitter {
 
     async dispatchAlgoExit(ruleOrSymbol, reason = 'ALGO_EXIT', accountId = null, candle = null) {
         const rule = typeof ruleOrSymbol === 'object' && ruleOrSymbol !== null ? ruleOrSymbol : null;
-        const symbol = rule ? rule.tradingsymbol : ruleOrSymbol;
         const ruleId = rule?.id || null;
+        const activeEntry = ruleId ? this.activeEntries.get(ruleId) : null;
+        const symbol = activeEntry?.symbol || (rule ? rule.tradingsymbol : ruleOrSymbol);
         if (ruleId && this.inFlightRules.has(ruleId)) {
             return { status: 'SKIPPED', error: 'Exit order already in flight' };
         }
 
-        const instrument = rule
-            ? this.resolveInstrument(rule)
-            : this.resolveInstrument({ tradingsymbol: symbol });
+        const instrument = activeEntry?.symbol
+            ? this.resolveInstrument({ tradingsymbol: activeEntry.symbol })
+            : (rule ? this.resolveInstrument(rule) : this.resolveInstrument({ tradingsymbol: symbol }));
         if (!instrument) return { status: 'REJECTED', error: 'Instrument not found' };
 
         const symbolKey = instrument.symbol.toUpperCase();
-        const position = this.riskService?.positions?.get(symbolKey) || (ruleId ? this.activeEntries.get(ruleId) : null);
+        const position = this.riskService?.positions?.get(symbolKey) || activeEntry;
         const exitSide = position?.side === 'SELL' ? 'BUY' : 'SELL';
         const targetAccountId = accountId || position?.accountId || this.resolveTargetAccountId(rule);
         const isPaper = this.isPaperTarget(targetAccountId);
         const latestTick = this.getLatestTicks?.()?.[instrument.symbol]?.tick;
-        const exitPrice = Number(candle?.close || latestTick?.ltp || position?.lastLtp || position?.entryPrice || 0);
+        const isSpotCandle = rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT';
+        const exitPrice = Number(
+            (isSpotCandle
+                ? (latestTick?.ltp || position?.lastLtp || position?.entryPrice || candle?.close)
+                : (candle?.close || latestTick?.ltp || position?.lastLtp || position?.entryPrice))
+            || 0
+        );
 
         if (!isPaper && !(exitPrice > 0)) {
             this.emitStatus({ type: 'EXIT', symbol: instrument.symbol, reason, result: 'REJECTED', error: 'Valid positive price unavailable for automated LIMIT exit' });
@@ -550,8 +744,9 @@ export class CentralSignalManager extends EventEmitter {
             }
             if (rule.timeframe !== event?.interval) continue;
 
-            const ruleSym = String(rule.tradingsymbol || '').trim().toUpperCase();
-            const ruleTok = String(rule.symboltoken || '').trim();
+            const signalInst = this.getSignalSourceInstrument(rule);
+            const ruleSym = String(signalInst?.symbol || rule.tradingsymbol || '').trim().toUpperCase();
+            const ruleTok = String(signalInst?.token || rule.symboltoken || '').trim();
             if (!ruleSym && !ruleTok) continue;
             const matchesSym = Boolean(ruleSym && eventSymbol === ruleSym);
             const matchesTok = Boolean(ruleTok && eventToken && eventToken === ruleTok);
@@ -564,7 +759,8 @@ export class CentralSignalManager extends EventEmitter {
             const squareOff = this.parseTime(rule.schedule?.squareOffTime, 15 * 60 + 15);
 
             // Sync if a position tracked by riskService was manually closed outside the algo.
-            if (state === 'IN_POSITION' && this.riskService?.positions && ruleSym && !this.riskService.positions.has(ruleSym)) {
+            const activeTradeSym = String(this.activeEntries.get(rule.id)?.symbol || rule.tradingsymbol || '').trim().toUpperCase();
+            if (state === 'IN_POSITION' && this.riskService?.positions && activeTradeSym && !this.riskService.positions.has(activeTradeSym)) {
                 this.activeEntries.delete(rule.id);
                 state = 'SCANNING_GREEN_ENTRY';
                 this.ruleStates.set(rule.id, state);

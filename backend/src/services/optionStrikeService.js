@@ -5,7 +5,7 @@ export function parseStrikeSelection(selection = 'ATM') {
     if (!raw || raw === 'ATM') {
         return { kind: 'ATM', offset: 0 };
     }
-    const match = /^(ITM|OTM)\s+(\d+)$/.exec(raw);
+    const match = /^(ITM|OTM)\s*(\d+)$/.exec(raw);
     if (!match) return null;
     const offset = parseInt(match[2], 10);
     if (!Number.isInteger(offset) || offset <= 0) return null;
@@ -142,6 +142,200 @@ export function resolveOptionContract({
             atmStrike,
             strikeStep,
             offsetFromAtm: targetIndex - atmIndex
+        }
+    };
+}
+
+function normalCdfApprox(x) {
+    const a1 = 0.254829592, a2 = -0.284496736, a3 = 1.421413741, a4 = -1.453152027, a5 = 1.061405429;
+    const p = 0.3275911;
+    const sign = x < 0 ? -1 : 1;
+    const absX = Math.abs(x) / Math.SQRT2;
+    const t = 1.0 / (1.0 + p * absX);
+    const y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * Math.exp(-absX * absX);
+    return 0.5 * (1.0 + sign * y);
+}
+
+function estimateBsDelta(spot, strike, tYears, optionType, sigma = 0.15, r = 0.07) {
+    if (tYears <= 0.0001 || spot <= 0 || strike <= 0 || sigma <= 0) {
+        return optionType === 'CE' ? (spot >= strike ? 0.85 : 0.15) : (spot <= strike ? -0.85 : -0.15);
+    }
+    const d1 = (Math.log(spot / strike) + (r + 0.5 * sigma * sigma) * tYears) / (sigma * Math.sqrt(tYears));
+    const nd1 = normalCdfApprox(d1);
+    return optionType === 'CE' ? nd1 : nd1 - 1;
+}
+
+/**
+ * Resolves the CE or PE option contract closest to a target absolute Delta (e.g. 0.30, 0.50).
+ * Uses live OptionChainService Greeks when available and falls back to Black-Scholes delta.
+ */
+export async function resolveOptionContractByDelta({
+    instrumentService,
+    optionChainService = null,
+    underlying,
+    expiry,
+    optionType,
+    targetDelta = 0.5,
+    spotPrice = 0
+}) {
+    if (!instrumentService) {
+        return { ok: false, error: 'Instrument service unavailable.' };
+    }
+    const type = String(optionType || '').trim().toUpperCase();
+    if (type !== 'CE' && type !== 'PE') {
+        return { ok: false, error: `Invalid optionType "${optionType}". Must be CE or PE.` };
+    }
+    const absTarget = Math.min(0.99, Math.max(0.01, Math.abs(Number(targetDelta) || 0.5)));
+
+    let chainRows = [];
+    let chainSpot = Number(spotPrice || 0);
+    let chainAtm = 0;
+    if (optionChainService?.getOptionChain) {
+        try {
+            const chain = await optionChainService.getOptionChain(underlying, expiry, 25);
+            if (Array.isArray(chain?.rows) && chain.rows.length > 0) {
+                chainRows = chain.rows;
+                if (Number(chain.spotPrice) > 0) chainSpot = Number(chain.spotPrice);
+                if (Number(chain.atmStrike) > 0) chainAtm = Number(chain.atmStrike);
+            }
+        } catch {
+            // Fall back to Black-Scholes delta over instrument directory
+        }
+    }
+
+    if (chainRows.length > 0) {
+        let bestRow = null;
+        let bestLeg = null;
+        let bestDiff = Infinity;
+        for (const row of chainRows) {
+            const leg = type === 'CE' ? row.ce : row.pe;
+            if (!leg?.symbol || !leg?.token) continue;
+            const delta = Number(leg.delta);
+            if (!Number.isFinite(delta) || delta === 0) continue;
+            const diff = Math.abs(Math.abs(delta) - absTarget);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                bestRow = row;
+                bestLeg = leg;
+            }
+        }
+        if (bestRow && bestLeg) {
+            const inst = instrumentService.getBySymbol?.(bestLeg.symbol);
+            return {
+                ok: true,
+                contract: {
+                    token: String(bestLeg.token),
+                    symbol: bestLeg.symbol,
+                    strike: Number(bestRow.strikePrice),
+                    lotSize: inst?.lotSize || bestLeg.lotSize || 1,
+                    exchange: inst?.exchange || bestLeg.exchange || 'NFO',
+                    exchangeType: inst?.exchangeType || 2,
+                    expiry: inst?.expiry || expiry,
+                    optionType: type,
+                    delta: Number(bestLeg.delta),
+                    moneyness: classifyStrikeMoneyness(Number(bestRow.strikePrice), chainAtm || chainSpot, type),
+                    atmStrike: chainAtm
+                }
+            };
+        }
+    }
+
+    if (!Number.isFinite(chainSpot) || chainSpot <= 0) {
+        return { ok: false, error: `Spot price is missing or invalid for ${underlying}. Cannot resolve delta strike.` };
+    }
+
+    const rawOptions = instrumentService.getOptionsByUnderlyingAndExpiry(underlying, expiry) || [];
+    const candidates = rawOptions.filter((opt) => Number.isFinite(opt.strike) && opt.strike > 0 && opt.symbol.endsWith(type));
+    if (candidates.length === 0) {
+        return { ok: false, error: `No option contracts found for ${underlying} expiry ${expiry}.` };
+    }
+
+    const sortedStrikes = Array.from(new Set(candidates.map((c) => c.strike))).sort((a, b) => a - b);
+    const atmStrike = findAtmStrike(sortedStrikes, chainSpot)?.atmStrike || sortedStrikes[0];
+    const tYears = 7 / 365;
+
+    let bestOpt = null;
+    let bestDelta = 0;
+    let bestDiff = Infinity;
+    for (const opt of candidates) {
+        const delta = estimateBsDelta(chainSpot, opt.strike, tYears, type);
+        const diff = Math.abs(Math.abs(delta) - absTarget);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestOpt = opt;
+            bestDelta = +delta.toFixed(3);
+        }
+    }
+
+    return {
+        ok: true,
+        contract: {
+            token: bestOpt.token,
+            symbol: bestOpt.symbol,
+            strike: bestOpt.strike,
+            lotSize: bestOpt.lotSize || 1,
+            exchange: bestOpt.exchange,
+            exchangeType: bestOpt.exchangeType,
+            expiry: bestOpt.expiry,
+            optionType: type,
+            delta: bestDelta,
+            moneyness: classifyStrikeMoneyness(bestOpt.strike, atmStrike, type),
+            atmStrike
+        }
+    };
+}
+
+/**
+ * Resolves an exact strike price contract for an underlying, expiry, and CE/PE optionType.
+ */
+export function resolveOptionContractByStrike({
+    instrumentService,
+    underlying,
+    expiry,
+    optionType,
+    strikePrice,
+    spotPrice = 0
+}) {
+    if (!instrumentService) {
+        return { ok: false, error: 'Instrument service unavailable.' };
+    }
+    const type = String(optionType || '').trim().toUpperCase();
+    if (type !== 'CE' && type !== 'PE') {
+        return { ok: false, error: `Invalid optionType "${optionType}". Must be CE or PE.` };
+    }
+    const target = Number(strikePrice);
+    if (!Number.isFinite(target) || target <= 0) {
+        return { ok: false, error: 'Strike price must be a positive number.' };
+    }
+
+    const rawOptions = instrumentService.getOptionsByUnderlyingAndExpiry(underlying, expiry) || [];
+    const candidates = rawOptions.filter((opt) => Number.isFinite(opt.strike) && opt.strike > 0 && opt.symbol.endsWith(type));
+    if (candidates.length === 0) {
+        return { ok: false, error: `No option contracts found for ${underlying} expiry ${expiry}.` };
+    }
+
+    let bestOpt = candidates.find((opt) => Math.abs(opt.strike - target) < 1e-6);
+    if (!bestOpt) {
+        bestOpt = candidates.reduce((best, opt) => (
+            Math.abs(opt.strike - target) < Math.abs(best.strike - target) ? opt : best
+        ), candidates[0]);
+    }
+    const sortedStrikes = Array.from(new Set(candidates.map((c) => c.strike))).sort((a, b) => a - b);
+    const atmStrike = spotPrice > 0 ? (findAtmStrike(sortedStrikes, spotPrice)?.atmStrike || bestOpt.strike) : bestOpt.strike;
+
+    return {
+        ok: true,
+        contract: {
+            token: bestOpt.token,
+            symbol: bestOpt.symbol,
+            strike: bestOpt.strike,
+            lotSize: bestOpt.lotSize || 1,
+            exchange: bestOpt.exchange,
+            exchangeType: bestOpt.exchangeType,
+            expiry: bestOpt.expiry,
+            optionType: type,
+            moneyness: classifyStrikeMoneyness(bestOpt.strike, atmStrike, type),
+            atmStrike
         }
     };
 }

@@ -858,8 +858,20 @@ export async function registerApiRoutes(app, deps) {
             id: z.string().optional(), enabled: z.boolean().optional(),
             accountId: z.string().nullable().optional(),
             lots: z.number().int().min(1).optional(),
+            signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
+            chartType: z.enum(['candle', 'bar', 'heikin', 'line', 'area', 'baseline', 'histogram', 'mountain', 'step']).optional(),
             symboltoken: z.string().optional(), exchange: z.string().optional(), tradingsymbol: z.string().optional(),
-            timeframe: z.enum(['ONE_MINUTE', 'FIVE_MINUTE', 'FIFTEEN_MINUTE']).optional(),
+            timeframe: z.enum(['ONE_MINUTE', 'TWO_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'THIRTY_MINUTE', 'ONE_HOUR']).optional(),
+            strikeSelection: z.object({
+                enabled: z.boolean().optional(),
+                underlying: z.string().optional(),
+                expiry: z.string().optional(),
+                optionType: z.enum(['CE', 'PE']).optional(),
+                mode: z.enum(['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE']).optional(),
+                moneyness: z.string().optional(),
+                targetDelta: z.number().optional(),
+                strikePrice: z.number().optional()
+            }).optional(),
             schedule: z.object({ startTime: z.string().optional(), noNewEntryAfter: z.string().optional(), squareOffTime: z.string().optional() }).optional(),
             entryTrigger: z.object({ mode: z.enum(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'INDICATOR']).optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional(),
             exitTrigger: z.object({ mode: z.enum(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'INDICATOR']).optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional()
@@ -870,6 +882,31 @@ export async function registerApiRoutes(app, deps) {
         } catch (error) {
             return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
+    });
+
+    app.post('/api/algo/resolve-strike', async (request, reply) => {
+        const body = z.object({
+            underlying: z.string().default('NIFTY'),
+            expiry: z.string().optional(),
+            optionType: z.enum(['CE', 'PE']).default('CE'),
+            mode: z.enum(['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE']).default('ATM_OFFSET'),
+            moneyness: z.string().optional(),
+            targetDelta: z.number().optional(),
+            strikePrice: z.number().optional()
+        }).parse(request.body);
+        if (!deps.signalManager?.resolveStrikeForRule) {
+            return reply.status(503).send({ ok: false, error: 'Algo strike resolver unavailable' });
+        }
+        const resolved = await deps.signalManager.resolveStrikeForRule({
+            strikeSelection: {
+                enabled: true,
+                ...body
+            }
+        });
+        if (!resolved?.ok) {
+            return reply.status(400).send({ ok: false, error: resolved?.error || 'Could not resolve strike' });
+        }
+        return { ok: true, contract: resolved.contract };
     });
 
     app.delete('/api/algo/rules/:id', async (request) => {

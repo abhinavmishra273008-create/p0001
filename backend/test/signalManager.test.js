@@ -345,4 +345,175 @@ describe('CentralSignalManager', () => {
             rmSync(dir, { recursive: true, force: true });
         }
     });
+
+    it('resolves ITM1-5 / OTM1-5 and Delta strikes for CE & PE and executes on Spot candle', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-strike-'));
+        try {
+            const paperBroker = new PaperBroker(500000);
+            const primaryRouter = new BrokerRouter({ paperBroker });
+            const strikes = [24300, 24350, 24400, 24450, 24500, 24550, 24600, 24650, 24700, 24750, 24800];
+            const options = strikes.flatMap((strike) => ([
+                { symbol: `NIFTY26DEC${strike}CE`, token: `CE${strike}`, exchange: 'NFO', expiry: '26DEC2026', strike, lotSize: 75 },
+                { symbol: `NIFTY26DEC${strike}PE`, token: `PE${strike}`, exchange: 'NFO', expiry: '26DEC2026', strike, lotSize: 75 }
+            ]));
+            const spotInst = { symbol: 'Nifty 50', token: '99926000', exchange: 'NSE', lotSize: 1 };
+            const instrumentService = {
+                getBySymbol: (sym) => sym === 'Nifty 50' ? spotInst : options.find((o) => o.symbol === sym) || null,
+                getByExchangeToken: (ex, tok) => tok === '99926000' ? spotInst : options.find((o) => o.token === tok) || null,
+                getSpotInstrument: () => spotInst,
+                getExpiries: () => ['26DEC2026'],
+                getOptionsByUnderlyingAndExpiry: () => options
+            };
+            const optionChainService = {
+                getOptionChain: async () => ({
+                    spotPrice: 24550,
+                    atmStrike: 24550,
+                    rows: [
+                        { strikePrice: 24450, ce: { symbol: 'NIFTY26DEC24450CE', token: 'CE24450', delta: 0.72, lotSize: 75 }, pe: { symbol: 'NIFTY26DEC24450PE', token: 'PE24450', delta: -0.28, lotSize: 75 } },
+                        { strikePrice: 24550, ce: { symbol: 'NIFTY26DEC24550CE', token: 'CE24550', delta: 0.51, lotSize: 75 }, pe: { symbol: 'NIFTY26DEC24550PE', token: 'PE24550', delta: -0.49, lotSize: 75 } },
+                        { strikePrice: 24700, ce: { symbol: 'NIFTY26DEC24700CE', token: 'CE24700', delta: 0.29, lotSize: 75 }, pe: { symbol: 'NIFTY26DEC24700PE', token: 'PE24700', delta: -0.71, lotSize: 75 } }
+                    ]
+                })
+            };
+            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const manager = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService,
+                optionChainService,
+                getLatestTicks: () => ({
+                    'Nifty 50': { tick: { ltp: 24550 } },
+                    NIFTY26DEC24400CE: { tick: { ltp: 210 } },
+                    NIFTY26DEC24700CE: { tick: { ltp: 85 } }
+                }),
+                ruleStore
+            });
+            await manager.init();
+
+            // ITM3 Call from ATM 24550 -> 24550 - 3*50 = 24400CE
+            const itm3Ce = await manager.resolveStrikeForRule({
+                strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'CE', mode: 'ATM_OFFSET', moneyness: 'ITM3' }
+            });
+            expect(itm3Ce.ok).toBe(true);
+            expect(itm3Ce.contract.symbol).toBe('NIFTY26DEC24400CE');
+
+            // OTM3 Put from ATM 24550 -> 24550 - 3*50 = 24400PE
+            const otm3Pe = await manager.resolveStrikeForRule({
+                strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'PE', mode: 'ATM_OFFSET', moneyness: 'OTM3' }
+            });
+            expect(otm3Pe.ok).toBe(true);
+            expect(otm3Pe.contract.symbol).toBe('NIFTY26DEC24400PE');
+
+            // Delta 0.30 for CE -> 24700CE (delta 0.29); Delta 0.30 for PE -> 24450PE (delta -0.28)
+            const deltaCe = await manager.resolveStrikeForRule({
+                strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'CE', mode: 'DELTA', targetDelta: 0.3 }
+            });
+            expect(deltaCe.ok).toBe(true);
+            expect(deltaCe.contract.symbol).toBe('NIFTY26DEC24700CE');
+
+            const deltaPe = await manager.resolveStrikeForRule({
+                strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'PE', mode: 'DELTA', targetDelta: 0.3 }
+            });
+            expect(deltaPe.ok).toBe(true);
+            expect(deltaPe.contract.symbol).toBe('NIFTY26DEC24450PE');
+
+            // Spot 5-minute green candle triggers BUY on Delta-resolved CE option, then red candle exits that CE option
+            await manager.saveRule({
+                id: 'spot-delta-rule',
+                enabled: true,
+                lots: 1,
+                signalSource: 'SPOT',
+                timeframe: 'FIVE_MINUTE',
+                strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'CE', mode: 'DELTA', targetDelta: 0.3 },
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
+                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE', tickBufferPoints: 0 },
+                exitTrigger: { mode: 'CANDLE_RED_CLOSE', tickBufferPoints: 0 }
+            });
+
+            await manager.processCandleEvent({
+                type: 'candle:final', symbol: 'Nifty 50', interval: 'FIVE_MINUTE',
+                now: createIstTimestamp('10:15'), candle: { time: 900, open: 24530, close: 24555 }
+            });
+            expect(paperBroker.orders).toHaveLength(1);
+            expect(paperBroker.orders[0].tradingsymbol).toBe('NIFTY26DEC24700CE');
+            expect(paperBroker.orders[0].transactiontype).toBe('BUY');
+
+            await manager.processCandleEvent({
+                type: 'candle:final', symbol: 'Nifty 50', interval: 'FIVE_MINUTE',
+                now: createIstTimestamp('10:20'), candle: { time: 1200, open: 24555, close: 24540 }
+            });
+            expect(paperBroker.orders).toHaveLength(2);
+            expect(paperBroker.orders[0].tradingsymbol).toBe('NIFTY26DEC24700CE');
+            expect(paperBroker.orders[0].transactiontype).toBe('SELL');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('supports Heikin Ashi, OHLC, and Line chart types in algo automation rules', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-charttype-'));
+        try {
+            const paperBroker = new PaperBroker(100000);
+            const primaryRouter = new BrokerRouter({ paperBroker });
+            const inst = { symbol: 'SBIN-EQ', token: '3045', exchange: 'NSE', lotSize: 1 };
+            const instrumentService = {
+                getBySymbol: () => inst,
+                getByExchangeToken: () => inst
+            };
+            const history = [
+                // Prior strong bearish bar -> HA open stays high (~105)
+                { time: 60, open: 110, high: 112, low: 98, close: 100 }
+            ];
+            const candleAggregator = { getHistory: () => history };
+            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const manager = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService,
+                getLatestTicks: () => ({ 'SBIN-EQ': { tick: { ltp: 102 } } }),
+                ruleStore,
+                candleAggregator
+            });
+            await manager.init();
+
+            // Heikin Ashi rule: raw bar is slightly green (open 99 -> close 102), but HA close is 100.75 < HA open 105 -> must NOT enter!
+            await manager.saveRule({
+                id: 'ha-rule',
+                enabled: true,
+                chartType: 'heikin',
+                tradingsymbol: 'SBIN-EQ',
+                timeframe: 'ONE_MINUTE',
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
+                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE', tickBufferPoints: 0 },
+                exitTrigger: { mode: 'CANDLE_RED_CLOSE', tickBufferPoints: 0 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:final', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
+                now: createIstTimestamp('10:00'),
+                candle: { time: 120, open: 99, high: 103, low: 99, close: 102 }
+            });
+            expect(paperBroker.orders).toHaveLength(0);
+
+            // Switch to Line chart: close 102 > previous close 100 -> bullish, enters BUY!
+            await manager.saveRule({
+                id: 'ha-rule',
+                enabled: true,
+                chartType: 'line',
+                tradingsymbol: 'SBIN-EQ',
+                timeframe: 'ONE_MINUTE',
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
+                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE', tickBufferPoints: 0 },
+                exitTrigger: { mode: 'CANDLE_RED_CLOSE', tickBufferPoints: 0 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:final', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
+                now: createIstTimestamp('10:01'),
+                candle: { time: 120, open: 103, high: 103, low: 101, close: 102 }
+            });
+            expect(paperBroker.orders).toHaveLength(1);
+            expect(paperBroker.orders[0].transactiontype).toBe('BUY');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });

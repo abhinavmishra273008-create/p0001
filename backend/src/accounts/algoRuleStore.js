@@ -5,10 +5,22 @@ export const DEFAULT_ALGO_RULE = {
     id: 'default',
     enabled: false,
     lots: 1,
+    signalSource: 'CONTRACT',
+    chartType: 'candle',
     symboltoken: '',
     exchange: 'NSE',
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
+    strikeSelection: {
+        enabled: false,
+        underlying: 'NIFTY',
+        expiry: '',
+        optionType: 'CE',
+        mode: 'ATM_OFFSET',
+        moneyness: 'ATM',
+        targetDelta: 0.5,
+        strikePrice: 0
+    },
     schedule: {
         startTime: '09:20',
         noNewEntryAfter: '14:45',
@@ -26,6 +38,29 @@ export const DEFAULT_ALGO_RULE = {
     }
 };
 
+const ALLOWED_TIMEFRAMES = [
+    'ONE_MINUTE',
+    'TWO_MINUTE',
+    'THREE_MINUTE',
+    'FIVE_MINUTE',
+    'TEN_MINUTE',
+    'FIFTEEN_MINUTE',
+    'THIRTY_MINUTE',
+    'ONE_HOUR'
+];
+
+const ALLOWED_CHART_TYPES = [
+    'candle',
+    'bar',
+    'heikin',
+    'line',
+    'area',
+    'baseline',
+    'histogram',
+    'mountain',
+    'step'
+];
+
 export class AlgoRuleStore {
     constructor(filePath = path.join(process.cwd(), '.cache', 'algo-rules.json')) {
         this.filePath = filePath;
@@ -38,6 +73,7 @@ export class AlgoRuleStore {
         const normalized = {
             ...DEFAULT_ALGO_RULE,
             ...rule,
+            strikeSelection: { ...DEFAULT_ALGO_RULE.strikeSelection, ...(rule.strikeSelection || {}) },
             schedule: { ...DEFAULT_ALGO_RULE.schedule, ...(rule.schedule || {}) },
             entryTrigger: { ...DEFAULT_ALGO_RULE.entryTrigger, ...(rule.entryTrigger || {}) },
             exitTrigger: { ...DEFAULT_ALGO_RULE.exitTrigger, ...(rule.exitTrigger || {}) }
@@ -45,13 +81,32 @@ export class AlgoRuleStore {
         normalized.id = String(normalized.id || 'default');
         normalized.enabled = Boolean(normalized.enabled);
         normalized.lots = Math.max(1, Math.floor(Number(normalized.lots) || 1));
+        normalized.signalSource = normalized.signalSource === 'SPOT' ? 'SPOT' : 'CONTRACT';
+        normalized.chartType = ALLOWED_CHART_TYPES.includes(String(normalized.chartType || '').toLowerCase())
+            ? String(normalized.chartType).toLowerCase()
+            : 'candle';
         normalized.accountId = normalized.accountId ? String(normalized.accountId).trim() : null;
         normalized.symboltoken = String(normalized.symboltoken || '').trim();
         normalized.exchange = String(normalized.exchange || 'NSE').toUpperCase();
         normalized.tradingsymbol = String(normalized.tradingsymbol || '').trim().toUpperCase();
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
         normalized.exitTrigger.tickBufferPoints = Math.max(0, Number(normalized.exitTrigger.tickBufferPoints) || 0);
-        if (!['ONE_MINUTE', 'FIVE_MINUTE', 'FIFTEEN_MINUTE'].includes(normalized.timeframe)) {
+
+        const sel = normalized.strikeSelection;
+        sel.enabled = Boolean(sel.enabled);
+        sel.underlying = String(sel.underlying || 'NIFTY').trim().toUpperCase();
+        sel.expiry = String(sel.expiry || '').trim().toUpperCase();
+        sel.optionType = String(sel.optionType || 'CE').trim().toUpperCase() === 'PE' ? 'PE' : 'CE';
+        if (!['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE'].includes(sel.mode)) sel.mode = 'ATM_OFFSET';
+        const moneyness = String(sel.moneyness || 'ATM').trim().toUpperCase().replace(/\s+/g, '');
+        sel.moneyness = /^(ITM[1-9]\d*|OTM[1-9]\d*|ATM)$/.test(moneyness) ? moneyness : 'ATM';
+        const parsedDelta = Math.abs(Number(sel.targetDelta));
+        sel.targetDelta = Number.isFinite(parsedDelta) && parsedDelta > 0
+            ? Math.min(0.99, Math.max(0.01, parsedDelta))
+            : 0.5;
+        sel.strikePrice = Math.max(0, Number(sel.strikePrice) || 0);
+
+        if (!ALLOWED_TIMEFRAMES.includes(normalized.timeframe)) {
             normalized.timeframe = 'ONE_MINUTE';
         }
         return normalized;
