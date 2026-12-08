@@ -165,6 +165,8 @@ const wsClients = new Set();
 // Map of WebSocket client -> Set of "SYMBOL:INTERVAL" subscription keys
 const clientChartSubscriptions = new Map();
 const chartRetryTimers = new Map();
+const CHART_MAX_RETRIES = 30;
+const CHART_RETRY_MAX_MS = 60_000;
 const chartBroadcastAt = new Map();
 const dashboardAuth = { record: null };
 
@@ -273,8 +275,11 @@ function publishChart(socket, symbolRef, interval, canonical, { allowBroker = tr
             });
         }
 
-        if (allowBroker && result?.rateLimited && retryCount < 2) {
-            const delayMs = Math.max(2_000, Number(result.retryAfterMs || 30_000)) + 500;
+        // Keep healing the chart while the client still watches it: the old code
+        // gave up after two tries and left CE/PE charts blank after a 403 burst.
+        if (allowBroker && (result?.rateLimited || result?.retryable) && retryCount < CHART_MAX_RETRIES) {
+            const backoff = Math.min(CHART_RETRY_MAX_MS, 3_000 * (2 ** Math.min(retryCount, 5)));
+            const delayMs = Math.min(CHART_RETRY_MAX_MS, Math.max(backoff, Number(result.retryAfterMs || 0))) + Math.floor(Math.random() * 750);
             let map = chartRetryTimers.get(socket);
             if (!map) {
                 map = new Map();

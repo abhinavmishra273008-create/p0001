@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { logError, logInfo, logWarn } from '../logger.js';
-import { brokerCall } from '../broker/angelRateGate.js';
+import { brokerCall, BROKER_PRIORITY, isBrokerRateLimit } from '../broker/angelRateGate.js';
 import { angelHeaders } from '../broker/angelHttp.js';
 
 const HISTORY_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../.cache/candle-history');
@@ -92,6 +92,38 @@ export function mergeCandles(...groups) {
 }
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+const PROCESS_STARTED_AT = Date.now();
+const FETCH_TIMEOUT_MS = 15_000;
+const FAILED_CHUNK_RETRY_MS = 2 * 60_000;
+const TODAY_REFRESH_THROTTLE_MS = 2 * 60_000;
+const COOLDOWN_BASE_MS = 5_000;
+const COOLDOWN_MAX_MS = 60_000;
+const INTERVAL_SECONDS = {
+    ONE_MINUTE: 60,
+    TWO_MINUTE: 120,
+    THREE_MINUTE: 180,
+    FIVE_MINUTE: 300,
+    TEN_MINUTE: 600,
+    FIFTEEN_MINUTE: 900,
+    THIRTY_MINUTE: 1800,
+    ONE_HOUR: 3600,
+    ONE_DAY: 86400
+};
+
+/** True while the exchange session for this segment is open (IST, Mon-Fri). */
+export function isMarketOpen(exchange = 'NSE', now = new Date()) {
+    const ist = new Date(now.getTime() + IST_OFFSET_MS);
+    const day = ist.getUTCDay();
+    if (day === 0 || day === 6) return false;
+    const minutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+    const ex = String(exchange || '').toUpperCase();
+    if (ex === 'MCX' || ex === 'NCDEX') return minutes >= 9 * 60 && minutes <= 23 * 60 + 55;
+    return minutes >= 9 * 60 + 15 && minutes <= 15 * 60 + 30;
+}
+
+function isNoDataError(message) {
+    return /no data/i.test(String(message || ''));
+}
 
 export function istMidnightMs(date = new Date()) {
     const map = istParts(date);
@@ -128,8 +160,13 @@ export function pendingHistoryChunks(interval, cache, now = new Date()) {
     if (cache?.complete === true && cache.brokerDay === today) return [];
     if (cache?.brokerDay === today && cache?.complete !== false && !Array.isArray(cache?.fetchedDays)) return [];
     const fetched = new Set(cache?.fetchedDays || []);
+    const failedAt = cache?.brokerDay === today ? (cache?.failedAt || {}) : {};
     const failed = cache?.brokerDay === today ? new Set(cache?.failedDays || []) : new Set();
-    return historyChunks(interval, now).filter((chunk) => !fetched.has(chunk.id) && !failed.has(chunk.id));
+    // A transient broker failure is retried after FAILED_CHUNK_RETRY_MS instead of
+    // leaving a permanent hole in the chart for the rest of the day.
+    const stillFailed = (id) => failed.has(id)
+        && now.getTime() - Number(failedAt[id] || now.getTime()) < FAILED_CHUNK_RETRY_MS;
+    return historyChunks(interval, now).filter((chunk) => !fetched.has(chunk.id) && !stillFailed(chunk.id));
 }
 
 export function shouldFetchBroker(cache, today, interval = 'ONE_MINUTE', now = new Date()) {
@@ -147,6 +184,8 @@ export class HistoricalCandleService {
     writes = new Map();
     symbolIndex = new Map();
     rateLimitedUntil = 0;
+    rateLimitStrikes = 0;
+    todayRefreshAt = new Map();
 
     constructor(sessionManager, candleAggregator = null) {
         this.sessionManager = sessionManager;
@@ -173,11 +212,23 @@ export class HistoricalCandleService {
         if (symbol && exchange && symboltoken) {
             this.remember(symbol, normalizedInterval, { exchange, token: symboltoken });
         }
+
+        // 2m bars are built from the 1m history: one broker call serves both timeframes.
+        if (normalizedInterval === 'TWO_MINUTE' && exchange && symboltoken) {
+            const oneMin = await this.getCandles({ exchange, symboltoken, interval: 'ONE_MINUTE', symbol, allowBroker });
+            const candles = mergeCandles(
+                aggregateCandles(oneMin.candles || [], 'TWO_MINUTE'),
+                this.withLive(symbol, 'TWO_MINUTE', [])
+            );
+            return { ...oneMin, ok: candles.length > 0, candles };
+        }
+
         const key = exchange && symboltoken ? this.cacheKey(exchange, symboltoken, normalizedInterval) : '';
         const cached = key ? await this.readCache(key) : null;
         const merged = this.withLive(symbol, normalizedInterval, cached?.candles || []);
         const today = istDay();
-        const canUseCache = cached && !shouldFetchBroker(cached, today, normalizedInterval);
+        const refreshToday = key && cached && this.needsTodayRefresh(key, cached, merged, exchange, normalizedInterval, today);
+        const canUseCache = cached && !refreshToday && !shouldFetchBroker(cached, today, normalizedInterval);
 
         const cooldownRemaining = Math.max(0, this.rateLimitedUntil - Date.now());
         if (!allowBroker || !exchange || !symboltoken || canUseCache || cooldownRemaining > 0) {
@@ -193,28 +244,42 @@ export class HistoricalCandleService {
             return this.cachedResult(merged, canUseCache, allowBroker && !canUseCache ? cooldownRemaining : 0);
         }
 
-        // For TWO_MINUTE, reuse fresh ONE_MINUTE cache directly without burning an extra broker call
-        if (normalizedInterval === 'TWO_MINUTE') {
-            const oneMinKey = this.cacheKey(exchange, symboltoken, 'ONE_MINUTE');
-            const oneMin = await this.readCache(oneMinKey);
-            if (oneMin && !shouldFetchBroker(oneMin, today, 'ONE_MINUTE')) {
-                const aggregated = aggregateCandles(this.withLive(symbol, 'ONE_MINUTE', oneMin.candles), 'TWO_MINUTE');
-                if (aggregated.length > 0) {
-                    return this.cachedResult(aggregated, true);
-                }
-            }
-        }
-
         const pending = this.inflight.get(key);
         if (pending) return pending;
 
-        const request = this.fetchOnce(key, exchange, symboltoken, normalizedInterval, symbol, merged);
+        if (refreshToday) this.todayRefreshAt.set(key, Date.now());
+        const request = this.fetchOnce(key, exchange, symboltoken, normalizedInterval, symbol, merged, { refreshToday });
         this.inflight.set(key, request);
         try {
             return await request;
         } finally {
             this.inflight.delete(key);
         }
+    }
+
+    /**
+     * Today's chunk is normally fetched once. Refetch it (throttled) when the
+     * chart would otherwise show a hole: the cache was written by a previous
+     * process (restart mid-session), or the newest bar is far behind the clock
+     * while the market is open (feed outage).
+     */
+    needsTodayRefresh(key, cached, merged, exchange, interval, today, now = Date.now()) {
+        if (interval === 'ONE_DAY') return false;
+        if (cached?.brokerDay !== today) return false;
+        if (!isMarketOpen(exchange, new Date(now))) return false;
+        if (now - (this.todayRefreshAt.get(key) || 0) < TODAY_REFRESH_THROTTLE_MS) return false;
+        const fetchedAt = Number(cached.brokerFetchedAt || cached.savedAt || 0);
+        if (fetchedAt < PROCESS_STARTED_AT) return true;
+        const span = INTERVAL_SECONDS[interval] || 60;
+        const newest = merged.length ? merged[merged.length - 1].time * 1000 : 0;
+        return now - newest > (span * 3 + 120) * 1000;
+    }
+
+    noteRateLimit() {
+        this.rateLimitStrikes += 1;
+        const delay = Math.min(COOLDOWN_MAX_MS, COOLDOWN_BASE_MS * (2 ** (this.rateLimitStrikes - 1)));
+        this.rateLimitedUntil = Math.max(this.rateLimitedUntil, Date.now() + delay);
+        return delay;
     }
 
     async appendLiveCandle(symbol, interval, candle) {
@@ -245,15 +310,21 @@ export class HistoricalCandleService {
         await next;
     }
 
-    async fetchOnce(key, exchange, symboltoken, interval, symbol, fallback) {
+    async fetchOnce(key, exchange, symboltoken, interval, symbol, fallback, { refreshToday = false } = {}) {
         const today = istDay();
         try {
             await this.sessionManager.getValidSession();
             const sdk = this.sessionManager.getSdk();
             const existing = this.memory.get(key) || await this.readCache(key);
-            const pending = pendingHistoryChunks(interval, existing || {}, new Date());
             const fetchedDays = new Set(existing?.fetchedDays || []);
+            if (refreshToday) {
+                const todayChunk = historyChunks(interval, new Date())[0];
+                if (todayChunk) fetchedDays.delete(todayChunk.id);
+            }
+            const pending = pendingHistoryChunks(interval, { ...(existing || {}), fetchedDays: [...fetchedDays], complete: false }, new Date());
             const failedDays = new Set(existing?.brokerDay === today ? (existing?.failedDays || []) : []);
+            const failedAt = { ...(existing?.brokerDay === today ? (existing?.failedAt || {}) : {}) };
+            let brokerSucceeded = false;
             let candles = mergeCandles(existing?.candles || [], fallback);
             let lastError = null;
             let rateLimited = false;
@@ -279,21 +350,34 @@ export class HistoricalCandleService {
                         todate: chunk.todate
                     }), {
                         retryable: true,
+                        priority: BROKER_PRIORITY.chart,
                         dedupeKey: `candle:${key}:${chunk.id}`
                     });
                     candles = mergeCandles(candles, this.normalizeBrokerCandles(response?.data, interval));
                     fetchedDays.add(chunk.id);
                     failedDays.delete(chunk.id);
+                    delete failedAt[chunk.id];
+                    brokerSucceeded = true;
+                    this.rateLimitStrikes = 0;
                 } catch (error) {
                     lastError = error instanceof Error ? error.message : 'Historical request failed';
-                    const limited = Boolean(error?.rateLimited) || error?.status === 403 || error?.status === 429 || /exceeding access rate|rate limit|access denied/i.test(lastError);
-                    if (limited) {
-                        this.rateLimitedUntil = Date.now() + 30_000;
+                    if (isNoDataError(lastError)) {
+                        // Holiday / not-yet-traded contract: a valid empty answer, not a failure.
+                        fetchedDays.add(chunk.id);
+                        failedDays.delete(chunk.id);
+                        delete failedAt[chunk.id];
+                        brokerSucceeded = true;
+                        lastError = null;
+                        continue;
+                    }
+                    if (isBrokerRateLimit(error)) {
+                        const delay = this.noteRateLimit();
                         rateLimited = true;
-                        logWarn('Angel One historical candle rate-limit cooldown active (30s); serving cached/WebSocket candles and auto-retrying', {
+                        logWarn('Angel One historical candle rate-limit; serving cached/WebSocket candles and auto-retrying', {
                             symbol,
                             interval,
                             day: chunk.id,
+                            cooldownMs: delay,
                             status: error?.status || 403
                         });
                         break;
@@ -306,6 +390,7 @@ export class HistoricalCandleService {
                         error: lastError
                     });
                     failedDays.add(chunk.id);
+                    failedAt[chunk.id] = Date.now();
                     continue;
                 }
             }
@@ -316,15 +401,18 @@ export class HistoricalCandleService {
                 interval,
                 symbol,
                 brokerDay: fetchedDays.size > 0 ? today : (existing?.brokerDay || null),
-                complete: !rateLimited && fetchedDays.size > 0 && pendingHistoryChunks(interval, {
+                complete: !rateLimited && failedDays.size === 0 && fetchedDays.size > 0 && pendingHistoryChunks(interval, {
                     brokerDay: today,
                     complete: false,
                     fetchedDays: [...fetchedDays],
                     failedDays: [...failedDays],
+                    failedAt,
                     candles
                 }).length === 0,
                 fetchedDays: [...fetchedDays],
                 failedDays: [...failedDays],
+                failedAt,
+                brokerFetchedAt: brokerSucceeded ? Date.now() : (existing?.brokerFetchedAt || 0),
                 savedAt: Date.now(),
                 candles
             };
@@ -334,12 +422,15 @@ export class HistoricalCandleService {
                     this.candleAggregator.reconcileWithBroker(symbol, interval, candles);
                     this.candleAggregator.seedFromHistory(symbol, interval, candles);
                 }
-                if (fetchedDays.size > 0) {
+                if (brokerSucceeded) {
                     return {
                         ok: true,
                         fromCache: false,
                         source: 'broker-once',
                         stale: !record.complete,
+                        rateLimited,
+                        retryable: rateLimited || failedDays.size > 0,
+                        retryAfterMs: rateLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : FAILED_CHUNK_RETRY_MS,
                         message: record.complete
                             ? null
                             : 'Jo history mili woh chart par hai. Live candle WebSocket se update ho rahi hai.',
@@ -351,27 +442,30 @@ export class HistoricalCandleService {
             if (!rateLimited) {
                 logError('Failed to fetch historical candles from broker', { symbol, interval, error: lastError || 'Historical request failed' });
             }
+            const merged = mergeCandles(candles, fallback);
             return {
-                ok: fallback.length > 0,
+                ok: merged.length > 0,
                 fromCache: true,
                 source: 'cache',
                 stale: true,
                 rateLimited,
-                retryAfterMs: rateLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 0,
+                retryable: rateLimited || Boolean(lastError),
+                retryAfterMs: rateLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 10_000,
                 error: lastError,
-                message: fallback.length > 0
+                message: merged.length > 0
                     ? 'Broker history nahi aayi. Saved candles dikha rahe hain. Live update WebSocket se aayega.'
                     : 'Historical candles nahi mili. Live ticks se candle banegi.',
-                candles: fallback
+                candles: this.withLive(symbol, interval, merged)
             };
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Historical request failed';
-            const isLimited = Boolean(error?.rateLimited) || error?.status === 403 || error?.status === 429 || /exceeding access rate|rate limit|access denied/i.test(message);
+            const isLimited = isBrokerRateLimit(error);
             if (isLimited) {
-                this.rateLimitedUntil = Date.now() + 30_000;
-                logWarn('Angel One historical candle cooldown active (30s); falling back to cached/WebSocket candles', {
+                const delay = this.noteRateLimit();
+                logWarn('Angel One historical candle cooldown active; falling back to cached/WebSocket candles', {
                     symbol,
                     interval,
+                    cooldownMs: delay,
                     status: error?.status || 403
                 });
             } else {
@@ -383,7 +477,8 @@ export class HistoricalCandleService {
                 source: 'cache',
                 stale: true,
                 rateLimited: isLimited,
-                retryAfterMs: isLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 0,
+                retryable: true,
+                retryAfterMs: isLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 10_000,
                 error: message,
                 message: fallback.length > 0
                     ? 'Broker history nahi aayi. Saved candles dikha rahe hain. Live update WebSocket se aayega.'
@@ -494,10 +589,13 @@ async function fetchAngelCandles(sdk, params) {
     if (!token) throw new Error('SmartAPI session missing');
     const root = String(sdk?.root || 'https://apiconnect.angelone.in').replace(/\/+$/, '');
     const url = `${root}/rest/secure/angelbroking/historical/v1/getCandleData` || ANGEL_CANDLE_URL;
+    // Without a timeout a hung socket would pin the in-flight promise for this
+    // chart forever, and every later request for it would wait on that promise.
     const response = await fetch(url, {
         method: 'POST',
         headers: await angelHeaders(token),
-        body: JSON.stringify(params)
+        body: JSON.stringify(params),
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS)
     });
     const raw = await response.text();
     let body = {};
@@ -510,7 +608,8 @@ async function fetchAngelCandles(sdk, params) {
     if (!response.ok || body?.status === false) {
         const error = new Error(`HTTP ${response.status} ${detail}`.trim());
         error.status = response.status;
-        error.rateLimited = response.status === 403 || response.status === 429 || /rate|access denied/i.test(String(detail));
+        error.rateLimited = response.status === 403 || response.status === 429
+            || /exceeding access rate|rate limit|too many requests|access denied/i.test(String(detail));
         throw error;
     }
     return body;

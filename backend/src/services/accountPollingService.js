@@ -18,6 +18,8 @@ export class AccountPollingService extends EventEmitter {
     };
     timer = null;
     isPolling = false;
+    lastHoldingsAt = 0;
+    holdingsIntervalMs = 5 * 60_000;
     shouldPoll;
 
     constructor(sessionManager, shouldPoll = () => true) {
@@ -66,7 +68,13 @@ export class AccountPollingService extends EventEmitter {
             // getPosition and getHolding are documented at 1/sec, getRMS at 2/sec.
             // Excess calls return 403. Spacing is owned by angelRateGate, not by a local sleep.
             const positions = await brokerCall('getPosition', () => sdk.getPosition(), { retryable: true, dedupeKey: 'account:positions', cacheTtlMs: 5_000 }).catch(() => null);
-            const holdings = await brokerCall('getHolding', () => sdk.getHolding(), { retryable: true, dedupeKey: 'account:holdings', cacheTtlMs: 5_000 }).catch(() => null);
+            // Holdings (delivery stock) only change T+1, and Angel throttles getHolding
+            // hard: polling it every 30s was the main source of 403s in LIVE mode.
+            const holdingsDue = force || Date.now() - this.lastHoldingsAt >= this.holdingsIntervalMs;
+            const holdings = holdingsDue
+                ? await brokerCall('getHolding', () => sdk.getHolding(), { retryable: false, dedupeKey: 'account:holdings', cacheTtlMs: 60_000 }).catch(() => null)
+                : null;
+            if (holdingsDue && holdings && holdings.status !== false) this.lastHoldingsAt = Date.now();
             const rms = await brokerCall('getRMS', () => sdk.getRMS(), { retryable: true, dedupeKey: 'account:rms', cacheTtlMs: 5_000 }).catch(() => null);
 
             const posValue = positions && positions.status !== false ? positions : this.snapshot.positions;

@@ -12,6 +12,15 @@ const SECOND = 1_000;
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
+const GLOBAL_PAUSE_CAP_MS = 1_000;
+const MAX_BUCKET_PAUSE_MS = 120_000;
+
+/** Priorities for the shared queue: user-facing chart loads jump background polls. */
+export const BROKER_PRIORITY = {
+    background: 0,
+    interactive: 5,
+    chart: 10
+};
 
 export const BROKER_LIMITS = {
     login: { perSecond: 1, perMinute: 1, perHour: 8, perDay: 20 },
@@ -86,6 +95,8 @@ export class AngelRateGate {
         this.pumping = false;
         this.inflight = new Map();
         this.cache = new Map();
+        this.strikes = new Map();
+        this.seq = 0;
     }
 
     delayFor(bucket, now = this.now()) {
@@ -127,14 +138,31 @@ export class AngelRateGate {
     }
 
     pause(bucket, until) {
+        const now = this.now();
         const current = this.pausedUntil.get(bucket) || 0;
         this.pausedUntil.set(bucket, Math.max(current, until));
         if (bucket !== 'orderMutations') {
-            this.globalReadPausedUntil = Math.max(this.globalReadPausedUntil, until);
+            // Angel throttles per endpoint. A 403 on getHolding must not freeze
+            // chart history, so the shared read pause is capped at one second.
+            this.globalReadPausedUntil = Math.max(this.globalReadPausedUntil, Math.min(until, now + GLOBAL_PAUSE_CAP_MS));
         }
     }
 
-    schedule({ bucket, run, dedupeKey = null, cacheTtlMs = 0, retryable = false }) {
+    /** Escalating per-bucket backoff: repeated 403s on one endpoint back it off harder. */
+    penalize(bucket, error, attempt) {
+        const strikes = (this.strikes.get(bucket) || 0) + 1;
+        this.strikes.set(bucket, strikes);
+        const base = retryDelayMs(error, attempt);
+        const escalated = Math.min(MAX_BUCKET_PAUSE_MS, base * (2 ** Math.max(0, strikes - 1)));
+        this.pause(bucket, this.now() + escalated);
+        return Math.min(base, escalated);
+    }
+
+    bucketStrikes(bucket) {
+        return this.strikes.get(bucket) || 0;
+    }
+
+    schedule({ bucket, run, dedupeKey = null, cacheTtlMs = 0, retryable = false, priority = 0 }) {
         if (!bucket || typeof run !== 'function') {
             return Promise.reject(new Error('broker schedule requires bucket and run'));
         }
@@ -156,6 +184,8 @@ export class AngelRateGate {
             dedupeKey,
             cacheTtlMs,
             retryable,
+            priority: Number(priority) || 0,
+            seq: this.seq += 1,
             attempt: 0,
             notBefore: 0,
             ...settle
@@ -172,6 +202,8 @@ export class AngelRateGate {
         try {
             while (this.queue.length > 0) {
                 const now = this.now();
+                // Highest priority ready item first (chart history beats background
+                // polling), FIFO inside the same priority.
                 let readyIndex = -1;
                 let wait = 250;
                 for (let i = 0; i < this.queue.length; i += 1) {
@@ -180,8 +212,11 @@ export class AngelRateGate {
                     const bucketDelay = this.delayFor(item.bucket, now);
                     const delay = Math.max(notBeforeDelay, bucketDelay);
                     if (delay === 0) {
-                        readyIndex = i;
-                        break;
+                        const best = readyIndex === -1 ? null : this.queue[readyIndex];
+                        if (!best || item.priority > best.priority || (item.priority === best.priority && item.seq < best.seq)) {
+                            readyIndex = i;
+                        }
+                        continue;
                     }
                     wait = Math.min(wait, delay);
                 }
@@ -209,14 +244,14 @@ export class AngelRateGate {
                 err.payload = value;
                 throw err;
             }
+            this.strikes.delete(item.bucket);
             if (item.dedupeKey && item.cacheTtlMs > 0) {
                 this.cache.set(item.dedupeKey, { at: this.now(), ttl: item.cacheTtlMs, value });
             }
             item.resolve(value);
         } catch (error) {
             if (isBrokerRateLimit(error)) {
-                const delay = retryDelayMs(error, item.attempt + 1);
-                this.pause(item.bucket, this.now() + delay);
+                const delay = this.penalize(item.bucket, error, item.attempt + 1);
                 if (item.retryable && item.attempt < 2) {
                     item.attempt += 1;
                     item.notBefore = this.now() + delay;
@@ -238,6 +273,7 @@ export function brokerCall(bucket, run, options = {}) {
         run,
         dedupeKey: options.dedupeKey || null,
         cacheTtlMs: options.cacheTtlMs || 0,
-        retryable: Boolean(options.retryable)
+        retryable: Boolean(options.retryable),
+        priority: options.priority || 0
     });
 }
