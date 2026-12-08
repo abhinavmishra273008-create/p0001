@@ -15,7 +15,7 @@ const DEFAULT_RULE = {
         enabled: false,
         underlying: 'NIFTY',
         expiry: '',
-        optionType: 'CE',
+        optionType: 'BOTH',
         mode: 'ATM_OFFSET',
         moneyness: 'ATM',
         targetDelta: 0.5,
@@ -84,7 +84,8 @@ function describeRule(item) {
         const strikePart = s.mode === 'DELTA'
             ? `Δ${s.targetDelta}`
             : (s.mode === 'EXACT_STRIKE' && s.strikePrice ? `${s.strikePrice}` : s.moneyness);
-        return `${s.underlying} ${s.optionType} (${strikePart})`;
+        const optLabel = s.optionType === 'BOTH' ? 'CE+PE' : s.optionType;
+        return `${s.underlying} ${optLabel} (${strikePart})`;
     }
     return item?.tradingsymbol || item?.id || 'Unconfigured Rule';
 }
@@ -106,7 +107,7 @@ const DEFAULT_RISK = {
 };
 
 export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
-    const [status, setStatus] = useState({ enabled: false, stopAll: false, ruleStates: {}, risk: null, rules: [] });
+    const [status, setStatus] = useState({ enabled: false, stopAll: false, ruleStates: {}, legContracts: {}, risk: null, rules: [] });
     const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
     const [riskForm, setRiskForm] = useState(DEFAULT_RISK);
     const [underlyings, setUnderlyings] = useState(FALLBACK_UNDERLYINGS);
@@ -114,6 +115,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
     const [expiries, setExpiries] = useState([]);
     const [suggestions, setSuggestions] = useState([]);
     const [resolvedStrike, setResolvedStrike] = useState(null);
+    const [resolvedContracts, setResolvedContracts] = useState(null);
     const [strikeError, setStrikeError] = useState('');
     const [resolvingStrike, setResolvingStrike] = useState(false);
     const [syncingMaster, setSyncingMaster] = useState(false);
@@ -193,10 +195,11 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
 
         const rulesList = Array.isArray(status.rules) ? status.rules : [];
         if (preset.mode === 'OPTION') {
+            const targetOptionType = preset.optionType || 'BOTH';
             const existing = rulesList.find((r) => (
                 r.strikeSelection?.enabled
                 && r.strikeSelection.underlying === preset.underlying
-                && r.strikeSelection.optionType === (preset.optionType || 'CE')
+                && r.strikeSelection.optionType === targetOptionType
             ));
             if (existing) {
                 applyStoredRule({
@@ -209,12 +212,12 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                         enabled: true,
                         underlying: preset.underlying,
                         expiry: preset.expiry || existing.strikeSelection.expiry || '',
-                        optionType: preset.optionType || 'CE',
+                        optionType: targetOptionType,
                         ...(preset.strikePrice ? { mode: 'EXACT_STRIKE', strikePrice: Number(preset.strikePrice) } : {})
                     }
                 });
             } else {
-                const useId = rulesList.length === 0 ? 'default' : makeRuleId(`${preset.underlying}-${preset.optionType || 'ce'}`);
+                const useId = rulesList.length === 0 ? 'default' : makeRuleId(`${preset.underlying}-${targetOptionType.toLowerCase()}`);
                 setRule({
                     ...DEFAULT_RULE,
                     id: useId,
@@ -227,7 +230,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                         enabled: true,
                         underlying: preset.underlying || 'NIFTY',
                         expiry: preset.expiry || '',
-                        optionType: preset.optionType || 'CE',
+                        optionType: targetOptionType,
                         mode: preset.strikePrice ? 'EXACT_STRIKE' : 'ATM_OFFSET',
                         strikePrice: Number(preset.strikePrice || 0),
                         moneyness: 'ATM'
@@ -301,6 +304,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
     const resolveStrikePreview = async (strikeSel = rule.strikeSelection) => {
         if (!strikeSel?.enabled) {
             setResolvedStrike(null);
+            setResolvedContracts(null);
             setStrikeError('');
             return;
         }
@@ -317,8 +321,10 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                 strikePrice: Number(strikeSel.strikePrice || 0)
             });
             setResolvedStrike(res?.contract || null);
+            setResolvedContracts(res?.contracts || null);
         } catch (err) {
             setResolvedStrike(null);
+            setResolvedContracts(null);
             setStrikeError(err instanceof Error ? err.message : 'Unable to resolve strike');
         } finally {
             setResolvingStrike(false);
@@ -328,6 +334,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
     useEffect(() => {
         if (!rule.strikeSelection?.enabled) {
             setResolvedStrike(null);
+            setResolvedContracts(null);
             setStrikeError('');
             return undefined;
         }
@@ -602,6 +609,9 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                         {savedRules.map((item) => {
                             const rState = status.ruleStates?.[item.id] || (item.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+                            const isDual = Boolean(item.strikeSelection?.enabled && item.strikeSelection.optionType === 'BOTH');
+                            const ceLegState = isDual ? (status.ruleStates?.[`${item.id}:CE`] || rState) : null;
+                            const peLegState = isDual ? (status.ruleStates?.[`${item.id}:PE`] || rState) : null;
                             const isSelected = item.id === rule.id;
                             return (
                                 <div
@@ -620,7 +630,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                                     >
                                         <div className="truncate font-bold text-slate-100">{describeRule(item)}</div>
                                         <div className="mt-0.5 truncate text-[10px] text-slate-400">
-                                            {item.chartType || 'candle'} · {item.timeframe} · {item.lots || 1} lot(s) · {rState}
+                                            {item.chartType || 'candle'} · {item.timeframe} · {item.lots || 1} lot(s) · {isDual ? `CE:${ceLegState} | PE:${peLegState}` : rState}
                                         </div>
                                     </button>
                                     <div className="flex items-center gap-1">
@@ -992,8 +1002,15 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                                 </select>
                             </label>
 
-                            <div className="block text-[11px] text-slate-400">Option Type (Call / Put)
-                                <div className="mt-1 grid grid-cols-2 gap-1">
+                            <div className="block text-[11px] text-slate-400">Option Type (Simultaneous Call &amp; Put / Single)
+                                <div className="mt-1 grid grid-cols-3 gap-1">
+                                    <button
+                                        type="button"
+                                        onClick={() => updateStrikeField({ optionType: 'BOTH' })}
+                                        className={`rounded border px-2 py-1.5 text-xs font-bold ${rule.strikeSelection.optionType === 'BOTH' ? 'border-cyan-400 bg-cyan-500/20 text-cyan-200' : 'border-slate-700 bg-slate-950 text-slate-400'}`}
+                                    >
+                                        BOTH (CE+PE)
+                                    </button>
                                     <button
                                         type="button"
                                         onClick={() => updateStrikeField({ optionType: 'CE' })}
@@ -1078,10 +1095,36 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                             )}
                         </div>
 
+                        {rule.strikeSelection.optionType === 'BOTH' && (
+                            <p className="rounded border border-cyan-500/25 bg-cyan-950/20 px-2.5 py-1.5 text-[11px] text-cyan-200">
+                                {rule.signalSource === 'SPOT'
+                                    ? 'Simultaneous CE + PE (Spot Candle): Spot Green exits PE & enters CE; Spot Red exits CE & enters PE.'
+                                    : 'Simultaneous CE + PE (Option Candles): Green candle on CE enters CE & Green candle on PE enters PE; Red candle on either leg exits that leg while Green on the other enters.'}
+                            </p>
+                        )}
+
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/60 px-3 py-2 text-[11px]">
                             <div className="text-slate-300">
                                 {resolvingStrike ? (
                                     <span className="text-cyan-300">Resolving strike...</span>
+                                ) : rule.strikeSelection.optionType === 'BOTH' && (resolvedContracts?.CE || resolvedContracts?.PE) ? (
+                                    <div className="flex flex-wrap items-center gap-3">
+                                        {resolvedContracts?.CE && (
+                                            <span>
+                                                CALL: <strong className="text-emerald-300">{resolvedContracts.CE.symbol}</strong>
+                                                {' · '}Strike <strong className="text-slate-100">{resolvedContracts.CE.strike}</strong>
+                                                {resolvedContracts.CE.delta !== undefined ? ` · Δ ${resolvedContracts.CE.delta}` : ''}
+                                            </span>
+                                        )}
+                                        {resolvedContracts?.PE && (
+                                            <span>
+                                                PUT: <strong className="text-rose-300">{resolvedContracts.PE.symbol}</strong>
+                                                {' · '}Strike <strong className="text-slate-100">{resolvedContracts.PE.strike}</strong>
+                                                {resolvedContracts.PE.delta !== undefined ? ` · Δ ${resolvedContracts.PE.delta}` : ''}
+                                                {resolvedContracts.PE.lotSize ? ` · 1 lot = ${resolvedContracts.PE.lotSize}` : ''}
+                                            </span>
+                                        )}
+                                    </div>
                                 ) : resolvedStrike ? (
                                     <span>
                                         Selected Strike: <strong className="text-emerald-300">{resolvedStrike.symbol}</strong>
@@ -1197,7 +1240,11 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                                 onChange={(event) => updateRuleField((current) => ({ ...current, signalSource: event.target.value }))}
                                 className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
                             >
-                                <option value="CONTRACT">Option Contract Candle ({rule.strikeSelection.optionType})</option>
+                                <option value="CONTRACT">
+                                    {rule.strikeSelection.optionType === 'BOTH'
+                                        ? 'Option Contract Candles (CE & PE Simultaneously)'
+                                        : `Option Contract Candle (${rule.strikeSelection.optionType})`}
+                                </option>
                                 <option value="SPOT">Underlying Spot Candle ({rule.strikeSelection.underlying})</option>
                             </select>
                         </label>
@@ -1259,7 +1306,21 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-                <span className={`rounded-full px-3 py-1.5 text-xs font-bold ${rule.enabled && !status.stopAll ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-400'}`}>{stateLabel}</span>
+                <div className="flex flex-wrap items-center gap-2">
+                    <span className={`rounded-full px-3 py-1.5 text-xs font-bold ${rule.enabled && !status.stopAll ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-400'}`}>{stateLabel}</span>
+                    {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' && (
+                        <>
+                            <span className="rounded-full border border-emerald-500/30 bg-emerald-950/40 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+                                CE: {status.ruleStates?.[`${rule.id}:CE`] || currentState}
+                                {status.legContracts?.[`${rule.id}:CE`]?.symbol ? ` (${status.legContracts[`${rule.id}:CE`].symbol})` : ''}
+                            </span>
+                            <span className="rounded-full border border-rose-500/30 bg-rose-950/40 px-2.5 py-1 text-[11px] font-semibold text-rose-300">
+                                PE: {status.ruleStates?.[`${rule.id}:PE`] || currentState}
+                                {status.legContracts?.[`${rule.id}:PE`]?.symbol ? ` (${status.legContracts[`${rule.id}:PE`].symbol})` : ''}
+                            </span>
+                        </>
+                    )}
+                </div>
                 <div className="flex items-center gap-2">
                     <button
                         type="button"

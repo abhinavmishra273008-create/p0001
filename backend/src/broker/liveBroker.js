@@ -104,28 +104,38 @@ export class LiveBroker {
     async getOrderBook() {
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return sdk.getOrderBook();
+        const key = `live:orderbook:${this.sessionManager?.credentials?.clientCode || 'primary'}`;
+        return brokerCall('getOrderBook', () => sdk.getOrderBook(), { retryable: true, dedupeKey: key, cacheTtlMs: 5_000 });
     }
 
     async getTradeBook() {
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return sdk.getTradeBook();
+        const key = `live:tradebook:${this.sessionManager?.credentials?.clientCode || 'primary'}`;
+        return brokerCall('getTradeBook', () => sdk.getTradeBook(), { retryable: true, dedupeKey: key, cacheTtlMs: 5_000 });
     }
 
     async getPositions() {
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return sdk.getPosition();
+        const key = `live:positions:${this.sessionManager?.credentials?.clientCode || 'primary'}`;
+        return brokerCall('getPosition', () => sdk.getPosition(), { retryable: true, dedupeKey: key, cacheTtlMs: 5_000 });
     }
 
     async getAccountSummary() {
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        const [rms, positions] = await Promise.all([
-            sdk.getRMS().catch(() => null),
-            sdk.getPosition().catch(() => null)
-        ]);
+        const clientKey = this.sessionManager?.credentials?.clientCode || 'primary';
+        const rms = await brokerCall('getRMS', () => sdk.getRMS(), {
+            retryable: true,
+            dedupeKey: `live:rms:${clientKey}`,
+            cacheTtlMs: 5_000
+        }).catch(() => null);
+        const positions = await brokerCall('getPosition', () => sdk.getPosition(), {
+            retryable: true,
+            dedupeKey: `live:positions:${clientKey}`,
+            cacheTtlMs: 5_000
+        }).catch(() => null);
         return { rms, positions };
     }
 }

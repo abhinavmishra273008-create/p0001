@@ -5,6 +5,7 @@ import { PaperBroker } from '../broker/paperBroker.js';
 import { LiveBroker } from '../broker/liveBroker.js';
 import { BrokerRouter, BROKER_MODES } from '../broker/brokerAdapter.js';
 import { SecureAccountStore } from './secureAccountStore.js';
+import { brokerCall } from '../broker/angelRateGate.js';
 import { env } from '../config.js';
 
 export class MultiAccountManager extends EventEmitter {
@@ -89,7 +90,7 @@ export class MultiAccountManager extends EventEmitter {
         try {
             await account.sessionManager.getValidSession();
             account.lastError = null;
-            await this.pollAccount(id);
+            await this.pollAccount(id, { forceLive: true });
             return { ok: true, id };
         } catch (error) {
             account.lastError = error instanceof Error ? error.message : String(error);
@@ -156,20 +157,52 @@ export class MultiAccountManager extends EventEmitter {
     }
 
     async pollAll() {
-        await Promise.all(Array.from(this.accounts.keys()).map((id) => this.pollAccount(id)));
+        for (const id of this.accounts.keys()) {
+            await this.pollAccount(id);
+        }
         this.emit('snapshot', this.list());
     }
 
-    async pollAccount(id) {
+    async pollAccount(id, { forceLive = false } = {}) {
         const account = this.accounts.get(id);
         if (!account || !account.enabled) return account?.snapshot;
+        if (!forceLive && account.brokerRouter?.isPaperMode?.()) {
+            try {
+                const [summary, posRes] = await Promise.all([
+                    account.brokerRouter.getAccountSummary().catch(() => null),
+                    account.brokerRouter.getPositions().catch(() => ({ data: [] }))
+                ]);
+                const data = summary?.data || summary || {};
+                const positionsData = Array.isArray(posRes?.data) ? posRes.data : [];
+                account.snapshot = {
+                    positions: positionsData,
+                    margin: {
+                        availableCash: Number(data.coins ?? 0),
+                        netMargin: Number(data.coins ?? 0),
+                        collateral: 0,
+                        utilisedMargin: Number(data.usedMargin ?? 0)
+                    },
+                    dayPnl: Number(data.dayPnl ?? 0),
+                    updatedAt: Date.now()
+                };
+            } catch {
+                // Keep previous paper snapshot
+            }
+            return account.snapshot;
+        }
         try {
             await account.sessionManager.getValidSession();
             const sdk = account.sessionManager.getSdk();
-            const [positions, rms] = await Promise.all([
-                sdk.getPosition().catch(() => null),
-                sdk.getRMS().catch(() => null)
-            ]);
+            const positions = await brokerCall('getPosition', () => sdk.getPosition(), {
+                retryable: true,
+                dedupeKey: `acct:positions:${id}`,
+                cacheTtlMs: 10_000
+            }).catch(() => null);
+            const rms = await brokerCall('getRMS', () => sdk.getRMS(), {
+                retryable: true,
+                dedupeKey: `acct:rms:${id}`,
+                cacheTtlMs: 10_000
+            }).catch(() => null);
             const positionsData = Array.isArray(positions?.data) ? positions.data : [];
             const rmsData = rms?.data || {};
             const dayPnl = positionsData.reduce((total, position) => total + (Number(position.pnl || 0) || 0), 0);

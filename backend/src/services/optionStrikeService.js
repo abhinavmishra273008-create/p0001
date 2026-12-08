@@ -192,9 +192,12 @@ export async function resolveOptionContractByDelta({
     let chainAtm = 0;
     if (optionChainService?.getOptionChain) {
         try {
-            const chain = await optionChainService.getOptionChain(underlying, expiry, 25);
-            if (Array.isArray(chain?.rows) && chain.rows.length > 0) {
-                chainRows = chain.rows;
+            const chain = await optionChainService.getOptionChain(underlying, expiry, 12);
+            const rows = Array.isArray(chain?.rows) && chain.rows.length > 0
+                ? chain.rows
+                : (Array.isArray(chain?.strikes) ? chain.strikes : []);
+            if (rows.length > 0) {
+                chainRows = rows;
                 if (Number(chain.spotPrice) > 0) chainSpot = Number(chain.spotPrice);
                 if (Number(chain.atmStrike) > 0) chainAtm = Number(chain.atmStrike);
             }
@@ -208,7 +211,7 @@ export async function resolveOptionContractByDelta({
         let bestLeg = null;
         let bestDiff = Infinity;
         for (const row of chainRows) {
-            const leg = type === 'CE' ? row.ce : row.pe;
+            const leg = type === 'CE' ? (row.ce || row.call) : (row.pe || row.put);
             if (!leg?.symbol || !leg?.token) continue;
             const delta = Number(leg.delta);
             if (!Number.isFinite(delta) || delta === 0) continue;

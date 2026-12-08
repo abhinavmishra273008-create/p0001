@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { logError, logInfo } from '../logger.js';
+import { logError, logInfo, logWarn } from '../logger.js';
 import { brokerCall } from '../broker/angelRateGate.js';
 import { angelHeaders } from '../broker/angelHttp.js';
 
@@ -286,7 +286,18 @@ export class HistoricalCandleService {
                     failedDays.delete(chunk.id);
                 } catch (error) {
                     lastError = error instanceof Error ? error.message : 'Historical request failed';
-                    const limited = Boolean(error?.rateLimited) || error?.status === 403 || error?.status === 429;
+                    const limited = Boolean(error?.rateLimited) || error?.status === 403 || error?.status === 429 || /exceeding access rate|rate limit|access denied/i.test(lastError);
+                    if (limited) {
+                        this.rateLimitedUntil = Date.now() + 30_000;
+                        rateLimited = true;
+                        logWarn('Angel One historical candle rate-limit cooldown active (30s); serving cached/WebSocket candles and auto-retrying', {
+                            symbol,
+                            interval,
+                            day: chunk.id,
+                            status: error?.status || 403
+                        });
+                        break;
+                    }
                     logError('Failed to fetch historical candles from broker', {
                         symbol,
                         interval,
@@ -294,11 +305,6 @@ export class HistoricalCandleService {
                         status: error?.status || 0,
                         error: lastError
                     });
-                    if (limited) {
-                        this.rateLimitedUntil = Date.now() + 30_000;
-                        rateLimited = true;
-                        break;
-                    }
                     failedDays.add(chunk.id);
                     continue;
                 }
@@ -360,9 +366,17 @@ export class HistoricalCandleService {
             };
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Historical request failed';
-            const isLimited = Boolean(error?.rateLimited) || error?.status === 403 || error?.status === 429;
-            if (isLimited) this.rateLimitedUntil = Date.now() + 30_000;
-            logError('Failed to fetch historical candles from broker', { symbol, interval, error: message });
+            const isLimited = Boolean(error?.rateLimited) || error?.status === 403 || error?.status === 429 || /exceeding access rate|rate limit|access denied/i.test(message);
+            if (isLimited) {
+                this.rateLimitedUntil = Date.now() + 30_000;
+                logWarn('Angel One historical candle cooldown active (30s); falling back to cached/WebSocket candles', {
+                    symbol,
+                    interval,
+                    status: error?.status || 403
+                });
+            } else {
+                logError('Failed to fetch historical candles from broker', { symbol, interval, error: message });
+            }
             return {
                 ok: fallback.length > 0,
                 fromCache: true,

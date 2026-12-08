@@ -284,6 +284,9 @@ export async function registerApiRoutes(app, deps) {
 
         try {
             const res = await deps.brokerRouter.setMode(body.mode, { confirmLive: Boolean(body.confirmLive) });
+            if (res.mode === 'LIVE') {
+                void deps.accountService?.poll?.({ force: true });
+            }
             return { ok: true, mode: res.mode, isPaper: res.mode === 'PAPER' };
         } catch (err) {
             return reply.status(400).send({
@@ -917,7 +920,7 @@ export async function registerApiRoutes(app, deps) {
                 enabled: z.boolean().optional(),
                 underlying: z.string().optional(),
                 expiry: z.string().optional(),
-                optionType: z.enum(['CE', 'PE']).optional(),
+                optionType: z.enum(['CE', 'PE', 'BOTH']).optional(),
                 mode: z.enum(['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE']).optional(),
                 moneyness: z.string().optional(),
                 targetDelta: z.number().optional(),
@@ -939,7 +942,7 @@ export async function registerApiRoutes(app, deps) {
         const body = z.object({
             underlying: z.string().default('NIFTY'),
             expiry: z.string().optional(),
-            optionType: z.enum(['CE', 'PE']).default('CE'),
+            optionType: z.enum(['CE', 'PE', 'BOTH']).default('BOTH'),
             mode: z.enum(['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE']).default('ATM_OFFSET'),
             moneyness: z.string().optional(),
             targetDelta: z.number().optional(),
@@ -947,6 +950,23 @@ export async function registerApiRoutes(app, deps) {
         }).parse(request.body);
         if (!deps.signalManager?.resolveStrikeForRule) {
             return reply.status(503).send({ ok: false, error: 'Algo strike resolver unavailable' });
+        }
+        if (body.optionType === 'BOTH') {
+            const [ceRes, peRes] = await Promise.all([
+                deps.signalManager.resolveStrikeForRule({ strikeSelection: { enabled: true, ...body, optionType: 'CE' } }),
+                deps.signalManager.resolveStrikeForRule({ strikeSelection: { enabled: true, ...body, optionType: 'PE' } })
+            ]);
+            if (!ceRes?.ok && !peRes?.ok) {
+                return reply.status(400).send({ ok: false, error: ceRes?.error || peRes?.error || 'Could not resolve Call/Put strikes' });
+            }
+            return {
+                ok: true,
+                contract: ceRes?.contract || peRes?.contract || null,
+                contracts: {
+                    CE: ceRes?.contract || null,
+                    PE: peRes?.contract || null
+                }
+            };
         }
         const resolved = await deps.signalManager.resolveStrikeForRule({
             strikeSelection: {
@@ -957,7 +977,7 @@ export async function registerApiRoutes(app, deps) {
         if (!resolved?.ok) {
             return reply.status(400).send({ ok: false, error: resolved?.error || 'Could not resolve strike' });
         }
-        return { ok: true, contract: resolved.contract };
+        return { ok: true, contract: resolved.contract, contracts: { [body.optionType]: resolved.contract } };
     });
 
     app.delete('/api/algo/rules/:id', async (request) => {

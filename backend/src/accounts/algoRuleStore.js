@@ -15,7 +15,7 @@ export const DEFAULT_ALGO_RULE = {
         enabled: false,
         underlying: 'NIFTY',
         expiry: '',
-        optionType: 'CE',
+        optionType: 'BOTH',
         mode: 'ATM_OFFSET',
         moneyness: 'ATM',
         targetDelta: 0.5,
@@ -96,7 +96,8 @@ export class AlgoRuleStore {
         sel.enabled = Boolean(sel.enabled);
         sel.underlying = String(sel.underlying || 'NIFTY').trim().toUpperCase();
         sel.expiry = String(sel.expiry || '').trim().toUpperCase();
-        sel.optionType = String(sel.optionType || 'CE').trim().toUpperCase() === 'PE' ? 'PE' : 'CE';
+        const rawOptType = String(sel.optionType || 'BOTH').trim().toUpperCase();
+        sel.optionType = ['CE', 'PE', 'BOTH'].includes(rawOptType) ? rawOptType : 'BOTH';
         if (!['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE'].includes(sel.mode)) sel.mode = 'ATM_OFFSET';
         const moneyness = String(sel.moneyness || 'ATM').trim().toUpperCase().replace(/\s+/g, '');
         sel.moneyness = /^(ITM[1-9]\d*|OTM[1-9]\d*|ATM)$/.test(moneyness) ? moneyness : 'ATM';

@@ -352,11 +352,11 @@ export function OptionChain({
                             onClick={() => onAutomateOption({
                                 underlying,
                                 expiry: selectedExpiry,
-                                optionType: activeContract?.symbol?.endsWith('PE') ? 'PE' : 'CE'
+                                optionType: 'BOTH'
                             })}
                             className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1 text-xs font-bold text-cyan-300"
                         >
-                            ⚡ Automate {underlying}
+                            ⚡ Automate {underlying} (CE+PE)
                         </button>
                     )}
                 </div>

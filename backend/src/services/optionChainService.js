@@ -54,7 +54,8 @@ export class OptionChainService {
     getLatestTicks;
     greeksCache = new Map();
     quoteCache = new Map();
-    QUOTE_TTL_MS = 10_000;
+    inflightChains = new Map();
+    QUOTE_TTL_MS = 15_000;
 
     constructor(sessionManager, instrumentService, getLatestTicks) {
         this.sessionManager = sessionManager;
@@ -90,8 +91,14 @@ export class OptionChainService {
 
         const settled = [];
         for (const exchangeTokens of batches) {
+            const exName = Object.keys(exchangeTokens)[0] || 'UNK';
+            const tokenSig = (exchangeTokens[exName] || []).join(',');
             try {
-                const value = await brokerCall('quote', () => sdk.marketData({ mode: 'FULL', exchangeTokens }), { retryable: true });
+                const value = await brokerCall(
+                    'quote',
+                    () => sdk.marketData({ mode: 'FULL', exchangeTokens }),
+                    { retryable: true, dedupeKey: `quote:${exName}:${tokenSig}`, cacheTtlMs: 8_000 }
+                );
                 settled.push({ status: 'fulfilled', value });
             } catch (reason) {
                 settled.push({ status: 'rejected', reason });
@@ -113,7 +120,7 @@ export class OptionChainService {
         return result;
     }
 
-    async getOptionChain(underlying = 'NIFTY', requestedExpiry = '', strikeRange = 25) {
+    async getOptionChain(underlying = 'NIFTY', requestedExpiry = '', strikeRange = 12) {
         const targetUnderlying = underlying.trim().toUpperCase();
         const expiries = this.getExpiries(targetUnderlying);
         const selectedExpiry = expiries.find((item) => item.toUpperCase() === String(requestedExpiry || '').toUpperCase())
@@ -126,6 +133,25 @@ export class OptionChainService {
                 error: `No active option expiries found for underlying "${targetUnderlying}".`
             };
         }
+
+        const inflightKey = `${targetUnderlying}:${selectedExpiry}:${strikeRange}`;
+        const existingInflight = this.inflightChains.get(inflightKey);
+        if (existingInflight) {
+            return existingInflight;
+        }
+
+        const run = this._buildOptionChain(targetUnderlying, selectedExpiry, expiries, strikeRange);
+        this.inflightChains.set(inflightKey, run);
+        try {
+            return await run;
+        } finally {
+            if (this.inflightChains.get(inflightKey) === run) {
+                this.inflightChains.delete(inflightKey);
+            }
+        }
+    }
+
+    async _buildOptionChain(targetUnderlying, selectedExpiry, expiries, strikeRange = 12) {
 
         const ticks = this.getLatestTicks ? this.getLatestTicks() : {};
         const spotRef = this.instrumentService.getSpotInstrument?.(targetUnderlying) || null;
@@ -268,15 +294,15 @@ export class OptionChainService {
         }
 
         const atmIdx = Math.max(0, sortedRawStrikes.findIndex((item) => item.strikePrice === atmStrike));
-        const halfWindow = Math.max(10, Number(strikeRange) || 20);
+        const halfWindow = Math.max(5, Number(strikeRange) || 12);
         const startIdx = Math.max(0, atmIdx - halfWindow);
         const endIdx = Math.min(sortedRawStrikes.length, atmIdx + halfWindow + 1);
         const visibleRawStrikes = sortedRawStrikes.slice(startIdx, endIdx);
 
-        // Fetch live FULL marketData quotes for every contract that is not already in WebSocket ticks.
+        // Fetch live FULL marketData quotes for contracts not already in WebSocket ticks (single <=50 NFO batch for default 12-strike window).
         if (!quoteMap && sdk) {
             const toQuote = [];
-            if (spotRef) toQuote.push(spotRef);
+            if (!spotPrice && spotRef) toQuote.push(spotRef);
             for (const row of visibleRawStrikes) {
                 if (row.callOpt && !ticks[row.callOpt.symbol]?.tick) toQuote.push(row.callOpt);
                 if (row.putOpt && !ticks[row.putOpt.symbol]?.tick) toQuote.push(row.putOpt);

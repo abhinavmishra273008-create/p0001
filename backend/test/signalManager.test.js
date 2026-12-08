@@ -722,4 +722,182 @@ describe('CentralSignalManager', () => {
             rmSync(dir, { recursive: true, force: true });
         }
     });
+
+    it('runs Call (CE) and Put (PE) simultaneously on their respective option candles (Green = entry, Red = exit)', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-both-contract-'));
+        try {
+            const master = new InstrumentMasterService();
+            master.symbols = [
+                { symbol: 'NIFTY', token: '99926000', name: 'NIFTY', expiry: '', strike: null, lotSize: 1, instrumentType: 'AMXIDX', exchangeType: 1, exchange: 'NSE' },
+                { symbol: 'NIFTY26DEC24500CE', token: '81001', name: 'NIFTY', expiry: '26DEC2026', strike: 24500, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' },
+                { symbol: 'NIFTY26DEC24500PE', token: '81002', name: 'NIFTY', expiry: '26DEC2026', strike: 24500, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' }
+            ];
+            master.indexSymbols();
+
+            const paperBroker = new PaperBroker(1000000);
+            const primaryRouter = new BrokerRouter({ paperBroker });
+            const optionChainService = {
+                getOptionChain: async () => ({ spotPrice: 24505, atmStrike: 24500, rows: [] })
+            };
+            const ticks = {
+                NIFTY: { tick: { ltp: 24505 } },
+                NIFTY26DEC24500CE: { tick: { ltp: 155 } },
+                NIFTY26DEC24500PE: { tick: { ltp: 148 } }
+            };
+            const subscribedTokens = [];
+            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const manager = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService: master,
+                optionChainService,
+                getLatestTicks: () => ticks,
+                subscribeSymbol: (inst) => { subscribedTokens.push(inst.symbol); },
+                ruleStore
+            });
+            await manager.init();
+
+            await manager.saveRule({
+                id: 'dual-opt',
+                enabled: true,
+                lots: 1,
+                signalSource: 'CONTRACT',
+                timeframe: 'ONE_MINUTE',
+                strikeSelection: {
+                    enabled: true,
+                    underlying: 'NIFTY',
+                    optionType: 'BOTH',
+                    mode: 'ATM_OFFSET',
+                    moneyness: 'ATM'
+                },
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+            await new Promise((resolve) => setTimeout(resolve, 15));
+
+            expect(subscribedTokens).toContain('NIFTY26DEC24500CE');
+            expect(subscribedTokens).toContain('NIFTY26DEC24500PE');
+
+            const t1 = createIstTimestamp('10:01');
+            // 1) Green candle on Call -> enters CE; Red candle on Put -> PE does not enter
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY26DEC24500CE', interval: 'ONE_MINUTE', now: t1,
+                candle: { time: 1000, open: 150, close: 155 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY26DEC24500PE', interval: 'ONE_MINUTE', now: t1,
+                candle: { time: 1000, open: 152, close: 148 }
+            });
+            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500CE']);
+            expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('IN_POSITION');
+            expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('SCANNING_GREEN_ENTRY');
+
+            // 2) Next minute: Red candle on Call -> exits CE; Green candle on Put -> enters PE
+            const t2 = createIstTimestamp('10:02');
+            ticks.NIFTY26DEC24500CE.tick.ltp = 146;
+            ticks.NIFTY26DEC24500PE.tick.ltp = 160;
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY26DEC24500CE', interval: 'ONE_MINUTE', now: t2,
+                candle: { time: 1060, open: 155, close: 146 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY26DEC24500PE', interval: 'ONE_MINUTE', now: t2,
+                candle: { time: 1060, open: 148, close: 160 }
+            });
+            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500PE']);
+            expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('SCANNING_GREEN_ENTRY');
+            expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('IN_POSITION');
+
+            // 3) Next minute: Green candle on Call while Put also stays Green -> BOTH CE and PE open simultaneously
+            const t3 = createIstTimestamp('10:03');
+            ticks.NIFTY26DEC24500CE.tick.ltp = 152;
+            ticks.NIFTY26DEC24500PE.tick.ltp = 164;
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY26DEC24500CE', interval: 'ONE_MINUTE', now: t3,
+                candle: { time: 1120, open: 146, close: 152 }
+            });
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY26DEC24500PE', interval: 'ONE_MINUTE', now: t3,
+                candle: { time: 1120, open: 160, close: 164 }
+            });
+            expect(paperBroker.positions.map((p) => p.tradingsymbol).sort()).toEqual([
+                'NIFTY26DEC24500CE',
+                'NIFTY26DEC24500PE'
+            ]);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('flips between Call (CE) and Put (PE) on Spot candle when optionType is BOTH and signalSource is SPOT', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-both-spot-'));
+        try {
+            const master = new InstrumentMasterService();
+            master.symbols = [
+                { symbol: 'NIFTY', token: '99926000', name: 'NIFTY', expiry: '', strike: null, lotSize: 1, instrumentType: 'AMXIDX', exchangeType: 1, exchange: 'NSE' },
+                { symbol: 'NIFTY26DEC24500CE', token: '81001', name: 'NIFTY', expiry: '26DEC2026', strike: 24500, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' },
+                { symbol: 'NIFTY26DEC24500PE', token: '81002', name: 'NIFTY', expiry: '26DEC2026', strike: 24500, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' }
+            ];
+            master.indexSymbols();
+
+            const paperBroker = new PaperBroker(1000000);
+            const primaryRouter = new BrokerRouter({ paperBroker });
+            const optionChainService = {
+                getOptionChain: async () => ({ spotPrice: 24505, atmStrike: 24500, rows: [] })
+            };
+            const ticks = {
+                NIFTY: { tick: { ltp: 24510 } },
+                NIFTY26DEC24500CE: { tick: { ltp: 160 } },
+                NIFTY26DEC24500PE: { tick: { ltp: 140 } }
+            };
+            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const manager = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService: master,
+                optionChainService,
+                getLatestTicks: () => ticks,
+                ruleStore
+            });
+            await manager.init();
+
+            await manager.saveRule({
+                id: 'spot-dual',
+                enabled: true,
+                lots: 1,
+                signalSource: 'SPOT',
+                timeframe: 'ONE_MINUTE',
+                strikeSelection: {
+                    enabled: true,
+                    underlying: 'NIFTY',
+                    optionType: 'BOTH',
+                    mode: 'ATM_OFFSET',
+                    moneyness: 'ATM'
+                },
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+
+            // 1) Spot Green candle -> enters CE
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY', interval: 'ONE_MINUTE', now: createIstTimestamp('10:05'),
+                candle: { time: 2000, open: 24500, close: 24515 }
+            });
+            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500CE']);
+
+            // 2) Next Spot Red candle -> exits CE and enters PE
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY', interval: 'ONE_MINUTE', now: createIstTimestamp('10:06'),
+                candle: { time: 2060, open: 24515, close: 24490 }
+            });
+            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500PE']);
+
+            // 3) Next Spot Green candle -> exits PE and enters CE
+            await manager.processCandleEvent({
+                type: 'candle:tick', symbol: 'NIFTY', interval: 'ONE_MINUTE', now: createIstTimestamp('10:07'),
+                candle: { time: 2120, open: 24490, close: 24520 }
+            });
+            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500CE']);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
 });

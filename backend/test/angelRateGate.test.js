@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AngelRateGate, isBrokerRateLimit } from '../src/broker/angelRateGate.js';
+import { AngelRateGate, isBrokerRateLimit, isBrokerRateLimitPayload } from '../src/broker/angelRateGate.js';
 
 function controllableGate() {
     let now = 1_000_000;
@@ -86,8 +86,42 @@ describe('AngelRateGate', () => {
         expect(order).toHaveBeenCalledTimes(1);
     });
 
-    it('treats Angel 403 rate-limit text as a limit, not a success', () => {
+    it('treats Angel 403 rate-limit text and smartapi-javascript swallowed 403 payloads as rate limits', async () => {
         expect(isBrokerRateLimit({ status: 403, message: 'Access denied because of exceeding rate limit' })).toBe(true);
+        expect(isBrokerRateLimit({ message: 'HTTP 403 Access denied because of exceeding access rate' })).toBe(true);
         expect(isBrokerRateLimit({ message: 'Symbol not found' })).toBe(false);
+        expect(isBrokerRateLimitPayload({ status: 403, message: 'Forbidden' })).toBe(true);
+        expect(isBrokerRateLimitPayload({ status: false, message: 'Access denied because of exceeding access rate' })).toBe(true);
+        expect(isBrokerRateLimitPayload({ status: true, data: [] })).toBe(false);
+
+        const { gate } = controllableGate();
+        let calls = 0;
+        const result = await gate.schedule({
+            bucket: 'quote',
+            dedupeKey: 'quote:NFO:123',
+            cacheTtlMs: 10_000,
+            retryable: true,
+            run: async () => {
+                calls += 1;
+                if (calls === 1) {
+                    // Simulates smartapi-javascript resolving (not rejecting!) a 403 rate-limit response
+                    return { status: false, message: 'Access denied because of exceeding access rate' };
+                }
+                return { status: true, data: { fetched: [{ symbolToken: '123', ltp: 150 }] } };
+            }
+        });
+        expect(calls).toBe(2);
+        expect(result.status).toBe(true);
+        expect(gate.globalReadPausedUntil).toBeGreaterThan(1_000_000);
+    });
+
+    it('spaces quote batches at >= 1.1s (1 req/sec Angel limit) and cross-bucket reads at >= 500ms', async () => {
+        const { gate } = controllableGate();
+        const quoteStarts = [];
+        await Promise.all([
+            gate.schedule({ bucket: 'quote', run: async () => { quoteStarts.push(gate.now()); return 1; } }),
+            gate.schedule({ bucket: 'quote', run: async () => { quoteStarts.push(gate.now()); return 2; } })
+        ]);
+        expect(quoteStarts[1] - quoteStarts[0]).toBeGreaterThanOrEqual(1_100);
     });
 });

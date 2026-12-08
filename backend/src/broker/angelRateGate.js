@@ -24,7 +24,7 @@ export const BROKER_LIMITS = {
     getTradeBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getCandleData: { perSecond: 1, perMinute: 15, perHour: 500, perDay: 1500 },
     optionGreek: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
-    quote: { perSecond: 8, perMinute: 400, perHour: 4000, perDay: 4000 },
+    quote: { perSecond: 1, perMinute: 50, perHour: 2000, perDay: 5000 },
     orderMutations: { perSecond: 7, perMinute: 400, perHour: 800, perDay: 800 },
     unspecifiedRead: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 }
 };
@@ -41,10 +41,28 @@ function countSince(stamps, now, windowMs) {
 export function isBrokerRateLimit(error) {
     if (!error) return false;
     if (error.rateLimited) return true;
-    const status = error.status || error.statusCode || error.response?.status;
+    const status = Number(error.status || error.statusCode || error.response?.status);
     if (status === 403 || status === 429) return true;
-    const message = String(error.message || '');
-    return /rate|access denied/i.test(message);
+    const message = String(error.message || error.errorMessage || '');
+    return /exceeding access rate|rate limit|too many requests|access denied/i.test(message);
+}
+
+/**
+ * smartapi-javascript resolves (instead of rejecting!) HTTP 403/429 responses as
+ * `{ status: 403, message: 'Forbidden' }` or `{ status: false, message: 'Access denied because of exceeding access rate' }`.
+ * Detect those payloads so they trigger global rate-limit backoff and are never cached as valid responses.
+ */
+export function isBrokerRateLimitPayload(value) {
+    if (!value || typeof value !== 'object') return false;
+    const numStatus = Number(value.status ?? value.statusCode);
+    if (numStatus === 403 || numStatus === 429) return true;
+    if (value.status === false) {
+        const msg = String(value.message || value.errorMessage || '');
+        if (/exceeding access rate|rate limit|too many requests|access denied/i.test(msg)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 export function retryDelayMs(error, attempt) {
@@ -62,6 +80,7 @@ export class AngelRateGate {
         this.sleep = sleep;
         this.history = new Map();
         this.pausedUntil = new Map();
+        this.globalReadPausedUntil = 0;
         this.lastGlobalReadAt = 0;
         this.queue = [];
         this.pumping = false;
@@ -71,7 +90,9 @@ export class AngelRateGate {
 
     delayFor(bucket, now = this.now()) {
         const limits = BROKER_LIMITS[bucket] || BROKER_LIMITS.unspecifiedRead;
-        const paused = this.pausedUntil.get(bucket) || 0;
+        const bucketPaused = this.pausedUntil.get(bucket) || 0;
+        const globalPaused = bucket !== 'orderMutations' ? this.globalReadPausedUntil : 0;
+        const paused = Math.max(bucketPaused, globalPaused);
         if (paused > now) return paused - now;
         const stamps = this.history.get(bucket) || [];
         const checks = [
@@ -89,8 +110,8 @@ export class AngelRateGate {
         if (limits.perSecond <= 1 && last !== undefined && now - last < 1_100) {
             return 1_100 - (now - last);
         }
-        if (bucket !== 'orderMutations' && this.lastGlobalReadAt > 0 && now - this.lastGlobalReadAt < 350) {
-            return 350 - (now - this.lastGlobalReadAt);
+        if (bucket !== 'orderMutations' && this.lastGlobalReadAt > 0 && now - this.lastGlobalReadAt < 500) {
+            return 500 - (now - this.lastGlobalReadAt);
         }
         return 0;
     }
@@ -108,6 +129,9 @@ export class AngelRateGate {
     pause(bucket, until) {
         const current = this.pausedUntil.get(bucket) || 0;
         this.pausedUntil.set(bucket, Math.max(current, until));
+        if (bucket !== 'orderMutations') {
+            this.globalReadPausedUntil = Math.max(this.globalReadPausedUntil, until);
+        }
     }
 
     schedule({ bucket, run, dedupeKey = null, cacheTtlMs = 0, retryable = false }) {
@@ -178,6 +202,13 @@ export class AngelRateGate {
     async finish(item) {
         try {
             const value = await item.run();
+            if (isBrokerRateLimitPayload(value)) {
+                const err = new Error(String(value.message || value.errorMessage || 'HTTP 403 Access denied because of exceeding access rate'));
+                err.status = Number(value.status ?? value.statusCode) || 403;
+                err.rateLimited = true;
+                err.payload = value;
+                throw err;
+            }
             if (item.dedupeKey && item.cacheTtlMs > 0) {
                 this.cache.set(item.dedupeKey, { at: this.now(), ttl: item.cacheTtlMs, value });
             }

@@ -48,6 +48,7 @@ export class CentralSignalManager extends EventEmitter {
         this.inFlightRules = new Set();
         this.lastExitedCandleTime = new Map();
         this.activeEntries = new Map();
+        this.resolvedLegContracts = new Map();
         this.dayKey = istDayKey();
         this.fingerprintTtlMs = 3000;
         this.lastStatusBroadcast = 0;
@@ -63,7 +64,15 @@ export class CentralSignalManager extends EventEmitter {
         if (this.ruleStore) await this.ruleStore.load();
         const rules = this.ruleStore ? await this.ruleStore.list() : [];
         for (const rule of rules) {
-            this.ruleStates.set(rule.id, rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+            const initState = rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED';
+            this.ruleStates.set(rule.id, initState);
+            if (this.isDualLegRule(rule)) {
+                this.ruleStates.set(`${rule.id}:CE`, initState);
+                this.ruleStates.set(`${rule.id}:PE`, initState);
+                if (rule.resolvedContracts) {
+                    this.resolvedLegContracts.set(rule.id, { ...rule.resolvedContracts, at: Date.now() });
+                }
+            }
             if (rule.enabled) void this.prepareRuleData(rule);
         }
         if (this.riskService?.on) {
@@ -131,7 +140,7 @@ export class CentralSignalManager extends EventEmitter {
         let spotPrice = this.getSpotPrice(underlying);
         if (!(spotPrice > 0) && this.optionChainService?.getOptionChain && sel.mode !== 'EXACT_STRIKE') {
             try {
-                const chain = await this.optionChainService.getOptionChain(underlying, expiry, 25);
+                const chain = await this.optionChainService.getOptionChain(underlying, expiry, 12);
                 if (Number(chain?.spotPrice) > 0) {
                     spotPrice = Number(chain.spotPrice);
                 }
@@ -171,6 +180,47 @@ export class CentralSignalManager extends EventEmitter {
         });
     }
 
+    isDualLegRule(rule) {
+        return Boolean(rule?.strikeSelection?.enabled && String(rule.strikeSelection.optionType || '').toUpperCase() === 'BOTH');
+    }
+
+    getLegKeys(rule) {
+        return this.isDualLegRule(rule) ? [`${rule.id}:CE`, `${rule.id}:PE`] : [rule.id];
+    }
+
+    syncAggregateRuleState(rule) {
+        if (!this.isDualLegRule(rule)) return;
+        const ceState = this.ruleStates.get(`${rule.id}:CE`) || (rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+        const peState = this.ruleStates.get(`${rule.id}:PE`) || (rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+        const states = [ceState, peState];
+        let agg = rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED';
+        if (states.includes('RISK_LOCKED')) agg = 'RISK_LOCKED';
+        else if (states.includes('IN_POSITION')) agg = 'IN_POSITION';
+        else if (states.includes('ENTERING') || states.includes('EXITING')) agg = 'ENTERING';
+        else if (states.includes('SCANNING_GREEN_ENTRY')) agg = 'SCANNING_GREEN_ENTRY';
+        else if (states.includes('SQUARED_OFF')) agg = 'SQUARED_OFF';
+        else if (states.includes('NO_NEW_ENTRIES')) agg = 'NO_NEW_ENTRIES';
+        this.ruleStates.set(rule.id, agg);
+    }
+
+    async resolveBothStrikesForRule(rule, force = false) {
+        const cached = this.resolvedLegContracts.get(rule.id);
+        if (!force && cached && (cached.CE || cached.PE) && Date.now() - (cached.at || 0) < 5_000) {
+            return cached;
+        }
+        const [ceRes, peRes] = await Promise.all([
+            this.resolveStrikeForRule({ ...rule, strikeSelection: { ...rule.strikeSelection, optionType: 'CE' } }),
+            this.resolveStrikeForRule({ ...rule, strikeSelection: { ...rule.strikeSelection, optionType: 'PE' } })
+        ]);
+        const next = {
+            CE: ceRes?.ok ? ceRes.contract : (cached?.CE || rule.resolvedContracts?.CE || null),
+            PE: peRes?.ok ? peRes.contract : (cached?.PE || rule.resolvedContracts?.PE || null),
+            at: Date.now()
+        };
+        this.resolvedLegContracts.set(rule.id, next);
+        return next;
+    }
+
     getSignalSourceInstrument(rule) {
         if (rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT') {
             return this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
@@ -183,7 +233,14 @@ export class CentralSignalManager extends EventEmitter {
         const signalInst = this.getSignalSourceInstrument(rule);
         if (signalInst) instruments.push(signalInst);
 
-        if (rule?.strikeSelection?.enabled) {
+        if (this.isDualLegRule(rule)) {
+            const pair = await this.resolveBothStrikesForRule(rule, false);
+            for (const c of [pair.CE, pair.PE]) {
+                if (c?.symbol && c?.token) {
+                    instruments.push({ symbol: c.symbol, token: c.token, exchange: c.exchange, lotSize: c.lotSize });
+                }
+            }
+        } else if (rule?.strikeSelection?.enabled) {
             const res = await this.resolveStrikeForRule(rule);
             if (res?.ok && res.contract) {
                 instruments.push({
@@ -198,7 +255,10 @@ export class CentralSignalManager extends EventEmitter {
             if (tradeInst && tradeInst.symbol !== signalInst?.symbol) instruments.push(tradeInst);
         }
 
+        const seen = new Set();
         for (const instrument of instruments) {
+            if (!instrument?.symbol || seen.has(instrument.symbol)) continue;
+            seen.add(instrument.symbol);
             try {
                 if (typeof this.subscribeSymbol === 'function') {
                     await this.subscribeSymbol(instrument);
@@ -208,13 +268,18 @@ export class CentralSignalManager extends EventEmitter {
             }
             try {
                 const existing = this.candleAggregator?.getHistory?.(instrument.symbol, rule.timeframe) || [];
+                const needsMultiBarHistory = rule.entryTrigger?.mode === 'INDICATOR'
+                    || rule.exitTrigger?.mode === 'INDICATOR'
+                    || rule.chartType === 'heikin';
                 if (existing.length < 60 && this.historicalCandleService?.getCandles) {
-                    const bars = await this.historicalCandleService.getCandles({
+                    const res = await this.historicalCandleService.getCandles({
                         exchange: instrument.exchange,
                         symbol: instrument.symbol,
                         symboltoken: instrument.token,
-                        interval: rule.timeframe
+                        interval: rule.timeframe,
+                        allowBroker: needsMultiBarHistory
                     });
+                    const bars = Array.isArray(res) ? res : res?.candles;
                     if (Array.isArray(bars) && bars.length > 0) {
                         this.candleAggregator?.seedFromHistory?.(instrument.symbol, rule.timeframe, bars);
                     }
@@ -237,14 +302,15 @@ export class CentralSignalManager extends EventEmitter {
         }
         await this.ruleStore.setEnabled(nextEnabled);
         for (const rule of await this.ruleStore.list()) {
-            this.lastExitedCandleTime.delete(rule.id);
-            const current = this.ruleStates.get(rule.id);
-            if (!nextEnabled) {
-                if (current !== 'IN_POSITION') this.ruleStates.set(rule.id, 'DISABLED');
-            } else {
-                if (current !== 'IN_POSITION') this.ruleStates.set(rule.id, 'WAITING_FOR_START_TIME');
-                void this.prepareRuleData(rule);
+            for (const key of this.getLegKeys(rule)) {
+                this.lastExitedCandleTime.delete(key);
+                const current = this.ruleStates.get(key);
+                if (current !== 'IN_POSITION') {
+                    this.ruleStates.set(key, nextEnabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+                }
             }
+            this.syncAggregateRuleState(rule);
+            if (nextEnabled) void this.prepareRuleData(rule);
         }
         this.emitStatus();
         return this.getStatus();
@@ -253,7 +319,21 @@ export class CentralSignalManager extends EventEmitter {
     async saveRule(rule) {
         if (!this.ruleStore) throw new Error('Algo rule store unavailable');
         let enriched = { ...rule };
-        if (enriched.strikeSelection?.enabled) {
+        if (this.isDualLegRule(enriched)) {
+            const pair = await this.resolveBothStrikesForRule(enriched, true);
+            const primaryLeg = pair.CE || pair.PE;
+            enriched = {
+                ...enriched,
+                tradingsymbol: primaryLeg?.symbol || enriched.tradingsymbol || '',
+                symboltoken: primaryLeg?.token || enriched.symboltoken || '',
+                exchange: primaryLeg?.exchange || enriched.exchange || 'NFO',
+                resolvedContracts: { CE: pair.CE || null, PE: pair.PE || null },
+                strikeSelection: {
+                    ...enriched.strikeSelection,
+                    expiry: primaryLeg?.expiry || enriched.strikeSelection.expiry || ''
+                }
+            };
+        } else if (enriched.strikeSelection?.enabled) {
             const resolvedStrike = await this.resolveStrikeForRule(enriched);
             if (resolvedStrike?.ok && resolvedStrike.contract) {
                 enriched = {
@@ -261,6 +341,7 @@ export class CentralSignalManager extends EventEmitter {
                     tradingsymbol: resolvedStrike.contract.symbol,
                     symboltoken: resolvedStrike.contract.token,
                     exchange: resolvedStrike.contract.exchange,
+                    resolvedContracts: { [enriched.strikeSelection.optionType || 'CE']: resolvedStrike.contract },
                     strikeSelection: {
                         ...enriched.strikeSelection,
                         expiry: resolvedStrike.contract.expiry || enriched.strikeSelection.expiry || ''
@@ -282,10 +363,16 @@ export class CentralSignalManager extends EventEmitter {
             throw new Error('Trading symbol or option strike selection is required to enable an automation rule');
         }
         const saved = await this.ruleStore.saveRule(enriched);
-        this.lastExitedCandleTime.delete(saved.id);
-        if (this.ruleStates.get(saved.id) !== 'IN_POSITION') {
-            this.ruleStates.set(saved.id, saved.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+        if (this.isDualLegRule(saved) && saved.resolvedContracts) {
+            this.resolvedLegContracts.set(saved.id, { ...saved.resolvedContracts, at: Date.now() });
         }
+        for (const key of this.getLegKeys(saved)) {
+            this.lastExitedCandleTime.delete(key);
+            if (this.ruleStates.get(key) !== 'IN_POSITION') {
+                this.ruleStates.set(key, saved.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+            }
+        }
+        this.syncAggregateRuleState(saved);
         if (saved.enabled) void this.prepareRuleData(saved);
         this.emitStatus();
         return saved;
@@ -293,10 +380,13 @@ export class CentralSignalManager extends EventEmitter {
 
     async deleteRule(id) {
         if (this.ruleStore) await this.ruleStore.deleteRule(id);
-        this.ruleStates.delete(id);
-        this.activeEntries.delete(id);
-        this.lastExitedCandleTime.delete(id);
-        this.inFlightRules.delete(id);
+        for (const key of [id, `${id}:CE`, `${id}:PE`]) {
+            this.ruleStates.delete(key);
+            this.activeEntries.delete(key);
+            this.lastExitedCandleTime.delete(key);
+            this.inFlightRules.delete(key);
+        }
+        this.resolvedLegContracts.delete(id);
         this.emitStatus();
         return this.getStatus();
     }
@@ -322,20 +412,33 @@ export class CentralSignalManager extends EventEmitter {
         this.lastExitedCandleTime.clear();
         const rules = this.ruleStore ? this.ruleStore.rules : [];
         for (const rule of rules) {
-            const state = this.ruleStates.get(rule.id);
-            if (state === 'SQUARED_OFF' || state === 'RISK_LOCKED') {
-                this.ruleStates.set(rule.id, rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+            for (const key of this.getLegKeys(rule)) {
+                const state = this.ruleStates.get(key);
+                if (state === 'SQUARED_OFF' || state === 'RISK_LOCKED') {
+                    this.ruleStates.set(key, rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+                }
             }
+            this.syncAggregateRuleState(rule);
         }
     }
 
     getStatus() {
         const rules = this.ruleStore ? this.ruleStore.rules : [];
+        const legContracts = {};
+        for (const rule of rules) {
+            const mem = this.resolvedLegContracts.get(rule.id);
+            if (mem?.CE || mem?.PE) {
+                legContracts[rule.id] = { CE: mem.CE || null, PE: mem.PE || null };
+            } else if (rule.resolvedContracts) {
+                legContracts[rule.id] = rule.resolvedContracts;
+            }
+        }
         return {
             stopAll: this.stopAll,
             enabled: rules.some((rule) => rule.enabled),
             activeRule: rules.find((rule) => rule.enabled)?.id || null,
             ruleStates: Object.fromEntries(Array.from(this.ruleStates.entries()).map(([id, state]) => [id, state])),
+            legContracts,
             recentExecutions: Array.from(this.executions.values()).slice(-100).reverse(),
             rules,
             risk: this.riskService?.getStatus?.() || null
@@ -366,37 +469,48 @@ export class CentralSignalManager extends EventEmitter {
     handleRiskUnlocked() {
         const rules = this.ruleStore ? this.ruleStore.rules : [];
         for (const rule of rules) {
-            const current = this.ruleStates.get(rule.id);
-            if (current === 'RISK_LOCKED' || !current) {
-                this.ruleStates.set(rule.id, rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+            for (const key of this.getLegKeys(rule)) {
+                const current = this.ruleStates.get(key);
+                if (current === 'RISK_LOCKED' || !current) {
+                    this.ruleStates.set(key, rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+                }
             }
+            this.syncAggregateRuleState(rule);
         }
         this.emitStatus();
     }
 
     async handleRiskForceExit(event) {
         // RiskManagementService already placed the broker exit order and removed the position.
-        // Do not place a duplicate exit order here; synchronize rule states & prevent same-candle re-entry.
+        // Do not place a duplicate exit order here; synchronize rule/leg states & prevent same-candle re-entry.
         const symbol = String(event?.symbol || '').trim().toUpperCase();
         if (!symbol) return;
         const rules = this.ruleStore ? await this.ruleStore.list() : [];
         const halted = this.riskService?.canTrade?.() === false;
         for (const rule of rules) {
-            const activeSym = String(this.activeEntries.get(rule.id)?.symbol || '').toUpperCase();
-            const ruleSym = String(rule.tradingsymbol || '').toUpperCase();
-            if (activeSym === symbol || ruleSym === symbol) {
-                this.activeEntries.delete(rule.id);
-                const signalInst = this.getSignalSourceInstrument(rule);
-                const signalSym = signalInst?.symbol || rule.tradingsymbol || symbol;
-                const activeCandleTime = this.candleAggregator?.getActiveCandle?.(signalSym, rule.timeframe)?.time;
-                if (activeCandleTime != null) {
-                    this.lastExitedCandleTime.set(rule.id, activeCandleTime);
+            let touched = false;
+            for (const legKey of this.getLegKeys(rule)) {
+                const activeSym = String(this.activeEntries.get(legKey)?.symbol || '').toUpperCase();
+                const resolvedLegType = legKey.endsWith(':PE') ? 'PE' : 'CE';
+                const cachedLegSym = this.isDualLegRule(rule)
+                    ? String(this.resolvedLegContracts.get(rule.id)?.[resolvedLegType]?.symbol || rule.resolvedContracts?.[resolvedLegType]?.symbol || '').toUpperCase()
+                    : String(rule.tradingsymbol || '').toUpperCase();
+                if (activeSym === symbol || cachedLegSym === symbol) {
+                    touched = true;
+                    this.activeEntries.delete(legKey);
+                    const signalInst = this.getSignalSourceInstrument(rule);
+                    const signalSym = (rule.signalSource === 'SPOT' ? signalInst?.symbol : (activeSym || cachedLegSym)) || symbol;
+                    const activeCandleTime = this.candleAggregator?.getActiveCandle?.(signalSym, rule.timeframe)?.time;
+                    if (activeCandleTime != null) {
+                        this.lastExitedCandleTime.set(legKey, activeCandleTime);
+                    }
+                    const nextState = halted
+                        ? 'RISK_LOCKED'
+                        : (rule.enabled ? 'SCANNING_GREEN_ENTRY' : 'DISABLED');
+                    this.ruleStates.set(legKey, nextState);
                 }
-                const nextState = halted
-                    ? 'RISK_LOCKED'
-                    : (rule.enabled ? 'SCANNING_GREEN_ENTRY' : 'DISABLED');
-                this.ruleStates.set(rule.id, nextState);
             }
+            if (touched) this.syncAggregateRuleState(rule);
         }
         this.emitStatus(
             { type: 'RISK_EXIT', symbol, reason: event?.reason || 'RISK_FORCE_EXIT', result: 'SUBMITTED' },
@@ -434,9 +548,9 @@ export class CentralSignalManager extends EventEmitter {
         return out;
     }
 
-    getChartSeriesAndBar(rule, candle) {
+    getChartSeriesAndBar(rule, candle, symbolOverride = null) {
         const signalInst = this.getSignalSourceInstrument(rule);
-        const symbol = signalInst?.symbol || rule.tradingsymbol || candle?.symbol;
+        const symbol = symbolOverride || signalInst?.symbol || rule.tradingsymbol || candle?.symbol;
         const rawSeries = this.buildIndicatorSeries(symbol, rule.timeframe, candle);
         const chartType = String(rule.chartType || 'candle').toLowerCase();
         if (chartType === 'heikin' && rawSeries.length > 0) {
@@ -456,11 +570,11 @@ export class CentralSignalManager extends EventEmitter {
         };
     }
 
-    evaluateIndicator(rule, candle, mode, isClose = true) {
+    evaluateIndicator(rule, candle, mode, isClose = true, symbolOverride = null) {
         const indicator = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
         if (!indicator.useLiveCandle && !isClose) return false;
         const trigger = mode === 'ENTRY' ? rule.entryTrigger : rule.exitTrigger;
-        const { series } = this.getChartSeriesAndBar(rule, candle);
+        const { series } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
         return evaluateIndicatorCondition({
             condition: trigger?.indicatorCondition,
             candles: series,
@@ -483,32 +597,32 @@ export class CentralSignalManager extends EventEmitter {
         return buffer > 0 ? close <= ref - buffer : close < ref;
     }
 
-    evaluateEntry(rule, candle, tickMode) {
+    evaluateEntry(rule, candle, tickMode, legKey = rule.id, symbolOverride = null) {
         if (!candle || !Number.isFinite(Number(candle.open)) || !Number.isFinite(Number(candle.close))) return false;
-        if (candle.time != null && this.lastExitedCandleTime.get(rule.id) === candle.time) {
+        if (candle.time != null && this.lastExitedCandleTime.get(legKey) === candle.time) {
             return false;
         }
         const trigger = rule.entryTrigger || {};
         const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
         if (trigger.mode === 'INDICATOR') {
-            return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode);
+            return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode, symbolOverride);
         }
         if (trigger.mode === 'CANDLE_GREEN_CLOSE' && tickMode) return false;
         if (trigger.mode !== 'CANDLE_GREEN_CLOSE' && !tickMode) return false;
-        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle);
+        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
         return this.isBullishBar(chartType, activeBar, prevBar, buffer);
     }
 
-    evaluateExit(rule, candle, tickMode) {
+    evaluateExit(rule, candle, tickMode, symbolOverride = null) {
         if (!candle || !Number.isFinite(Number(candle.open)) || !Number.isFinite(Number(candle.close))) return false;
         const trigger = rule.exitTrigger || {};
         const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
         if (trigger.mode === 'INDICATOR') {
-            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode);
+            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride);
         }
         if (trigger.mode === 'CANDLE_RED_CLOSE' && tickMode) return false;
         if (trigger.mode !== 'CANDLE_RED_CLOSE' && !tickMode) return false;
-        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle);
+        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
         return this.isBearishBar(chartType, activeBar, prevBar, buffer);
     }
 
@@ -533,13 +647,25 @@ export class CentralSignalManager extends EventEmitter {
         return null;
     }
 
-    async dispatchAlgoEntry(rule, candle) {
-        if (this.inFlightRules.has(rule.id)) {
+    async dispatchAlgoEntry(rule, candle, { legKey = rule.id, optionTypeOverride = null, preResolvedContract = null } = {}) {
+        if (this.inFlightRules.has(legKey)) {
             return { status: 'SKIPPED', error: 'Order already in flight' };
         }
         let instrument = null;
-        if (rule?.strikeSelection?.enabled) {
-            const strikeRes = await this.resolveStrikeForRule(rule);
+        if (preResolvedContract?.symbol && preResolvedContract?.token) {
+            instrument = {
+                symbol: preResolvedContract.symbol,
+                token: preResolvedContract.token,
+                exchange: preResolvedContract.exchange || 'NFO',
+                lotSize: preResolvedContract.lotSize || 1
+            };
+        } else if (rule?.strikeSelection?.enabled) {
+            const targetOptType = optionTypeOverride
+                || (rule.strikeSelection.optionType === 'PE' ? 'PE' : 'CE');
+            const strikeRes = await this.resolveStrikeForRule({
+                ...rule,
+                strikeSelection: { ...rule.strikeSelection, optionType: targetOptType }
+            });
             if (strikeRes?.ok && strikeRes.contract) {
                 instrument = {
                     symbol: strikeRes.contract.symbol,
@@ -579,13 +705,15 @@ export class CentralSignalManager extends EventEmitter {
             : { allowed: entryPrice > 0, units: requestedLots * Math.max(1, Number(instrument.lotSize || 1)), stopLoss: null };
 
         if (!sizing?.allowed) {
-            this.ruleStates.set(rule.id, 'SCANNING_GREEN_ENTRY');
+            this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
+            this.syncAggregateRuleState(rule);
             this.emitStatus({ type: 'RISK_BLOCKED', symbol: instrument.symbol }, sizing?.reason || 'RISK_BLOCKED');
             return { status: 'RISK_BLOCKED', error: sizing?.reason };
         }
 
-        this.inFlightRules.add(rule.id);
-        this.ruleStates.set(rule.id, 'ENTERING');
+        this.inFlightRules.add(legKey);
+        this.ruleStates.set(legKey, 'ENTERING');
+        this.syncAggregateRuleState(rule);
         try {
             const isPaper = this.isPaperTarget(targetAccountId);
             const params = {
@@ -624,9 +752,12 @@ export class CentralSignalManager extends EventEmitter {
                 })();
 
             if (executed.status === 'SUBMITTED') {
-                this.ruleStates.set(rule.id, 'IN_POSITION');
-                this.activeEntries.set(rule.id, {
+                this.ruleStates.set(legKey, 'IN_POSITION');
+                this.activeEntries.set(legKey, {
                     symbol: instrument.symbol,
+                    token: instrument.token,
+                    exchange: instrument.exchange,
+                    lotSize: instrument.lotSize,
                     side: 'BUY',
                     quantity: sizing.units,
                     entryPrice,
@@ -648,8 +779,9 @@ export class CentralSignalManager extends EventEmitter {
                     });
                 }
             } else {
-                this.ruleStates.set(rule.id, 'SCANNING_GREEN_ENTRY');
+                this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
             }
+            this.syncAggregateRuleState(rule);
             this.emitStatus({
                 type: 'ENTRY',
                 symbol: instrument.symbol,
@@ -660,22 +792,24 @@ export class CentralSignalManager extends EventEmitter {
             });
             return executed;
         } finally {
-            this.inFlightRules.delete(rule.id);
+            this.inFlightRules.delete(legKey);
         }
     }
 
-    async dispatchAlgoExit(ruleOrSymbol, reason = 'ALGO_EXIT', accountId = null, candle = null) {
+    async dispatchAlgoExit(ruleOrSymbol, reason = 'ALGO_EXIT', accountId = null, candle = null, { legKey = null } = {}) {
         const rule = typeof ruleOrSymbol === 'object' && ruleOrSymbol !== null ? ruleOrSymbol : null;
-        const ruleId = rule?.id || null;
-        const activeEntry = ruleId ? this.activeEntries.get(ruleId) : null;
+        const effectiveLegKey = legKey || rule?.id || null;
+        const activeEntry = effectiveLegKey ? this.activeEntries.get(effectiveLegKey) : null;
         const symbol = activeEntry?.symbol || (rule ? rule.tradingsymbol : ruleOrSymbol);
-        if (ruleId && this.inFlightRules.has(ruleId)) {
+        if (effectiveLegKey && this.inFlightRules.has(effectiveLegKey)) {
             return { status: 'SKIPPED', error: 'Exit order already in flight' };
         }
 
-        const instrument = activeEntry?.symbol
-            ? this.resolveInstrument({ tradingsymbol: activeEntry.symbol })
-            : (rule ? this.resolveInstrument(rule) : this.resolveInstrument({ tradingsymbol: symbol }));
+        const instrument = (activeEntry?.symbol && activeEntry?.token
+            ? { symbol: activeEntry.symbol, token: activeEntry.token, exchange: activeEntry.exchange || 'NFO', lotSize: activeEntry.lotSize || 1 }
+            : null)
+            || (activeEntry?.symbol ? this.resolveInstrument({ tradingsymbol: activeEntry.symbol }) : null)
+            || (rule ? this.resolveInstrument(rule) : this.resolveInstrument({ tradingsymbol: symbol }));
         if (!instrument) return { status: 'REJECTED', error: 'Instrument not found' };
 
         const symbolKey = instrument.symbol.toUpperCase();
@@ -713,9 +847,10 @@ export class CentralSignalManager extends EventEmitter {
         }
 
         const quantity = Math.max(1, Number(position?.quantity || instrument.lotSize || 1));
-        if (ruleId) {
-            this.inFlightRules.add(ruleId);
-            this.ruleStates.set(ruleId, 'EXITING');
+        if (effectiveLegKey) {
+            this.inFlightRules.add(effectiveLegKey);
+            this.ruleStates.set(effectiveLegKey, 'EXITING');
+            if (rule) this.syncAggregateRuleState(rule);
         }
 
         try {
@@ -760,22 +895,34 @@ export class CentralSignalManager extends EventEmitter {
             if (executed.status === 'SUBMITTED') {
                 this.riskService?.removePosition?.(instrument.symbol, reason, exitPrice);
                 for (const item of rules) {
-                    const itemActiveSym = String(this.activeEntries.get(item.id)?.symbol || '').toUpperCase();
-                    if (itemActiveSym === symbolKey || String(item.tradingsymbol || '').toUpperCase() === symbolKey || (ruleId && item.id === ruleId)) {
-                        this.activeEntries.delete(item.id);
-                        if (candle?.time != null) this.lastExitedCandleTime.set(item.id, candle.time);
-                        const nextState = reason === 'SQUARE_OFF_TIME'
-                            ? 'SQUARED_OFF'
-                            : (reason.includes('RISK') ? 'RISK_LOCKED' : (item.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED'));
-                        this.ruleStates.set(item.id, nextState === 'WAITING_FOR_START_TIME' ? 'SCANNING_GREEN_ENTRY' : nextState);
+                    let touched = false;
+                    for (const k of this.getLegKeys(item)) {
+                        const itemActiveSym = String(this.activeEntries.get(k)?.symbol || '').toUpperCase();
+                        const matchSingle = !this.isDualLegRule(item) && String(item.tradingsymbol || '').toUpperCase() === symbolKey;
+                        if (itemActiveSym === symbolKey || matchSingle || (effectiveLegKey && k === effectiveLegKey)) {
+                            touched = true;
+                            this.activeEntries.delete(k);
+                            if (candle?.time != null) this.lastExitedCandleTime.set(k, candle.time);
+                            const nextState = reason === 'SQUARE_OFF_TIME'
+                                ? 'SQUARED_OFF'
+                                : (reason.includes('RISK') ? 'RISK_LOCKED' : (item.enabled ? 'SCANNING_GREEN_ENTRY' : 'DISABLED'));
+                            this.ruleStates.set(k, nextState);
+                        }
                     }
+                    if (touched) this.syncAggregateRuleState(item);
                 }
             } else {
                 for (const item of rules) {
-                    const itemActiveSym = String(this.activeEntries.get(item.id)?.symbol || '').toUpperCase();
-                    if (itemActiveSym === symbolKey || String(item.tradingsymbol || '').toUpperCase() === symbolKey || (ruleId && item.id === ruleId)) {
-                        this.ruleStates.set(item.id, 'IN_POSITION');
+                    let touched = false;
+                    for (const k of this.getLegKeys(item)) {
+                        const itemActiveSym = String(this.activeEntries.get(k)?.symbol || '').toUpperCase();
+                        const matchSingle = !this.isDualLegRule(item) && String(item.tradingsymbol || '').toUpperCase() === symbolKey;
+                        if (itemActiveSym === symbolKey || matchSingle || (effectiveLegKey && k === effectiveLegKey)) {
+                            touched = true;
+                            this.ruleStates.set(k, 'IN_POSITION');
+                        }
                     }
+                    if (touched) this.syncAggregateRuleState(item);
                 }
             }
             this.emitStatus(
@@ -785,8 +932,85 @@ export class CentralSignalManager extends EventEmitter {
             return executed;
         } finally {
             this.riskService?.releaseExit?.(symbolKey);
-            if (ruleId) this.inFlightRules.delete(ruleId);
+            if (effectiveLegKey) this.inFlightRules.delete(effectiveLegKey);
         }
+    }
+
+    async processSingleLegScheduleAndSignal({
+        rule,
+        legKey,
+        optionType = null,
+        preResolvedContract = null,
+        signalSymbolOverride = null,
+        candle,
+        nowMinutes,
+        tickMode
+    }) {
+        if (this.inFlightRules.has(legKey)) return;
+        let state = this.ruleStates.get(legKey) || 'WAITING_FOR_START_TIME';
+        const start = this.parseTime(rule.schedule?.startTime, 9 * 60 + 20);
+        const noEntry = this.parseTime(rule.schedule?.noNewEntryAfter, 14 * 60 + 45);
+        const squareOff = this.parseTime(rule.schedule?.squareOffTime, 15 * 60 + 15);
+
+        const activeTradeSym = String(
+            this.activeEntries.get(legKey)?.symbol
+            || preResolvedContract?.symbol
+            || (!this.isDualLegRule(rule) ? rule.tradingsymbol : '')
+            || ''
+        ).trim().toUpperCase();
+
+        if (state === 'IN_POSITION' && this.riskService?.positions && activeTradeSym && !this.riskService.positions.has(activeTradeSym)) {
+            this.activeEntries.delete(legKey);
+            state = 'SCANNING_GREEN_ENTRY';
+            this.ruleStates.set(legKey, state);
+        }
+
+        if (this.riskService?.canTrade?.() === false) {
+            this.ruleStates.set(legKey, 'RISK_LOCKED');
+            this.syncAggregateRuleState(rule);
+            return;
+        }
+
+        if (nowMinutes >= squareOff) {
+            if (state === 'IN_POSITION') {
+                await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey });
+            } else {
+                this.ruleStates.set(legKey, 'SQUARED_OFF');
+            }
+            this.syncAggregateRuleState(rule);
+            return;
+        }
+
+        if (nowMinutes < start) {
+            if (state !== 'IN_POSITION') {
+                state = 'WAITING_FOR_START_TIME';
+                this.ruleStates.set(legKey, state);
+            }
+        } else if (nowMinutes >= noEntry) {
+            if (state !== 'IN_POSITION') {
+                this.ruleStates.set(legKey, 'NO_NEW_ENTRIES');
+                this.syncAggregateRuleState(rule);
+                return;
+            }
+        } else if (state === 'WAITING_FOR_START_TIME' || state === 'NO_NEW_ENTRIES') {
+            state = 'SCANNING_GREEN_ENTRY';
+            this.ruleStates.set(legKey, state);
+        }
+
+        if (state === 'SCANNING_GREEN_ENTRY') {
+            if (this.evaluateEntry(rule, candle, tickMode, legKey, signalSymbolOverride)) {
+                await this.dispatchAlgoEntry(rule, candle, {
+                    legKey,
+                    optionTypeOverride: optionType,
+                    preResolvedContract
+                });
+            }
+        } else if (state === 'IN_POSITION') {
+            if (this.evaluateExit(rule, candle, tickMode, signalSymbolOverride)) {
+                await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey });
+            }
+        }
+        this.syncAggregateRuleState(rule);
     }
 
     async processCandleEvent(event) {
@@ -797,18 +1021,122 @@ export class CentralSignalManager extends EventEmitter {
         const rules = this.ruleStore ? await this.ruleStore.list() : [];
         const nowMinutes = this.istMinutes(now);
         const isClose = event?.type === 'candle:final';
+        const tickMode = !isClose;
         const eventSymbol = String(event?.symbol || '').trim().toUpperCase();
         const eventToken = String(event?.symboltoken || '').trim();
+        const candle = event?.candle;
 
         for (const rule of rules) {
             if (!rule.enabled) {
-                if (this.ruleStates.get(rule.id) !== 'IN_POSITION') {
-                    this.ruleStates.set(rule.id, 'DISABLED');
+                for (const k of this.getLegKeys(rule)) {
+                    if (this.ruleStates.get(k) !== 'IN_POSITION') {
+                        this.ruleStates.set(k, 'DISABLED');
+                    }
                 }
+                this.syncAggregateRuleState(rule);
                 continue;
             }
             if (rule.timeframe !== event?.interval) continue;
 
+            // Simultaneous BOTH (Call CE + Put PE) execution
+            if (this.isDualLegRule(rule)) {
+                const pair = await this.resolveBothStrikesForRule(rule, false);
+
+                if (rule.signalSource === 'SPOT') {
+                    const spotInst = this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
+                    const spotSym = String(spotInst?.symbol || '').trim().toUpperCase();
+                    const spotTok = String(spotInst?.token || '').trim();
+                    const matchesSpot = (spotSym && eventSymbol === spotSym) || (spotTok && eventToken && eventToken === spotTok);
+                    if (!matchesSpot) continue;
+
+                    const ceKey = `${rule.id}:CE`;
+                    const peKey = `${rule.id}:PE`;
+                    const start = this.parseTime(rule.schedule?.startTime, 9 * 60 + 20);
+                    const noEntry = this.parseTime(rule.schedule?.noNewEntryAfter, 14 * 60 + 45);
+                    const squareOff = this.parseTime(rule.schedule?.squareOffTime, 15 * 60 + 15);
+
+                    for (const k of [ceKey, peKey]) {
+                        const activeSym = String(this.activeEntries.get(k)?.symbol || '').toUpperCase();
+                        if (this.ruleStates.get(k) === 'IN_POSITION' && this.riskService?.positions && activeSym && !this.riskService.positions.has(activeSym)) {
+                            this.activeEntries.delete(k);
+                            this.ruleStates.set(k, 'SCANNING_GREEN_ENTRY');
+                        }
+                    }
+
+                    if (this.riskService?.canTrade?.() === false) {
+                        this.ruleStates.set(ceKey, 'RISK_LOCKED');
+                        this.ruleStates.set(peKey, 'RISK_LOCKED');
+                        this.syncAggregateRuleState(rule);
+                        continue;
+                    }
+
+                    if (nowMinutes >= squareOff) {
+                        if (this.ruleStates.get(ceKey) === 'IN_POSITION') await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey: ceKey });
+                        else this.ruleStates.set(ceKey, 'SQUARED_OFF');
+                        if (this.ruleStates.get(peKey) === 'IN_POSITION') await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey: peKey });
+                        else this.ruleStates.set(peKey, 'SQUARED_OFF');
+                        this.syncAggregateRuleState(rule);
+                        continue;
+                    }
+
+                    for (const k of [ceKey, peKey]) {
+                        const st = this.ruleStates.get(k) || 'WAITING_FOR_START_TIME';
+                        if (nowMinutes < start && st !== 'IN_POSITION') this.ruleStates.set(k, 'WAITING_FOR_START_TIME');
+                        else if (nowMinutes >= noEntry && st !== 'IN_POSITION') this.ruleStates.set(k, 'NO_NEW_ENTRIES');
+                        else if (nowMinutes >= start && nowMinutes < noEntry && (st === 'WAITING_FOR_START_TIME' || st === 'NO_NEW_ENTRIES')) {
+                            this.ruleStates.set(k, 'SCANNING_GREEN_ENTRY');
+                        }
+                    }
+
+                    const spotGreen = this.evaluateEntry(rule, candle, tickMode, ceKey, spotInst?.symbol);
+                    const spotRed = this.evaluateExit(rule, candle, tickMode, spotInst?.symbol);
+
+                    // Spot Green -> Exit PE if open, Enter CE if scanning
+                    if (spotGreen) {
+                        if (this.ruleStates.get(peKey) === 'IN_POSITION') {
+                            await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: peKey });
+                        }
+                        if (this.ruleStates.get(ceKey) === 'SCANNING_GREEN_ENTRY' && this.lastExitedCandleTime.get(ceKey) !== candle?.time) {
+                            await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
+                        }
+                    } else if (spotRed) {
+                        // Spot Red -> Exit CE if open, Enter PE if scanning
+                        if (this.ruleStates.get(ceKey) === 'IN_POSITION') {
+                            await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: ceKey });
+                        }
+                        if (this.ruleStates.get(peKey) === 'SCANNING_GREEN_ENTRY' && this.lastExitedCandleTime.get(peKey) !== candle?.time) {
+                            await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
+                        }
+                    }
+                    this.syncAggregateRuleState(rule);
+                    continue;
+                }
+
+                // Default CONTRACT mode: evaluate Call (CE) candle and Put (PE) candle independently & simultaneously
+                for (const optType of ['CE', 'PE']) {
+                    const legKey = `${rule.id}:${optType}`;
+                    const legContract = this.activeEntries.get(legKey) || pair[optType] || rule.resolvedContracts?.[optType];
+                    if (!legContract?.symbol && !legContract?.token) continue;
+                    const legSym = String(legContract.symbol || '').trim().toUpperCase();
+                    const legTok = String(legContract.token || '').trim();
+                    const matchesLeg = (legSym && eventSymbol === legSym) || (legTok && eventToken && eventToken === legTok);
+                    if (!matchesLeg) continue;
+
+                    await this.processSingleLegScheduleAndSignal({
+                        rule,
+                        legKey,
+                        optionType: optType,
+                        preResolvedContract: pair[optType] || legContract,
+                        signalSymbolOverride: legContract.symbol,
+                        candle,
+                        nowMinutes,
+                        tickMode
+                    });
+                }
+                continue;
+            }
+
+            // Single-leg rule (Direct Stock/IPO or single CE / single PE)
             const signalInst = this.getSignalSourceInstrument(rule);
             const ruleSym = String(signalInst?.symbol || rule.tradingsymbol || '').trim().toUpperCase();
             const ruleTok = String(signalInst?.token || rule.symboltoken || '').trim();
@@ -816,64 +1144,15 @@ export class CentralSignalManager extends EventEmitter {
             const matchesSym = Boolean(ruleSym && eventSymbol === ruleSym);
             const matchesTok = Boolean(ruleTok && eventToken && eventToken === ruleTok);
             if (!matchesSym && !matchesTok) continue;
-            if (this.inFlightRules.has(rule.id)) continue;
 
-            let state = this.ruleStates.get(rule.id) || 'WAITING_FOR_START_TIME';
-            const start = this.parseTime(rule.schedule?.startTime, 9 * 60 + 20);
-            const noEntry = this.parseTime(rule.schedule?.noNewEntryAfter, 14 * 60 + 45);
-            const squareOff = this.parseTime(rule.schedule?.squareOffTime, 15 * 60 + 15);
-
-            // Sync if a position tracked by riskService was manually closed outside the algo.
-            const activeTradeSym = String(this.activeEntries.get(rule.id)?.symbol || rule.tradingsymbol || '').trim().toUpperCase();
-            if (state === 'IN_POSITION' && this.riskService?.positions && activeTradeSym && !this.riskService.positions.has(activeTradeSym)) {
-                this.activeEntries.delete(rule.id);
-                state = 'SCANNING_GREEN_ENTRY';
-                this.ruleStates.set(rule.id, state);
-            }
-
-            if (this.riskService?.canTrade?.() === false) {
-                state = 'RISK_LOCKED';
-                this.ruleStates.set(rule.id, state);
-                continue;
-            }
-
-            const candle = event?.candle;
-
-            if (nowMinutes >= squareOff) {
-                if (state === 'IN_POSITION') {
-                    await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle);
-                } else {
-                    this.ruleStates.set(rule.id, 'SQUARED_OFF');
-                }
-                continue;
-            }
-
-            if (nowMinutes < start) {
-                if (state !== 'IN_POSITION') {
-                    state = 'WAITING_FOR_START_TIME';
-                    this.ruleStates.set(rule.id, state);
-                }
-            } else if (nowMinutes >= noEntry) {
-                if (state !== 'IN_POSITION') {
-                    state = 'NO_NEW_ENTRIES';
-                    this.ruleStates.set(rule.id, state);
-                    continue;
-                }
-            } else if (state === 'WAITING_FOR_START_TIME' || state === 'NO_NEW_ENTRIES') {
-                state = 'SCANNING_GREEN_ENTRY';
-                this.ruleStates.set(rule.id, state);
-            }
-
-            const tickMode = !isClose;
-            if (state === 'SCANNING_GREEN_ENTRY') {
-                if (this.evaluateEntry(rule, candle, tickMode)) {
-                    await this.dispatchAlgoEntry(rule, candle);
-                }
-            } else if (state === 'IN_POSITION') {
-                if (this.evaluateExit(rule, candle, tickMode)) {
-                    await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle);
-                }
-            }
+            await this.processSingleLegScheduleAndSignal({
+                rule,
+                legKey: rule.id,
+                optionType: rule.strikeSelection?.enabled ? rule.strikeSelection.optionType : null,
+                candle,
+                nowMinutes,
+                tickMode
+            });
         }
         this.emitStatus();
     }

@@ -46,12 +46,12 @@ const accountManager = new MultiAccountManager({
     feedStateProvider: () => feedHealthManager?.getState?.() || { state: 'DISCONNECTED' }
 });
 const instrumentService = new InstrumentMasterService();
-const accountService = new AccountPollingService(sessionManager);
+let brokerRouter;
+const accountService = new AccountPollingService(sessionManager, () => !(brokerRouter?.isPaperMode?.() ?? true));
 
 const feedHealthManager = new FeedHealthManager();
 
 const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS);
-let brokerRouter;
 const liveBroker = new LiveBroker(
     sessionManager,
     () => brokerRouter?.isPaperMode?.() ?? true,

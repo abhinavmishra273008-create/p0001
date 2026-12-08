@@ -18,10 +18,12 @@ export class AccountPollingService extends EventEmitter {
     };
     timer = null;
     isPolling = false;
+    shouldPoll;
 
-    constructor(sessionManager) {
+    constructor(sessionManager, shouldPoll = () => true) {
         super();
         this.sessionManager = sessionManager;
+        this.shouldPoll = typeof shouldPoll === 'function' ? shouldPoll : () => true;
     }
 
     start(intervalMs = 30_000) {
@@ -45,8 +47,11 @@ export class AccountPollingService extends EventEmitter {
         return this.snapshot;
     }
 
-    async poll() {
+    async poll({ force = false } = {}) {
         if (this.isPolling) {
+            return;
+        }
+        if (!force && !this.shouldPoll()) {
             return;
         }
         this.isPolling = true;
