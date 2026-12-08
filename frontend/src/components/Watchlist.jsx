@@ -1,5 +1,7 @@
 import { useMemo, useState, useEffect, useRef } from 'react';
 import { apiGet } from '../lib/api';
+import { TONE_TEXT, dayChange, formatPct, formatSigned, tickDirection } from '../lib/priceTone';
+import { LivePrice } from './LivePrice';
 
 export function Watchlist({ watchlist, ticks, onAdd, onRemove, onSelect, selectedSymbol }) {
     const [input, setInput] = useState('');
@@ -62,17 +64,20 @@ export function Watchlist({ watchlist, ticks, onAdd, onRemove, onSelect, selecte
 
     const rows = useMemo(() => {
         return watchlist.map((item) => {
-            const data = ticks[item.symbol]?.tick;
-            const close = data?.close ?? 0;
-            const ltp = data?.ltp ?? 0;
-            const change = ltp - close;
-            const changePct = close ? (change / close) * 100 : 0;
+            const record = ticks[item.symbol];
+            const data = record?.tick;
+            const ltp = Number(data?.ltp) || 0;
+            // Colour follows the day change vs previous close. With no close
+            // (LTP-only packet) or no tick yet the row stays neutral.
+            const { change, changePct, tone } = dayChange(ltp, data?.close);
             return {
                 symbol: item.symbol,
                 ltp,
                 change,
                 changePct,
-                stale: ticks[item.symbol]?.stale ?? true
+                tone,
+                lastMove: tickDirection(ltp, record?.prevLtp),
+                stale: record?.stale ?? true
             };
         });
     }, [ticks, watchlist]);
@@ -172,12 +177,16 @@ export function Watchlist({ watchlist, ticks, onAdd, onRemove, onSelect, selecte
                                 </button>
                             </div>
                             <div className="mt-1 flex items-center justify-between text-xs">
-                                <span className="font-semibold text-slate-100">
-                                    {row.ltp > 0 ? `₹${row.ltp.toFixed(2)}` : 'Waiting tick...'}
+                                <span className={`flex items-center gap-1 font-semibold ${row.stale ? 'text-slate-400' : TONE_TEXT[row.tone]}`}>
+                                    {row.ltp > 0 && !row.stale && row.lastMove !== 'flat' && (
+                                        <span aria-hidden="true" className={`text-[9px] ${TONE_TEXT[row.lastMove]}`}>
+                                            {row.lastMove === 'up' ? '▲' : '▼'}
+                                        </span>
+                                    )}
+                                    <LivePrice value={row.ltp} placeholder="Waiting tick..." className={row.ltp > 0 ? '' : 'text-slate-500'} />
                                 </span>
-                                <span className={`font-medium ${row.change >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                    {row.change >= 0 ? '+' : ''}
-                                    {row.change.toFixed(2)} ({row.changePct.toFixed(2)}%)
+                                <span className={`font-medium tabular-nums ${row.stale ? 'text-slate-400' : TONE_TEXT[row.tone]}`}>
+                                    {row.change === null ? '—' : `${formatSigned(row.change)} ${formatPct(row.changePct)}`}
                                 </span>
                             </div>
                             {row.stale && row.ltp > 0 && (

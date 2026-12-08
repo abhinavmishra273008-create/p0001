@@ -1,5 +1,7 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { apiGet, apiPost, apiPut, apiDelete } from '../lib/api';
+import { TONE_TEXT, dayChange } from '../lib/priceTone';
+import { LivePrice } from './LivePrice';
 
 export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOrderPlaced, onAutomateSymbol }) {
     const [side, setSide] = useState('BUY');
@@ -38,9 +40,16 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
         }
     }, [selectedSymbol]);
 
-    const currentLtp = useMemo(() => {
-        return ticks[symbol]?.tick?.ltp || 0;
-    }, [ticks, symbol]);
+    const symbolTick = ticks[symbol];
+    const currentLtp = Number(symbolTick?.tick?.ltp) || 0;
+    const ltpTone = symbolTick?.stale ? 'text-slate-400' : TONE_TEXT[dayChange(currentLtp, symbolTick?.tick?.close).tone];
+
+    // Switching to LIMIT pre-fills the current price so the ticket is ready to send.
+    useEffect(() => {
+        if (orderType === 'LIMIT' && !price && currentLtp > 0) {
+            setPrice(currentLtp.toFixed(2));
+        }
+    }, [orderType]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const effectivePrice = orderType === 'MARKET' ? currentLtp : (parseFloat(price) || currentLtp);
     const orderQuantity = quantity * lotSize;
@@ -66,8 +75,10 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
     }, [activeTab]);
 
     const handleSubmitOrder = async () => {
+        if (submitting) return;
         setSubmitting(true);
         setFeedback(null);
+        const startedAt = performance.now();
         try {
             const payload = {
                 confirm: true,
@@ -80,9 +91,11 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
             };
 
             const result = await apiPost('/api/trade/order', payload);
+            const roundTripMs = Math.round(performance.now() - startedAt);
+            const brokerMs = Number.isFinite(result?.latencyMs) ? ` · broker ${result.latencyMs}ms` : '';
             setFeedback({
                 type: 'success',
-                message: `${brokerMode === 'PAPER' ? '📝 Paper Trade' : '🟢 Real Trade'} executed! ID: ${result.orderId || 'SUCCESS'}`
+                message: `${brokerMode === 'PAPER' ? '📝 Paper' : '🟢 Real'} ${side} ${orderQuantity} ${payload.symbol} ${result.message ? `— ${result.message}` : 'placed'} · ID ${result.orderId || '-'} · ${roundTripMs}ms${brokerMs}`
             });
             setShowConfirm(false);
             if (onOrderPlaced) onOrderPlaced(result);
@@ -176,7 +189,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                 </div>
                 {currentLtp > 0 && (
                     <span className="text-xs text-slate-400">
-                        LTP: <strong className="text-cyan-300">₹{currentLtp.toFixed(2)}</strong>
+                        LTP: <strong className={ltpTone}><LivePrice value={currentLtp} /></strong>
                     </span>
                 )}
             </div>
@@ -471,6 +484,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                             </button>
                             <button
                                 type="button"
+                                autoFocus
                                 disabled={submitting}
                                 onClick={handleSubmitOrder}
                                 className={`py-2 text-xs font-bold rounded-lg ${

@@ -86,9 +86,30 @@ const brokerReconciliationService = new BrokerReconciliationService({
 });
 const watchlist = new Map();
 const latestTicks = new Map();
+// Plain-object mirror of latestTicks, kept in step on every write so readers
+// (option chain, signal manager, order route) never rebuild it per call.
+// Treat as read-only outside this file.
+const latestTickRecord = Object.create(null);
+// Symbols whose tick changed since the last broadcast, and symbols removed.
+const dirtyTickSymbols = new Set();
+const removedTickSymbols = new Set();
+
+function setLatestTick(key, record) {
+    latestTicks.set(key, record);
+    latestTickRecord[key] = record;
+    dirtyTickSymbols.add(key);
+    removedTickSymbols.delete(key);
+}
+
+function deleteLatestTick(key) {
+    if (!latestTicks.delete(key)) return;
+    delete latestTickRecord[key];
+    dirtyTickSymbols.delete(key);
+    removedTickSymbols.add(key);
+}
 
 function getLatestTickRecord() {
-    return Object.fromEntries(latestTicks.entries());
+    return latestTickRecord;
 }
 
 const algoRuleStore = new AlgoRuleStore();
@@ -114,20 +135,29 @@ let streamState = 'DISCONNECTED';
 const streamClient = new SmartStreamClient(sessionManager, {
     onTick: (symbol, tick) => {
         const key = symbol.symbol;
-        latestTicks.set(key, {
+        const now = Date.now();
+        const previous = latestTicks.get(key);
+        // `prevLtp` lets the UI colour the last move (uptick green / downtick red)
+        // even when two broadcasts arrive with the same day-change sign.
+        const prevLtp = Number(previous?.tick?.ltp) > 0 && previous.tick.ltp !== tick?.ltp
+            ? previous.tick.ltp
+            : (previous?.prevLtp ?? null);
+        setLatestTick(key, {
             tick,
-            updatedAt: Date.now(),
+            prevLtp,
+            updatedAt: now,
             stale: false
         });
         feedHealthManager.onTickReceived();
         const liveLtp = Number(tick?.ltp || 0);
         paperBroker.updateLtp?.(symbol.symbol, liveLtp);
         if (liveLtp > 0) {
-            void riskManagementService.processTick(symbol.symbol, liveLtp);
+            void riskManagementService.processTick(symbol.symbol, liveLtp).catch((error) => {
+                logError('Risk tick processing failed', { symbol: key, error: error instanceof Error ? error.message : String(error) });
+            });
         }
+        // Emits candle:update, which is what streams the live bar to charts.
         candleAggregator.processTick(symbol, tick);
-
-        broadcastChartTick(symbol.symbol);
     },
     onStatus: (state) => {
         streamState = state;
@@ -167,7 +197,6 @@ const clientChartSubscriptions = new Map();
 const chartRetryTimers = new Map();
 const CHART_MAX_RETRIES = 30;
 const CHART_RETRY_MAX_MS = 60_000;
-const chartBroadcastAt = new Map();
 const dashboardAuth = { record: null };
 
 function clearChartRetry(socket, key = null) {
@@ -189,42 +218,6 @@ function localChartCandles(symbol, interval) {
     const active = candleAggregator.getActiveCandle(symbol, interval);
     const merged = active ? [...history, active] : history;
     return merged.slice(-chartCandleLimit(interval));
-}
-
-function broadcastChartTick(symbolName) {
-    const now = Date.now();
-    const wanted = symbolName.toUpperCase();
-    const intervals = new Set();
-    for (const subs of clientChartSubscriptions.values()) {
-        for (const sub of subs) {
-            const splitAt = sub.lastIndexOf(':');
-            if (splitAt <= 0) continue;
-            const name = sub.slice(0, splitAt);
-            const interval = sub.slice(splitAt + 1);
-            if (name.toUpperCase() === wanted) intervals.add(interval);
-        }
-    }
-
-    for (const interval of intervals) {
-        const key = `${symbolName}:${interval}`;
-        const lastSent = chartBroadcastAt.get(key) || 0;
-        if (now - lastSent < 300) continue;
-        const candle = candleAggregator.getActiveCandle(symbolName, interval)
-            || candleAggregator.getHistory(symbolName, interval).at(-1);
-        if (!candle) continue;
-        chartBroadcastAt.set(key, now);
-        const payload = JSON.stringify({
-            type: 'chart:update',
-            symbol: symbolName,
-            interval,
-            candle
-        });
-        for (const [socket, subs] of clientChartSubscriptions) {
-            if (socket.readyState !== 1 || socket.bufferedAmount > 256_000) continue;
-            if (!subs.has(key)) continue;
-            socket.send(payload);
-        }
-    }
 }
 
 function publishChart(socket, symbolRef, interval, canonical, { allowBroker = true, retryCount = 0 } = {}) {
@@ -413,7 +406,9 @@ candleAggregator.on('candle:update', ({ symbol, interval, candle }) => {
     });
 
     for (const [client, subs] of clientChartSubscriptions.entries()) {
-        if (client.readyState === 1 && subs.has(key)) {
+        // A slow browser tab must not build an unbounded send queue; the next
+        // update carries the full bar, so skipping one loses nothing.
+        if (client.readyState === 1 && subs.has(key) && client.bufferedAmount < 256_000) {
             client.send(payload);
         }
     }
@@ -489,6 +484,18 @@ async function publishAccountSnapshot() {
         return;
     }
     broadcastAccountPayload(accountService.getSnapshot());
+}
+
+// Coalesce bursts (multi-leg fills, exits) into one snapshot push.
+let accountPushTimer = null;
+function scheduleAccountSnapshot() {
+    if (accountPushTimer) return;
+    accountPushTimer = setTimeout(() => {
+        accountPushTimer = null;
+        void publishAccountSnapshot().catch((error) => {
+            logError('Account snapshot push failed', { error: error instanceof Error ? error.message : String(error) });
+        });
+    }, 50);
 }
 
 // Broadcast account updates over WebSocket to eliminate REST polling
@@ -665,10 +672,12 @@ async function bootstrap() {
         },
         removeFromWatchlist: (symbol) => {
             watchlist.delete(symbol);
-            latestTicks.delete(symbol);
+            deleteLatestTick(symbol);
             broadcastWatchlist();
         },
-        getLatestTicks: getLatestTickRecord
+        getLatestTicks: getLatestTickRecord,
+        getLatestTick: (symbol) => latestTicks.get(symbol) || null,
+        onOrderExecuted: scheduleAccountSnapshot
         });
     });
 
@@ -711,25 +720,52 @@ async function bootstrap() {
     app.get('/ws', { websocket: true }, wsHandler);
     app.get('/wss', { websocket: true }, wsHandler);
 
-    // 250ms periodic tick broadcast for live watchlist & status
+    // Tick broadcast every 150ms carrying only symbols that changed (delta).
+    // Clients merge deltas into the full map they received in `bootstrap`.
+    // Previously the whole map (with 10-level depth per symbol) went out every
+    // 250ms whether or not anything moved.
+    const TICK_BROADCAST_MS = 150;
+    let lastFeedSignature = '';
+    let lastHeartbeatAt = 0;
     const tickBroadcastTimer = setInterval(() => {
         const now = Date.now();
         for (const [symbol, value] of latestTicks.entries()) {
             const stale = now - value.updatedAt > 10_000;
             if (stale !== value.stale) {
-                latestTicks.set(symbol, { ...value, stale });
+                setLatestTick(symbol, { ...value, stale });
             }
         }
+        const feedState = feedHealthManager.getState();
+        const feedSignature = `${feedState.state}:${feedState.isStale}`;
+        const hasChanges = dirtyTickSymbols.size > 0 || removedTickSymbols.size > 0;
+        const heartbeatDue = now - lastHeartbeatAt >= 1_000;
+        if (!hasChanges && feedSignature === lastFeedSignature && !heartbeatDue) return;
+        lastFeedSignature = feedSignature;
+        lastHeartbeatAt = now;
+
+        const changed = {};
+        for (const symbol of dirtyTickSymbols) {
+            const record = latestTicks.get(symbol);
+            if (record) changed[symbol] = record;
+        }
+        const removed = Array.from(removedTickSymbols);
+        dirtyTickSymbols.clear();
+        removedTickSymbols.clear();
+
         const payload = JSON.stringify({
             type: 'ticks',
-            streamState: feedHealthManager.getState().state,
-            feedState: feedHealthManager.getState(),
-            ticks: getLatestTickRecord(),
+            delta: true,
+            streamState: feedState.state,
+            feedState,
+            ticks: changed,
+            removed,
             serverTime: now
         });
         for (const client of wsClients) {
             if (client.readyState !== 1) continue;
             if (client.bufferedAmount > 1_000_000) {
+                // A client this far behind has missed deltas; drop it so it
+                // reconnects and receives a fresh full bootstrap snapshot.
                 client.terminate();
                 wsClients.delete(client);
                 clientChartSubscriptions.delete(client);
@@ -737,7 +773,7 @@ async function bootstrap() {
             }
             client.send(payload);
         }
-    }, 250);
+    }, TICK_BROADCAST_MS);
 
     feedHealthManager.start();
     await instrumentService.init();
@@ -782,6 +818,7 @@ async function bootstrap() {
         feedHealthManager.stop();
         streamClient.stop();
         orderStreamClient.stop();
+        await indicatorSettingsStore.flush?.();
         await app.close();
         process.exit(0);
     };
@@ -875,7 +912,7 @@ async function handleClientMessage(socket, raw) {
             const symbolRef = instrumentService.getBySymbol(message.symbol);
             if (!symbolRef) return;
             watchlist.delete(symbolRef.symbol);
-            latestTicks.delete(symbolRef.symbol);
+            deleteLatestTick(symbolRef.symbol);
             broadcastWatchlist();
             void syncBrokerSubscriptions();
             return;

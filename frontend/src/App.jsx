@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost, setAuthToken } from './lib/api';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle } from './lib/indicators';
 import { useBackendSocket } from './hooks/useBackendSocket';
+import { TONE_PANEL, TONE_TEXT, formatSignedInr, liveTickOf, toneOf } from './lib/priceTone';
 import { Watchlist } from './components/Watchlist';
 import { SymbolDetail } from './components/SymbolDetail';
 import { AccountPanel } from './components/AccountPanel';
@@ -430,6 +431,13 @@ export default function App() {
                         </button>
                     </div>
 
+                    <span
+                        className={`badge border tabular-nums ${TONE_PANEL[toneOf(dayPnl)]} ${TONE_TEXT[toneOf(dayPnl)]}`}
+                        title="Day P&L (live)"
+                    >
+                        P&amp;L {formatSignedInr(dayPnl)}
+                    </span>
+
                     <span className={connectionBadgeClass}>{connectionState}</span>
 
                     <span className={`badge ${marketHours?.open ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-300 border border-slate-700'}`}>
@@ -699,8 +707,7 @@ function computeLiveDayPnl(accountSnapshot, ticks) {
     for (const pos of openPositions) {
         const sym = pos.tradingsymbol || pos.symbolname || pos.symbol;
         const packet = sym ? ticks?.[sym] : null;
-        const liveTick = (!packet?.stale && packet?.tick) ? packet.tick : (!packet?.stale ? packet : null);
-        const liveLtp = Number(liveTick?.ltp);
+        const liveLtp = Number(liveTickOf(packet)?.ltp);
         if (!Number.isFinite(liveLtp) || liveLtp <= 0) continue;
         const netQty = parseInt(pos.netqty ?? pos.quantity ?? '0', 10);
         if (!netQty) continue;

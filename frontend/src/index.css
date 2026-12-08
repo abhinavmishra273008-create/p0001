@@ -24,3 +24,36 @@ body {
 .badge {
   @apply rounded-full px-3 py-1 text-xs font-semibold tracking-wide;
 }
+
+/* Tick flash: green background on uptick, red on downtick, fading out. */
+.price-flash {
+  display: inline-block;
+  border-radius: 0.25rem;
+  padding: 0 0.2rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-flash-up {
+  animation: price-flash-up 700ms ease-out;
+}
+
+.price-flash-down {
+  animation: price-flash-down 700ms ease-out;
+}
+
+@keyframes price-flash-up {
+  0% { background-color: rgba(16, 185, 129, 0.45); }
+  100% { background-color: transparent; }
+}
+
+@keyframes price-flash-down {
+  0% { background-color: rgba(244, 63, 94, 0.45); }
+  100% { background-color: transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .price-flash-up,
+  .price-flash-down {
+    animation: none;
+  }
+}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { apiDelete, apiGet, apiPost } from '../lib/api';
+import { formatSignedInr, toneText } from '../lib/priceTone';
 
 export function MultiAccountPanel({ selectedSymbol = '' }) {
     const [accounts, setAccounts] = useState([]);
@@ -126,7 +127,7 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
                             <div className="rounded bg-slate-950 p-2"><div className="text-slate-500">Lot source</div><div className="font-bold text-slate-200">Broker master</div></div>
                         </div>
                         <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div className="rounded bg-slate-950 p-2"><div className="text-slate-500">Day P&amp;L</div><div className={`font-bold ${(account.snapshot?.dayPnl || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>₹{Number(account.snapshot?.dayPnl || 0).toFixed(2)}</div></div>
+                            <div className="rounded bg-slate-950 p-2"><div className="text-slate-500">Day P&amp;L</div><div className={`font-bold tabular-nums ${toneText(account.snapshot?.dayPnl)}`}>{formatSignedInr(account.snapshot?.dayPnl ?? 0)}</div></div>
                             <div className="rounded bg-slate-950 p-2"><div className="text-slate-500">Positions</div><div className="font-bold text-slate-200">{account.snapshot?.positions?.length || 0}</div></div>
                         </div>
                         {account.lastError && <div className="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[10px] text-amber-300">{account.lastError}</div>}

@@ -19,7 +19,9 @@ const MAX_BUCKET_PAUSE_MS = 120_000;
 export const BROKER_PRIORITY = {
     background: 0,
     interactive: 5,
-    chart: 10
+    chart: 10,
+    // Order placement/modify/cancel must never queue behind reads.
+    order: 100
 };
 
 export const BROKER_LIMITS = {
@@ -97,6 +99,14 @@ export class AngelRateGate {
         this.cache = new Map();
         this.strikes = new Map();
         this.seq = 0;
+        this.wakeSleeper = null;
+    }
+
+    /** Interrupt the pump's idle sleep so a newly queued item is considered immediately. */
+    wake() {
+        const resolve = this.wakeSleeper;
+        this.wakeSleeper = null;
+        if (resolve) resolve();
     }
 
     delayFor(bucket, now = this.now()) {
@@ -184,13 +194,16 @@ export class AngelRateGate {
             dedupeKey,
             cacheTtlMs,
             retryable,
-            priority: Number(priority) || 0,
+            priority: bucket === 'orderMutations'
+                ? Math.max(BROKER_PRIORITY.order, Number(priority) || 0)
+                : (Number(priority) || 0),
             seq: this.seq += 1,
             attempt: 0,
             notBefore: 0,
             ...settle
         });
-        void this.pump();
+        if (this.pumping) this.wake();
+        else void this.pump();
         return promise.finally(() => {
             if (dedupeKey && this.inflight.get(dedupeKey) === promise) this.inflight.delete(dedupeKey);
         });
@@ -221,7 +234,11 @@ export class AngelRateGate {
                     wait = Math.min(wait, delay);
                 }
                 if (readyIndex === -1) {
-                    await this.sleep(wait);
+                    await Promise.race([
+                        this.sleep(wait),
+                        new Promise((resolve) => { this.wakeSleeper = resolve; })
+                    ]);
+                    this.wakeSleeper = null;
                     continue;
                 }
                 const item = this.queue.splice(readyIndex, 1)[0];

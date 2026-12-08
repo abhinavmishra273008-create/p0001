@@ -1,6 +1,9 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+const TERMINAL_STATUSES = new Set(['COMPLETE', 'REJECTED', 'CANCELLED']);
+const TERMINAL_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+
 export class DurableOrderStore {
     constructor({ filePath = path.join(process.cwd(), '.data', 'order-intents.json') } = {}) {
         this.filePath = filePath;
@@ -22,14 +25,32 @@ export class DurableOrderStore {
         this.loaded = true;
     }
 
+    /**
+     * Terminal intents (COMPLETE/REJECTED/CANCELLED) older than the retention
+     * window are dropped so the file written before every live order stays
+     * small. PENDING/UNKNOWN/OPEN/SUBMITTED intents are always kept because
+     * reconciliation depends on them. The audit log keeps the full history.
+     */
+    pruneTerminal(now = Date.now()) {
+        for (const [id, intent] of this.intents) {
+            if (!TERMINAL_STATUSES.has(String(intent.status || '').toUpperCase())) continue;
+            const updated = Date.parse(intent.updatedAt || intent.createdAt || '') || 0;
+            if (now - updated > TERMINAL_RETENTION_MS) this.intents.delete(id);
+        }
+    }
+
     async persist() {
-        await mkdir(path.dirname(this.filePath), { recursive: true });
+        if (!this.dirReady) {
+            await mkdir(path.dirname(this.filePath), { recursive: true });
+            this.dirReady = true;
+        }
+        this.pruneTerminal();
         const tempPath = `${this.filePath}.tmp`;
         const payload = JSON.stringify({
             version: 1,
             updatedAt: new Date().toISOString(),
             intents: Array.from(this.intents.values())
-        }, null, 2);
+        });
         await writeFile(tempPath, payload, { mode: 0o600 });
         await rename(tempPath, this.filePath);
     }

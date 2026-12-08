@@ -13,16 +13,32 @@ function tickOi(row) {
     return row?.tick?.openInterest ?? row?.openInterest;
 }
 
-function sameTicks(prev, next) {
-    const prevKeys = Object.keys(prev || {});
-    const nextKeys = Object.keys(next || {});
-    if (prevKeys.length !== nextKeys.length) return false;
-    for (const key of nextKeys) {
-        const a = prev[key];
-        const b = next[key];
-        if (!a || tickLtp(a) !== tickLtp(b) || tickVolume(a) !== tickVolume(b) || tickOi(a) !== tickOi(b) || a.stale !== b.stale) return false;
+function sameTick(a, b) {
+    return Boolean(a && b)
+        && tickLtp(a) === tickLtp(b)
+        && tickVolume(a) === tickVolume(b)
+        && tickOi(a) === tickOi(b)
+        && a.stale === b.stale;
+}
+
+/**
+ * Merge a delta (`{ SYMBOL: record }` plus a `removed` list) into the current
+ * map. Returns the same object when nothing visible changed so React skips
+ * the render; otherwise a new object that reuses unchanged records.
+ */
+function mergeTicks(prev, changed, removed) {
+    let next = null;
+    for (const [symbol, record] of Object.entries(changed || {})) {
+        if (sameTick(prev[symbol], record)) continue;
+        if (!next) next = { ...prev };
+        next[symbol] = record;
     }
-    return true;
+    for (const symbol of removed || []) {
+        if (!(symbol in (next || prev))) continue;
+        if (!next) next = { ...prev };
+        delete next[symbol];
+    }
+    return next || prev;
 }
 
 export function useBackendSocket(enabled) {
@@ -97,7 +113,12 @@ export function useBackendSocket(enabled) {
                         setWatchlist(payload.watchlist);
                     }
                     if (payload.ticks) {
-                        setTicks((prev) => (sameTicks(prev, payload.ticks) ? prev : payload.ticks));
+                        if (payload.delta) {
+                            setTicks((prev) => mergeTicks(prev, payload.ticks, payload.removed));
+                        } else {
+                            // Full snapshot (bootstrap after connect/reconnect) replaces state.
+                            setTicks(payload.ticks);
+                        }
                     }
                     if (payload.type === 'account:snapshot' && payload.snapshot) {
                         setAccountSnapshot(payload.snapshot);

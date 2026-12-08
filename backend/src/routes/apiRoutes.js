@@ -15,16 +15,33 @@ const candleSchema = z.object({
     symbol: z.string().optional()
 });
 
+// Manual dashboard orders may be MARKET or LIMIT. Automated orders are held to
+// LIMIT-only by LiveBroker.validateOrderParams, independent of this schema.
 const orderSchema = z.object({
     confirm: z.literal(true),
     symbol: z.string().min(1),
     side: z.enum(['BUY', 'SELL']),
-    orderType: z.enum(['LIMIT']).default('LIMIT'),
+    orderType: z.enum(['MARKET', 'LIMIT']).default('MARKET'),
     productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
     variety: z.enum(['NORMAL', 'AMO']).optional(),
     quantity: z.number().int().positive(),
     price: z.number().positive().optional()
+}).refine((order) => order.orderType !== 'LIMIT' || Number(order.price) > 0, {
+    message: 'A LIMIT order needs a price greater than zero.',
+    path: ['price']
 });
+
+const AUDIT_DIR = path.join(process.cwd(), 'audit');
+let auditDirPromise = null;
+function ensureAuditDir() {
+    if (!auditDirPromise) {
+        auditDirPromise = mkdir(AUDIT_DIR, { recursive: true }).catch((error) => {
+            auditDirPromise = null;
+            throw error;
+        });
+    }
+    return auditDirPromise;
+}
 
 function authTokenFromHeader(header) {
     if (!header) return null;
@@ -379,7 +396,14 @@ export async function registerApiRoutes(app, deps) {
                 error: 'Duplicate order submission detected. Please wait 3 seconds before submitting identical orders.'
             });
         }
-        recentOrderFingerprints.set(fingerprint, now);
+        if (recentOrderFingerprints.size > 500) {
+            for (const [key, at] of recentOrderFingerprints) {
+                if (now - at >= 3000) recentOrderFingerprints.delete(key);
+            }
+        }
+        // The fingerprint is recorded below, once validation passes, so a
+        // rejected request (bad symbol, no price yet) can be retried at once.
+        // Everything between this check and that write is synchronous.
 
         if (env.MAX_ORDER_QTY > 0 && body.quantity > env.MAX_ORDER_QTY) {
             return reply.status(400).send({
@@ -392,8 +416,12 @@ export async function registerApiRoutes(app, deps) {
             return reply.status(404).send({ error: `Symbol "${body.symbol}" not found in instrument directory.` });
         }
 
-        const latestTick = deps.getLatestTicks()[symbolRef.symbol]?.tick;
-        const estPrice = body.price || latestTick?.ltp || 0;
+        // O(1) lookup: never rebuild the whole tick map on the order path.
+        const tickRecord = deps.getLatestTick
+            ? deps.getLatestTick(symbolRef.symbol)
+            : deps.getLatestTicks()[symbolRef.symbol];
+        const freshLtp = !tickRecord?.stale && Number(tickRecord?.tick?.ltp) > 0 ? Number(tickRecord.tick.ltp) : 0;
+        const estPrice = body.price || freshLtp || 0;
         const totalValue = body.quantity * estPrice;
 
         if (env.MAX_ORDER_VALUE > 0 && totalValue > env.MAX_ORDER_VALUE) {
@@ -406,8 +434,22 @@ export async function registerApiRoutes(app, deps) {
         const variety = body.variety || (marketHours.open ? 'NORMAL' : 'AMO');
         const priceStr = body.orderType === 'LIMIT' && body.price ? String(body.price) : '0';
 
+        if (isPaperMode && !(estPrice > 0)) {
+            // Never invent a fill price: a paper fill must reflect a real quote.
+            if (deps.streamClient?.upsertSubscription) {
+                void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
+            }
+            return reply.status(409).send({
+                ok: false,
+                error: `No live price for ${symbolRef.symbol} yet. Subscribed to the feed; retry in a moment or use a LIMIT price.`
+            });
+        }
+
+        recentOrderFingerprints.set(fingerprint, now);
+
         if (isPaperMode) {
-            const paperEntry = estPrice > 0 ? estPrice : 100;
+            const paperEntry = estPrice;
+            const paperStartedAt = Date.now();
             let paperOrderId = `PAPER-${Date.now()}`;
             if (deps.accountManager) {
                 const executed = await deps.accountManager.executeOrder({
@@ -439,11 +481,15 @@ export async function registerApiRoutes(app, deps) {
             if (deps.streamClient?.upsertSubscription) {
                 void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
             }
+            deps.onOrderExecuted?.();
             return {
                 ok: true,
                 orderId: paperOrderId,
                 paperMode: true,
-                message: `Paper trade executed at ₹${paperEntry.toFixed(2)}`
+                latencyMs: Date.now() - paperStartedAt,
+                message: body.orderType === 'LIMIT'
+                    ? `Paper LIMIT order placed at ₹${paperEntry.toFixed(2)}`
+                    : `Paper trade executed at ₹${paperEntry.toFixed(2)}`
             };
         }
 
@@ -471,6 +517,7 @@ export async function registerApiRoutes(app, deps) {
         const intentId = crypto.randomUUID();
         const idempotencyKey = `${fingerprint}:${Math.floor(Date.now() / 3000)}`;
         let intent = null;
+        const auditDirReady = ensureAuditDir();
         if (deps.durableOrderStore) {
             intent = await deps.durableOrderStore.createIntent({
                 intentId,
@@ -489,8 +536,6 @@ export async function registerApiRoutes(app, deps) {
             }
         }
 
-        const auditDir = path.join(process.cwd(), 'audit');
-        await mkdir(auditDir, { recursive: true });
         const auditEntry = {
             at: new Date().toISOString(),
             status: 'PENDING_SUBMISSION',
@@ -499,8 +544,11 @@ export async function registerApiRoutes(app, deps) {
             source: 'trader-dashboard'
         };
 
-        // Persist pre-order intent before communicating with broker
-        await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
+        // Persist pre-order audit before communicating with broker. The audit
+        // directory was created in parallel with the intent write above.
+        await auditDirReady;
+        await appendFile(path.join(AUDIT_DIR, 'orders.log'), JSON.stringify(auditEntry) + '\n');
+        const orderStartedAt = Date.now();
 
         try {
             logInfo('Placing live order with BrokerRouter', { symbol: symbolRef.symbol, side: body.side, quantity: body.quantity });
@@ -529,21 +577,25 @@ export async function registerApiRoutes(app, deps) {
             auditEntry.status = (response && (response.status === true || response.status === 'success' || response.data?.orderid))
                 ? 'SUBMITTED'
                 : 'REJECTED';
+            auditEntry.latencyMs = Date.now() - orderStartedAt;
+            // The broker has answered. Record the outcome without making the
+            // trader wait for disk; each store keeps its own writes ordered.
             if (deps.durableOrderStore && intent) {
-                if (auditEntry.status === 'SUBMITTED') {
-                    await deps.durableOrderStore.markSubmitted(
+                const recorded = auditEntry.status === 'SUBMITTED'
+                    ? deps.durableOrderStore.markSubmitted(
                         intent.intentId,
                         response.data?.orderid || response.data?.uniqueorderid || null,
                         response
-                    );
-                } else {
-                    await deps.durableOrderStore.markRejected(intent.intentId, response);
-                }
+                    )
+                    : deps.durableOrderStore.markRejected(intent.intentId, response);
+                void Promise.resolve(recorded).catch((error) => logError('Order intent update failed', { error: error?.message }));
             }
-            await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
+            void appendFile(path.join(AUDIT_DIR, 'orders.log'), JSON.stringify(auditEntry) + '\n')
+                .catch((error) => logError('Order audit write failed', { error: error?.message }));
 
             if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
                 cachedOrderBook.updatedAt = 0; // Invalidate cache so next fetch gets fresh book immediately
+                deps.onOrderExecuted?.();
                 const orderId = response.data?.orderid || response.data?.uniqueorderid || 'ORDER_PLACED';
                 if (!deps.accountManager) {
                     deps.riskManagementService?.registerEntry({
@@ -564,6 +616,7 @@ export async function registerApiRoutes(app, deps) {
                     ok: true,
                     orderId,
                     data: response.data,
+                    latencyMs: auditEntry.latencyMs,
                     message: response.message || 'Order placed successfully'
                 };
             } else {
@@ -583,7 +636,7 @@ export async function registerApiRoutes(app, deps) {
                 auditEntry.status = reconciled?.status === 'SUBMITTED' ? 'RECONCILED_SUBMITTED' : 'UNKNOWN';
                 auditEntry.brokerOrderId = reconciled?.brokerOrderId || null;
             }
-            await appendFile(path.join(auditDir, 'orders.log'), JSON.stringify(auditEntry) + '\n');
+            await appendFile(path.join(AUDIT_DIR, 'orders.log'), JSON.stringify(auditEntry) + '\n');
 
             return reply.status(504).send({
                 error: 'Order request timed out. No retry was sent. Reconcile the broker Order Book before retrying.',

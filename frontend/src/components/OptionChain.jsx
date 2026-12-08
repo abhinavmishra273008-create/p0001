@@ -2,6 +2,8 @@ import { useState, useEffect, useMemo, useRef } from 'react';
 import { apiGet } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
+import { TONE_TEXT, dayChange, formatPct, formatSigned, liveTickOf, toneOf } from '../lib/priceTone';
+import { LivePrice } from './LivePrice';
 
 export function OptionChain({
     onTradeOption,
@@ -242,10 +244,15 @@ export function OptionChain({
             const mergeSide = (contract, side) => {
                 if (!contract) return null;
                 const packet = ticks?.[contract.symbol];
-                const tick = (!packet?.stale && packet?.tick) ? packet.tick : null;
+                const tick = liveTickOf(packet);
                 const ltp = tick?.ltp > 0 ? Number(tick.ltp) : contract.ltp;
                 const oi = tick?.openInterest > 0 ? Number(tick.openInterest) : contract.oi;
                 const volume = tick?.volume > 0 ? Number(tick.volume) : contract.volume;
+                // Day change must move with the live LTP; the REST snapshot's
+                // change is up to 15s old. Estimated (model) prices get no colour.
+                const live = dayChange(ltp, tick?.close);
+                const change = live.change !== null ? live.change : (contract.estimated ? null : contract.change);
+                const changePct = live.change !== null ? live.changePct : (contract.estimated ? null : contract.changePct);
                 const moneyness = contract.moneyness || (
                     row.strikePrice === atmStrike
                         ? 'ATM'
@@ -253,7 +260,7 @@ export function OptionChain({
                             ? (row.strikePrice < atmStrike ? 'ITM' : 'OTM')
                             : (row.strikePrice > atmStrike ? 'ITM' : 'OTM'))
                 );
-                return { ...contract, ltp, oi, volume, moneyness };
+                return { ...contract, ltp, oi, volume, moneyness, change, changePct, tone: toneOf(change) };
             };
             return {
                 ...row,
@@ -498,7 +505,9 @@ export function OptionChain({
                                         )}
                                     </div>
                                     <p className="text-[11px] text-slate-400 mt-0.5">
-                                        LTP: <strong className="text-cyan-300">₹{activeContract.ltp}</strong> |
+                                        LTP: <strong className={TONE_TEXT[activeContract.tone || 'flat']}>
+                                            <LivePrice value={activeContract.ltp} /> {activeContract.change != null ? formatPct(activeContract.changePct) : ''}
+                                        </strong> |
                                         OI: <strong className="text-slate-200">{activeContract.oi?.toLocaleString?.() ?? 0}</strong> |
                                         IV: <strong className="text-slate-200">{activeContract.iv}%</strong> |
                                         Delta: <strong className="text-slate-200">{activeContract.delta}</strong> |
@@ -683,7 +692,7 @@ export function OptionChain({
                                         <th className="py-2 px-1 text-slate-400 font-semibold">Vol</th>
                                         <th className="py-2 px-1 text-slate-400 font-semibold">IV%</th>
                                         <th className="py-2 px-1 text-slate-400 font-semibold">Delta</th>
-                                        <th className="py-2 px-1 text-emerald-400 font-bold">Call LTP</th>
+                                        <th className="py-2 px-1 text-slate-200 font-bold">Call LTP</th>
                                         <th className="py-2 px-1">Chart</th>
 
                                         {/* STRIKE */}
@@ -693,7 +702,7 @@ export function OptionChain({
 
                                         {/* PUT HEADERS */}
                                         <th className="py-2 px-1">Chart</th>
-                                        <th className="py-2 px-1 text-rose-400 font-bold">Put LTP</th>
+                                        <th className="py-2 px-1 text-slate-200 font-bold">Put LTP</th>
                                         <th className="py-2 px-1 text-slate-400 font-semibold">Delta</th>
                                         <th className="py-2 px-1 text-slate-400 font-semibold">IV%</th>
                                         <th className="py-2 px-1 text-slate-400 font-semibold">Vol</th>
@@ -730,7 +739,8 @@ export function OptionChain({
                                                 {/* Call LTP */}
                                                 <td
                                                     onClick={() => handleSelectContractForChart(c)}
-                                                    className={`py-2 px-1 font-bold text-emerald-400 hover:underline cursor-pointer ${callBg}`}
+                                                    className={`py-2 px-1 font-bold hover:underline cursor-pointer ${TONE_TEXT[c?.tone || 'flat']} ${callBg}`}
+                                                    title={c ? `${c.symbol} day change ${formatSigned(c.change)} ${formatPct(c.changePct)}` : undefined}
                                                 >
                                                     <div className="flex items-center justify-center gap-1">
                                                         {c?.moneyness && (
@@ -744,8 +754,11 @@ export function OptionChain({
                                                                 {c.moneyness}
                                                             </span>
                                                         )}
-                                                        <span>₹{c?.ltp ? c.ltp.toFixed(2) : '-'}</span>
+                                                        <LivePrice value={c?.ltp} />
                                                     </div>
+                                                    {c?.change != null && (
+                                                        <div className="text-[9px] font-medium tabular-nums opacity-90">{formatPct(c.changePct)}</div>
+                                                    )}
                                                 </td>
                                                 {/* Call Chart & Automate Icons */}
                                                 <td className={`py-2 px-1 ${callBg}`}>
@@ -823,10 +836,11 @@ export function OptionChain({
                                                 {/* Put LTP */}
                                                 <td
                                                     onClick={() => handleSelectContractForChart(p)}
-                                                    className={`py-2 px-1 font-bold text-rose-400 hover:underline cursor-pointer ${putBg}`}
+                                                    className={`py-2 px-1 font-bold hover:underline cursor-pointer ${TONE_TEXT[p?.tone || 'flat']} ${putBg}`}
+                                                    title={p ? `${p.symbol} day change ${formatSigned(p.change)} ${formatPct(p.changePct)}` : undefined}
                                                 >
                                                     <div className="flex items-center justify-center gap-1">
-                                                        <span>₹{p?.ltp ? p.ltp.toFixed(2) : '-'}</span>
+                                                        <LivePrice value={p?.ltp} />
                                                         {p?.moneyness && (
                                                             <span className={`text-[9px] font-bold px-1 rounded ${
                                                                 p.moneyness === 'ATM'
@@ -839,6 +853,9 @@ export function OptionChain({
                                                             </span>
                                                         )}
                                                     </div>
+                                                    {p?.change != null && (
+                                                        <div className="text-[9px] font-medium tabular-nums opacity-90">{formatPct(p.changePct)}</div>
+                                                    )}
                                                 </td>
                                                 {/* Put Delta */}
                                                 <td className={`py-2 px-1 text-slate-300 text-[11px] ${putBg}`}>{p?.delta ?? '-'}</td>

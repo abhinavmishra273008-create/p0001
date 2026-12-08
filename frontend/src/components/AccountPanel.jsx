@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { TONE_PANEL, TONE_TEXT, formatPct, formatSignedInr, liveTickOf, toneOf } from '../lib/priceTone';
 
 function parsePositions(positions) {
     return positions.map(pos => {
@@ -71,7 +72,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
     for (const pos of positions) {
         const sym = pos.tradingsymbol || pos.symbolname || pos.symbol;
         const packet = sym ? ticks?.[sym] : null;
-        const liveTick = (!packet?.stale && packet?.tick) ? packet.tick : (!packet?.stale ? packet : null);
+        const liveTick = liveTickOf(packet);
         const liveLtp = safeNumber(liveTick?.ltp, 0);
         if (liveLtp > 0) {
             const netQty = parseInt(pos.netqty ?? pos.quantity ?? '0', 10);
@@ -85,6 +86,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
         }
     }
     const dayPnl = safeNumber(snapshot?.dayPnl) + unrealizedDelta;
+    const dayTone = toneOf(dayPnl);
     const lastUpdated = latestTickAt || snapshot?.updatedAt;
 
     return (
@@ -105,10 +107,10 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                     <div className="text-xl font-bold text-amber-300 mt-1">₹{formatCurrency(margin.utilisedMargin)}</div>
                     <div className="text-[10px] text-slate-500 mt-0.5">Open position debits</div>
                 </div>
-                <div className={`panel p-3 border ${dayPnl >= 0 ? 'border-emerald-500/40 bg-emerald-950/20' : 'border-rose-500/40 bg-rose-950/20'}`}>
+                <div className={`panel p-3 border ${TONE_PANEL[dayTone]}`}>
                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Day Real-Time P&amp;L</div>
-                    <div className={`text-xl font-bold mt-1 ${dayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {dayPnl >= 0 ? '+' : ''}₹{formatCurrency(dayPnl)}
+                    <div className={`text-xl font-bold mt-1 tabular-nums ${TONE_TEXT[dayTone]}`}>
+                        {formatSignedInr(dayPnl)}
                     </div>
                     <div className="text-[10px] text-slate-500 mt-0.5">Updated {lastUpdated ? new Date(lastUpdated).toLocaleTimeString() : 'connecting...'}</div>
                 </div>
@@ -155,7 +157,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                                         const sellPrice = parseFloat(pos.sellavgprice ?? pos.avgnetprice ?? pos.averageprice ?? '0');
                                         const snapLtp = parseFloat(pos.ltp ?? pos.lastprice ?? pos.averageprice ?? '0');
                                         const packet = !isClosed && sym ? ticks?.[sym] : null;
-                                        const liveTick = (!packet?.stale && packet?.tick) ? packet.tick : (!packet?.stale ? packet : null);
+                                        const liveTick = liveTickOf(packet);
                                         const liveLtp = safeNumber(liveTick?.ltp, 0);
                                         const ltp = liveLtp > 0 ? liveLtp : snapLtp;
                                         const pnl = isClosed
@@ -175,7 +177,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                                                 <td className="py-2.5 px-3 text-right text-slate-300">₹{buyPrice.toFixed(2)}</td>
                                                 <td className="py-2.5 px-3 text-right font-medium text-slate-200">{Math.abs(netQty || parseInt(pos.quantity || '0', 10))}</td>
                                                 <td className="py-2.5 px-3 text-right text-cyan-300">₹{ltp.toFixed(2)}</td>
-                                                <td className={`py-2.5 px-3 text-right font-bold ${pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}</td>
+                                                <td className={`py-2.5 px-3 text-right font-bold tabular-nums ${TONE_TEXT[toneOf(pnl)]}`}>{formatSignedInr(pnl)}</td>
                                                 <td className="py-2.5 px-3 text-center"><span className={`rounded px-2 py-0.5 text-[10px] font-bold ${isClosed ? 'bg-slate-700 text-slate-300' : 'bg-emerald-500/15 text-emerald-300'}`}>{status}</span></td>
                                                 <td className="py-2.5 px-3 text-center">
                                                     {!isClosed && netQty !== 0 && onTradeSymbol && (
@@ -210,7 +212,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                                     const currentValue = qty * ltp;
                                     const pnl = parseFloat(h.profitandloss || '0');
                                     const pnlPct = parseFloat(h.pnlpercentage || '0');
-                                    return <tr key={idx} className="border-b border-slate-900/60"><td className="py-2.5 px-3 font-semibold text-slate-100">{h.tradingsymbol || h.symbolname}</td><td className="py-2.5 px-3 text-right">{qty}</td><td className="py-2.5 px-3 text-right">₹{avgCost.toFixed(2)}</td><td className="py-2.5 px-3 text-right text-cyan-300">₹{ltp.toFixed(2)}</td><td className="py-2.5 px-3 text-right">₹{currentValue.toFixed(2)}</td><td className={`py-2.5 px-3 text-right font-bold ${pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)} ({pnlPct.toFixed(2)}%)</td></tr>;
+                                    return <tr key={idx} className="border-b border-slate-900/60"><td className="py-2.5 px-3 font-semibold text-slate-100">{h.tradingsymbol || h.symbolname}</td><td className="py-2.5 px-3 text-right">{qty}</td><td className="py-2.5 px-3 text-right">₹{avgCost.toFixed(2)}</td><td className="py-2.5 px-3 text-right text-cyan-300">₹{ltp.toFixed(2)}</td><td className="py-2.5 px-3 text-right">₹{currentValue.toFixed(2)}</td><td className={`py-2.5 px-3 text-right font-bold tabular-nums ${TONE_TEXT[toneOf(pnl)]}`}>{formatSignedInr(pnl)} {formatPct(pnlPct)}</td></tr>;
                                 })}</tbody>
                             </table>
                         )}
@@ -228,7 +230,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                         <div className="rounded-lg bg-slate-950 p-3 space-y-2 border border-slate-800">
                             <h4 className="font-semibold text-slate-300 border-b border-slate-800 pb-1">Usage Breakdown</h4>
                             <div className="flex justify-between"><span className="text-slate-400">Utilised Margin</span><span className="font-bold text-amber-300">₹{formatCurrency(margin.utilisedMargin)}</span></div>
-                            <div className="flex justify-between"><span className="text-slate-400">Day P&amp;L Status</span><span className={`font-bold ${dayPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>{dayPnl >= 0 ? 'Profit' : 'Loss'} (₹{formatCurrency(Math.abs(dayPnl))})</span></div>
+                            <div className="flex justify-between"><span className="text-slate-400">Day P&amp;L Status</span><span className={`font-bold ${TONE_TEXT[dayTone]}`}>{dayTone === 'up' ? 'Profit' : dayTone === 'down' ? 'Loss' : 'Flat'} (₹{formatCurrency(Math.abs(dayPnl))})</span></div>
                         </div>
                     </div>
                 )}

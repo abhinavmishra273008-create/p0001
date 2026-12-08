@@ -1,5 +1,6 @@
 import Database from 'better-sqlite3';
-import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { cloneDefaultIndicatorSettings, sanitizeIndicatorSettings } from '../../../shared/indicators/defaults.js';
 
@@ -15,6 +16,13 @@ export class IndicatorSettingsStore {
         this.db.pragma('journal_mode = WAL');
         this.initSchema();
         this.jsonFile = path.join(process.cwd(), '.data', 'indicator-settings.json');
+        // Settings are read on every market tick by risk management and on every
+        // candle by the signal manager. Cache the sanitized result per key so the
+        // hot path never touches SQLite or re-validates the whole settings tree.
+        this.cache = new Map();
+        this.mirror = null;
+        this.mirrorWrite = Promise.resolve();
+        this.mirrorTimer = null;
     }
 
     initSchema() {
@@ -49,6 +57,15 @@ export class IndicatorSettingsStore {
     }
 
     getSettings(userId = 'default', strategyId = 'default') {
+        const cacheKey = `${userId}:${strategyId}`;
+        const cached = this.cache.get(cacheKey);
+        if (cached) return cached;
+        const result = this.loadSettings(userId, strategyId);
+        this.cache.set(cacheKey, result);
+        return result;
+    }
+
+    loadSettings(userId, strategyId) {
         const row = this.db
             .prepare('SELECT settings_json FROM indicator_settings WHERE user_id = ? AND strategy_id = ?')
             .get(userId, strategyId);
@@ -88,17 +105,26 @@ export class IndicatorSettingsStore {
             `)
             .run(userId, strategyId, now, changedBy, summary, JSON.stringify(prev), JSON.stringify(clean));
 
-        const mirror = this.readJsonMirror();
+        const result = { settings: clean, warnings };
+        this.cache.set(`${userId}:${strategyId}`, result);
+
+        // The JSON file is only a human-readable backup of SQLite (the source of
+        // truth). Full change history already lives in indicator_change_logs, so
+        // the mirror keeps current settings plus a short summary log, written
+        // asynchronously and coalesced so saves never block the event loop.
+        const mirror = this.mirror || this.readJsonMirror();
         mirror.version = 1;
         mirror.updatedAt = new Date().toISOString();
         mirror.settings = mirror.settings || {};
         mirror.settings[`${userId}:${strategyId}`] = clean;
-        mirror.logs = Array.isArray(mirror.logs) ? mirror.logs : [];
-        mirror.logs.unshift({ timestamp: now, changedBy, summary, oldValue: prev, newValue: clean });
-        mirror.logs = mirror.logs.slice(0, 500);
-        this.writeJsonMirror(mirror);
+        mirror.logs = (Array.isArray(mirror.logs) ? mirror.logs : [])
+            .map(({ timestamp, changedBy: by, summary: text }) => ({ timestamp, changedBy: by, summary: text }));
+        mirror.logs.unshift({ timestamp: now, changedBy, summary });
+        mirror.logs = mirror.logs.slice(0, 100);
+        this.mirror = mirror;
+        this.scheduleMirrorWrite();
 
-        return { settings: clean, warnings };
+        return result;
     }
 
     resetSettings({ userId = 'default', strategyId = 'default', indicatorKey = null, changedBy = 'user' }) {
@@ -198,14 +224,35 @@ export class IndicatorSettingsStore {
         }
     }
 
-    writeJsonMirror(payload) {
-        mkdirSync(path.dirname(this.jsonFile), { recursive: true });
-        const tempPath = `${this.jsonFile}.tmp`;
-        writeFileSync(tempPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
-        renameSync(tempPath, this.jsonFile);
+    scheduleMirrorWrite() {
+        if (this.mirrorTimer) return;
+        this.mirrorTimer = setTimeout(() => {
+            this.mirrorTimer = null;
+            const payload = JSON.stringify(this.mirror);
+            this.mirrorWrite = this.mirrorWrite.catch(() => {}).then(() => this.writeJsonMirror(payload));
+        }, 250);
+        this.mirrorTimer.unref?.();
+    }
+
+    async writeJsonMirror(serialized) {
+        await mkdir(path.dirname(this.jsonFile), { recursive: true });
+        const tempPath = `${this.jsonFile}.${process.pid}.tmp`;
+        await writeFile(tempPath, serialized, { mode: 0o600 });
+        await rename(tempPath, this.jsonFile);
+    }
+
+    async flush() {
+        if (this.mirrorTimer) {
+            clearTimeout(this.mirrorTimer);
+            this.mirrorTimer = null;
+            const payload = JSON.stringify(this.mirror);
+            this.mirrorWrite = this.mirrorWrite.catch(() => {}).then(() => this.writeJsonMirror(payload));
+        }
+        await this.mirrorWrite.catch(() => {});
     }
 
     close() {
+        if (this.mirrorTimer) clearTimeout(this.mirrorTimer);
         this.db.close();
     }
 }
