@@ -546,6 +546,9 @@ async function bootstrap() {
     await candleAggregator.init();
     await riskManagementService.init();
     await signalManager.init();
+    // Move every enabled rule (both CE and PE legs) through start / no-entry /
+    // square-off times on the clock, even before a leg's first candle.
+    signalManager.startScheduleClock(5_000);
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
@@ -814,6 +817,7 @@ async function bootstrap() {
         clearInterval(tickBroadcastTimer);
         accountManager.stopPolling();
         clearInterval(reconciliationTimer);
+        signalManager.stopScheduleClock();
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();

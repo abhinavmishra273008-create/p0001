@@ -8,6 +8,9 @@ import {
     resolveOptionContractByStrike
 } from '../services/optionStrikeService.js';
 
+// States the clock-only schedule step must never overwrite.
+const SCHEDULE_LOCKED_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING', 'RISK_LOCKED', 'DISABLED']);
+
 function istDayKey(date = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
@@ -49,6 +52,8 @@ export class CentralSignalManager extends EventEmitter {
         this.lastExitedCandleTime = new Map();
         this.activeEntries = new Map();
         this.resolvedLegContracts = new Map();
+        this.subscribedLegContracts = new Set();
+        this.scheduleClock = null;
         this.dayKey = istDayKey();
         this.fingerprintTtlMs = 3000;
         this.lastStatusBroadcast = 0;
@@ -936,6 +941,76 @@ export class CentralSignalManager extends EventEmitter {
         }
     }
 
+    /**
+     * Clock-only schedule transition for one leg. Start / no-new-entry /
+     * square-off times depend on the time of day, not on whether this leg's
+     * contract happened to print a candle, so both legs of a simultaneous
+     * CE+PE rule move to SCANNING together. Legs that are trading, locked or
+     * disabled are left alone; signal handling owns those states.
+     */
+    applyScheduleState(rule, legKey, nowMinutes) {
+        if (!rule?.enabled || this.inFlightRules.has(legKey)) return false;
+        const state = this.ruleStates.get(legKey) || 'WAITING_FOR_START_TIME';
+        if (SCHEDULE_LOCKED_STATES.has(state)) return false;
+        const start = this.parseTime(rule.schedule?.startTime, 9 * 60 + 20);
+        const noEntry = this.parseTime(rule.schedule?.noNewEntryAfter, 14 * 60 + 45);
+        const squareOff = this.parseTime(rule.schedule?.squareOffTime, 15 * 60 + 15);
+        let next = state;
+        if (nowMinutes >= squareOff) next = 'SQUARED_OFF';
+        else if (nowMinutes < start) next = 'WAITING_FOR_START_TIME';
+        else if (nowMinutes >= noEntry) next = 'NO_NEW_ENTRIES';
+        else if (state === 'WAITING_FOR_START_TIME' || state === 'NO_NEW_ENTRIES') next = 'SCANNING_GREEN_ENTRY';
+        if (next === state) return false;
+        this.ruleStates.set(legKey, next);
+        return true;
+    }
+
+    /** Subscribe re-resolved CE/PE contracts (the ATM strike moves with spot). */
+    ensureLegSubscriptions(pair) {
+        if (typeof this.subscribeSymbol !== 'function') return;
+        for (const contract of [pair?.CE, pair?.PE]) {
+            if (!contract?.symbol || !contract?.token) continue;
+            const key = `${contract.exchange || ''}:${contract.token}`;
+            if (this.subscribedLegContracts.has(key)) continue;
+            this.subscribedLegContracts.add(key);
+            const instrument = { symbol: contract.symbol, token: contract.token, exchange: contract.exchange, lotSize: contract.lotSize };
+            void Promise.resolve(this.subscribeSymbol(instrument)).catch(() => {
+                this.subscribedLegContracts.delete(key);
+            });
+        }
+    }
+
+    /** Apply clock-based schedule states to every enabled rule (no candle needed). */
+    async refreshScheduleStates(now = new Date()) {
+        if (this.stopAll || this.riskService?.canTrade?.() === false) return;
+        this.resetDayIfNeeded(now);
+        const nowMinutes = this.istMinutes(now);
+        const rules = this.ruleStore ? await this.ruleStore.list() : [];
+        let changed = false;
+        for (const rule of rules) {
+            if (!rule.enabled) continue;
+            for (const legKey of this.getLegKeys(rule)) {
+                if (this.applyScheduleState(rule, legKey, nowMinutes)) changed = true;
+            }
+            if (this.isDualLegRule(rule)) this.syncAggregateRuleState(rule);
+        }
+        if (changed) this.emitStatus();
+    }
+
+    startScheduleClock(intervalMs = 5_000) {
+        if (this.scheduleClock) return;
+        this.scheduleClock = setInterval(() => {
+            void this.refreshScheduleStates().catch(() => {});
+        }, intervalMs);
+        this.scheduleClock.unref?.();
+        void this.refreshScheduleStates().catch(() => {});
+    }
+
+    stopScheduleClock() {
+        if (this.scheduleClock) clearInterval(this.scheduleClock);
+        this.scheduleClock = null;
+    }
+
     async processSingleLegScheduleAndSignal({
         rule,
         legKey,
@@ -1113,6 +1188,19 @@ export class CentralSignalManager extends EventEmitter {
                 }
 
                 // Default CONTRACT mode: evaluate Call (CE) candle and Put (PE) candle independently & simultaneously
+                this.ensureLegSubscriptions(pair);
+                // A candle on either leg advances the schedule of BOTH legs, so a
+                // quiet (or just re-resolved) PE never lags behind CE.
+                const legMatches = ['CE', 'PE'].some((optType) => {
+                    const c = this.activeEntries.get(`${rule.id}:${optType}`) || pair[optType] || rule.resolvedContracts?.[optType];
+                    const sym = String(c?.symbol || '').trim().toUpperCase();
+                    const tok = String(c?.token || '').trim();
+                    return (sym && eventSymbol === sym) || (tok && eventToken && eventToken === tok);
+                });
+                if (legMatches && this.riskService?.canTrade?.() !== false) {
+                    for (const k of this.getLegKeys(rule)) this.applyScheduleState(rule, k, nowMinutes);
+                    this.syncAggregateRuleState(rule);
+                }
                 for (const optType of ['CE', 'PE']) {
                     const legKey = `${rule.id}:${optType}`;
                     const legContract = this.activeEntries.get(legKey) || pair[optType] || rule.resolvedContracts?.[optType];
