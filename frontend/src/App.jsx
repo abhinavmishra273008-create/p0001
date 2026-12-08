@@ -679,7 +679,7 @@ export default function App() {
             )}
 
             <footer className="mt-2 flex items-center justify-end border-t border-slate-800/80 pt-3 text-[11px] text-slate-500">
-                <span>v30.0</span>
+                <span>v4.0.0</span>
             </footer>
         </main>
     );
