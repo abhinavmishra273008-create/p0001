@@ -50,6 +50,7 @@ export function useBackendSocket(enabled) {
     const wsRef = useRef(null);
     const candleListenersRef = useRef(new Set());
     const chartSubsRef = useRef(new Map());
+    const chartRefCountRef = useRef(new Map());
     const pendingRef = useRef([]);
 
     useEffect(() => {
@@ -158,8 +159,12 @@ export function useBackendSocket(enabled) {
 
     const subscribeChart = useCallback((symbol, interval = 'ONE_MINUTE', extra = {}) => {
         if (!symbol) return;
+        const key = `${symbol}:${interval}`;
         const sub = { symbol, interval, ...extra };
-        chartSubsRef.current.set(`${symbol}:${interval}`, sub);
+        chartSubsRef.current.set(key, sub);
+        // Several charts (main chart, option chain, automation) can show the same
+        // symbol; count them so one closing does not stop the others' feed.
+        chartRefCountRef.current.set(key, (chartRefCountRef.current.get(key) || 0) + 1);
         if (wsRef.current?.readyState === WebSocket.OPEN) {
             wsRef.current.send(JSON.stringify({ type: 'chart:subscribe', ...sub }));
         }
@@ -167,7 +172,14 @@ export function useBackendSocket(enabled) {
 
     const unsubscribeChart = useCallback((symbol, interval = 'ONE_MINUTE') => {
         if (!symbol) return;
-        chartSubsRef.current.delete(`${symbol}:${interval}`);
+        const key = `${symbol}:${interval}`;
+        const remaining = (chartRefCountRef.current.get(key) || 1) - 1;
+        if (remaining > 0) {
+            chartRefCountRef.current.set(key, remaining);
+            return;
+        }
+        chartRefCountRef.current.delete(key);
+        chartSubsRef.current.delete(key);
         if (wsRef.current?.readyState === WebSocket.OPEN) {
             wsRef.current.send(JSON.stringify({ type: 'chart:unsubscribe', symbol, interval }));
         }

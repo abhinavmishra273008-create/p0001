@@ -1,9 +1,22 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { apiGet, apiPost, apiPut, apiDelete } from '../lib/api';
 import { TONE_TEXT, dayChange } from '../lib/priceTone';
 import { LivePrice } from './LivePrice';
+import { computeOrderPnl, fillPrice } from '../lib/orderPnl';
 
-export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOrderPlaced, onAutomateSymbol }) {
+const formatOrderTime = (ord) => {
+    if (ord.createdAt) {
+        return new Date(ord.createdAt).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' });
+    }
+    return ord.updatetime || ord.exchorderupdatetime || '';
+};
+
+const formatPnl = (value) => `${value >= 0 ? '+' : '-'}₹${Math.abs(Number(value) || 0).toFixed(2)}`;
+const pnlTone = (value) => (value > 0 ? 'text-emerald-400' : value < 0 ? 'text-rose-400' : 'text-slate-300');
+
+const isAutomatedOrder = (ord) => ord.automated === true || /^ALGO|AUTO/i.test(String(ord.ordertag || ''));
+
+export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOrderPlaced, onAutomateSymbol, initialTab = 'ticket' }) {
     const [side, setSide] = useState('BUY');
     const [symbol, setSymbol] = useState(selectedSymbol || '');
     const [symbolSuggestions, setSymbolSuggestions] = useState([]);
@@ -17,7 +30,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
     const [submitting, setSubmitting] = useState(false);
     const [feedback, setFeedback] = useState(null);
     const [orderBook, setOrderBook] = useState([]);
-    const [activeTab, setActiveTab] = useState('ticket'); // 'ticket' | 'orders'
+    const [activeTab, setActiveTab] = useState(initialTab === 'orders' ? 'orders' : 'ticket'); // 'ticket' | 'orders'
     const [risk, setRisk] = useState({
         ctc_enabled: false, ctc_trigger_points: 10,
         sl_enabled: false, sl_points: 10,
@@ -51,6 +64,11 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
         }
     }, [orderType]); // eslint-disable-line react-hooks/exhaustive-deps
 
+    const orderPnl = useMemo(
+        () => computeOrderPnl(orderBook, (sym) => Number(ticks?.[sym]?.tick?.ltp ?? ticks?.[sym]?.ltp) || 0),
+        [orderBook, ticks]
+    );
+
     const effectivePrice = orderType === 'MARKET' ? currentLtp : (parseFloat(price) || currentLtp);
     const orderQuantity = quantity * lotSize;
     const estimatedValue = orderQuantity * (effectivePrice || 0);
@@ -69,10 +87,11 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
     useEffect(() => {
         if (activeTab === 'orders') {
             void fetchOrderBook();
-            const interval = setInterval(fetchOrderBook, 20000);
+            // Paper orders are local and cheap to read: poll fast so automated fills show up promptly.
+            const interval = setInterval(fetchOrderBook, brokerMode === 'PAPER' ? 3000 : 15000);
             return () => clearInterval(interval);
         }
-    }, [activeTab]);
+    }, [activeTab, brokerMode]);
 
     const handleSubmitOrder = async () => {
         if (submitting) return;
@@ -404,14 +423,39 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
 
             {/* View 2: Order Book */}
             {activeTab === 'orders' && (
-                <div className="space-y-2 max-h-80 overflow-y-auto">
+                <div className="space-y-2">
+                    {orderBook.length > 0 && (
+                        <div className="grid grid-cols-3 gap-2 rounded-lg border border-slate-800 bg-slate-950/60 p-2 text-[11px]">
+                            <div>
+                                <div className="text-slate-500">Booked P&amp;L</div>
+                                <div className={`text-sm font-bold ${pnlTone(orderPnl.realized)}`}>{formatPnl(orderPnl.realized)}</div>
+                            </div>
+                            <div>
+                                <div className="text-slate-500">Open P&amp;L (live)</div>
+                                <div className={`text-sm font-bold ${pnlTone(orderPnl.unrealized)}`}>{formatPnl(orderPnl.unrealized)}</div>
+                            </div>
+                            <div>
+                                <div className="text-slate-500">Total</div>
+                                <div className={`text-sm font-bold ${pnlTone(orderPnl.realized + orderPnl.unrealized)}`}>{formatPnl(orderPnl.realized + orderPnl.unrealized)}</div>
+                            </div>
+                        </div>
+                    )}
+                <div className={`space-y-2 overflow-y-auto ${initialTab === 'orders' ? 'max-h-[70vh]' : 'max-h-80'}`}>
                     {orderBook.length === 0 ? (
                         <div className="text-center py-8 text-xs text-slate-400">No orders placed today.</div>
                     ) : (
                         orderBook.map((ord, idx) => (
-                            <div key={idx} className="rounded-lg border border-slate-800 bg-slate-950/60 p-2 text-xs">
-                                <div className="flex items-center justify-between">
-                                    <span className="font-bold text-slate-200">{ord.tradingsymbol || ord.symbol}</span>
+                            <div key={ord.orderid || idx} className="rounded-lg border border-slate-800 bg-slate-950/60 p-2 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                        <span className="truncate font-bold text-slate-200">{ord.tradingsymbol || ord.symbol}</span>
+                                        {isAutomatedOrder(ord) && (
+                                            <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[9px] font-bold uppercase text-cyan-300">Algo</span>
+                                        )}
+                                        {formatOrderTime(ord) && (
+                                            <span className="text-[10px] text-slate-500">{formatOrderTime(ord)}</span>
+                                        )}
+                                    </span>
                                     <span
                                         className={`badge ${
                                             (ord.status || '').toLowerCase() === 'complete'
@@ -426,13 +470,42 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                                 </div>
                                 <div className="mt-1 flex items-center justify-between text-slate-400 text-[11px]">
                                     <span>
-                                        {ord.transactiontype || ord.side} {ord.quantity} @ ₹{ord.price || ord.averageprice || 'MKT'}
+                                        {ord.transactiontype || ord.side} {ord.quantity} @ ₹{fillPrice(ord) || 'MKT'}
                                     </span>
                                     <span>{ord.ordertype} | {ord.producttype}</span>
                                 </div>
+                                {(() => {
+                                    const info = orderPnl.byOrder.get(ord);
+                                    if (!info) return null;
+                                    if (info.realized !== null) {
+                                        return (
+                                            <div className="mt-1 flex items-center justify-between text-[11px]">
+                                                <span className="text-slate-500">Exit · booked P&amp;L</span>
+                                                <span className={`font-bold ${pnlTone(info.realized)}`}>{formatPnl(info.realized)}</span>
+                                            </div>
+                                        );
+                                    }
+                                    if (info.openQty > 0) {
+                                        return (
+                                            <div className="mt-1 flex items-center justify-between text-[11px]">
+                                                <span className="text-slate-500">Open {info.openQty} · live P&amp;L</span>
+                                                <span className={`font-bold ${info.unrealized == null ? 'text-slate-500' : pnlTone(info.unrealized)}`}>
+                                                    {info.unrealized == null ? 'waiting for price' : formatPnl(info.unrealized)}
+                                                </span>
+                                            </div>
+                                        );
+                                    }
+                                    return (
+                                        <div className="mt-1 text-right text-[10px] text-slate-500">Entry · closed (P&amp;L on its exit order)</div>
+                                    );
+                                })()}
+                                {(ord.status || '').toLowerCase() === 'rejected' && ord.text && (
+                                    <div className="mt-1 text-[10px] text-rose-300">{ord.text}</div>
+                                )}
                             </div>
                         ))
                     )}
+                </div>
                 </div>
             )}
 

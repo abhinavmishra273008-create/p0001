@@ -13,15 +13,30 @@ import { MultiAccountPanel } from './components/MultiAccountPanel';
 import { ProfileSettings } from './components/ProfileSettings';
 import { AlgoAutomationPanel } from './components/AlgoAutomationPanel';
 
+const NAV_IDS = ['terminal', 'options', 'positions', 'accounts', 'automation', 'orders', 'profile'];
+
+function navFromHash() {
+    const id = String(window.location.hash || '').replace(/^#\/?/, '').toLowerCase();
+    return NAV_IDS.includes(id) ? id : null;
+}
+
+function readSavedNav() {
+    try {
+        const saved = localStorage.getItem('activeNav');
+        return NAV_IDS.includes(saved) ? saved : null;
+    } catch {
+        return null;
+    }
+}
+
 export default function App() {
     const [password, setPassword] = useState('');
     const [authenticated, setAuthenticated] = useState(false);
     const [authResolved, setAuthResolved] = useState(false);
     const [error, setError] = useState(null);
-    const [activeNav, setActiveNav] = useState(() => {
-        const savedNav = localStorage.getItem('activeNav') || 'terminal';
-        return ['terminal', 'options', 'positions', 'accounts', 'automation', 'orders', 'profile'].includes(savedNav) ? savedNav : 'terminal';
-    }); // 'terminal' | 'options' | 'positions' | 'orders' | 'profile'
+    // The open page lives in the URL hash (#automation, #orders, ...) so a browser refresh
+    // reopens the same page; localStorage is the fallback for a bare URL.
+    const [activeNav, setActiveNav] = useState(() => navFromHash() || readSavedNav() || 'terminal');
     const [selectedSymbol, setSelectedSymbol] = useState(null);
     const [accountSnapshot, setAccountSnapshot] = useState(null);
     const [candles, setCandles] = useState([]);
@@ -85,8 +100,32 @@ export default function App() {
     }, []);
 
     useEffect(() => {
-        localStorage.setItem('activeNav', activeNav);
+        try {
+            localStorage.setItem('activeNav', activeNav);
+        } catch {
+            // storage unavailable (private mode); the URL hash still keeps the page
+        }
+        if (navFromHash() !== activeNav) {
+            const url = `${window.location.pathname}${window.location.search}#${activeNav}`;
+            // First load: replace so there is no extra history entry; later: push so Back works.
+            if (!window.location.hash) window.history.replaceState(null, '', url);
+            else window.history.pushState(null, '', url);
+        }
     }, [activeNav]);
+
+    // Browser Back / Forward buttons move between pages.
+    useEffect(() => {
+        const onHashChange = () => {
+            const nav = navFromHash();
+            if (nav) setActiveNav(nav);
+        };
+        window.addEventListener('popstate', onHashChange);
+        window.addEventListener('hashchange', onHashChange);
+        return () => {
+            window.removeEventListener('popstate', onHashChange);
+            window.removeEventListener('hashchange', onHashChange);
+        };
+    }, []);
 
     // Initial account snapshot fetch on login (subsequent updates stream in real-time over WebSocket)
     const fetchAccount = async () => {
@@ -605,6 +644,7 @@ export default function App() {
                         selectedSymbol={selectedSymbol}
                         ticks={ticks}
                         brokerMode={brokerMode}
+                        initialTab="orders"
                         onOrderPlaced={() => void fetchAccount()}
                         onAutomateSymbol={(sym) => {
                             setAutomationPreset({ key: Date.now(), mode: 'DIRECT', tradingsymbol: sym });
@@ -629,6 +669,11 @@ export default function App() {
                 <AlgoAutomationPanel
                     selectedSymbol={selectedSymbol || ''}
                     preset={automationPreset}
+                    feedState={feedState}
+                    ticks={ticks}
+                    subscribeChart={subscribeChart}
+                    unsubscribeChart={unsubscribeChart}
+                    addCandleListener={addCandleListener}
                     onOpenRiskSettings={() => navigateTo('profile')}
                 />
             )}
@@ -679,7 +724,7 @@ export default function App() {
             )}
 
             <footer className="mt-2 flex items-center justify-end border-t border-slate-800/80 pt-3 text-[11px] text-slate-500">
-                <span>v5.0.0</span>
+                <span>v7.0.0</span>
             </footer>
         </main>
     );

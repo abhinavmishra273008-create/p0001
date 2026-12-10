@@ -1,6 +1,16 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+// v3: the timeframe never drives trading. Every rule enters at its start time and
+// holds until risk management (SL / CTC / profit lock / universal exit / max SL hits)
+// or the square-off time closes it. `timeframe` and `chartType` only set the chart.
+const STORE_VERSION = 3;
+
+// The only modes a rule can have. Candle/indicator modes were removed so the
+// timeframe cannot affect trading; any stored or submitted older mode is coerced.
+export const ENTRY_MODES = ['IMMEDIATE'];
+export const EXIT_MODES = ['RISK_ONLY'];
+
 export const DEFAULT_ALGO_RULE = {
     id: 'default',
     enabled: false,
@@ -11,6 +21,8 @@ export const DEFAULT_ALGO_RULE = {
     exchange: 'NSE',
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
+    maxEntriesPerDay: 0,
+    reentryDelaySec: 30,
     strikeSelection: {
         enabled: false,
         underlying: 'NIFTY',
@@ -27,12 +39,12 @@ export const DEFAULT_ALGO_RULE = {
         squareOffTime: '15:15'
     },
     entryTrigger: {
-        mode: 'CANDLE_GREEN_TICK',
+        mode: 'IMMEDIATE',
         tickBufferPoints: 0,
         indicatorCondition: 'SMA_CROSS_UP'
     },
     exitTrigger: {
-        mode: 'CANDLE_RED_TICK_START',
+        mode: 'RISK_ONLY',
         tickBufferPoints: 0,
         indicatorCondition: 'SMA_CROSS_DOWN'
     }
@@ -65,6 +77,9 @@ export class AlgoRuleStore {
     constructor(filePath = path.join(process.cwd(), '.cache', 'algo-rules.json')) {
         this.filePath = filePath;
         this.rules = [];
+        // Master switch: a rule runs only while this is on AND the rule is on.
+        // Turning the master off never rewrites the per-rule switches.
+        this.masterEnabled = true;
         this.loaded = false;
         this.writeQueue = Promise.resolve();
     }
@@ -81,6 +96,9 @@ export class AlgoRuleStore {
         normalized.id = String(normalized.id || 'default');
         normalized.enabled = Boolean(normalized.enabled);
         normalized.lots = Math.max(1, Math.floor(Number(normalized.lots) || 1));
+        normalized.maxEntriesPerDay = Math.max(0, Math.floor(Number(normalized.maxEntriesPerDay) || 0));
+        const delay = Number(normalized.reentryDelaySec);
+        normalized.reentryDelaySec = Number.isFinite(delay) ? Math.min(3600, Math.max(0, Math.floor(delay))) : 30;
         normalized.signalSource = normalized.signalSource === 'SPOT' ? 'SPOT' : 'CONTRACT';
         normalized.chartType = ALLOWED_CHART_TYPES.includes(String(normalized.chartType || '').toLowerCase())
             ? String(normalized.chartType).toLowerCase()
@@ -89,6 +107,10 @@ export class AlgoRuleStore {
         normalized.symboltoken = String(normalized.symboltoken || '').trim();
         normalized.exchange = String(normalized.exchange || 'NSE').toUpperCase();
         normalized.tradingsymbol = String(normalized.tradingsymbol || '').trim().toUpperCase();
+        normalized.entryTrigger.mode = 'IMMEDIATE';
+        normalized.exitTrigger.mode = 'RISK_ONLY';
+        // Spot-candle CE/PE flipping was candle-driven; both legs now trade on the clock.
+        normalized.signalSource = 'CONTRACT';
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
         normalized.exitTrigger.tickBufferPoints = Math.max(0, Number(normalized.exitTrigger.tickBufferPoints) || 0);
 
@@ -117,10 +139,14 @@ export class AlgoRuleStore {
         if (this.loaded) return this.rules;
         try {
             const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
-            this.rules = Array.isArray(parsed?.rules) ? parsed.rules.map((rule) => this.normalizeRule(rule)) : [];
+            const rawRules = Array.isArray(parsed?.rules) ? parsed.rules : [];
+            // normalizeRule forces start-time entry / risk-only exit for rules of every version.
+            this.rules = rawRules.map((rule) => this.normalizeRule(rule));
+            this.masterEnabled = typeof parsed?.masterEnabled === 'boolean' ? parsed.masterEnabled : true;
         } catch (error) {
             if (error?.code !== 'ENOENT') throw error;
             this.rules = [];
+            this.masterEnabled = true;
         }
         this.loaded = true;
         return this.rules;
@@ -129,7 +155,12 @@ export class AlgoRuleStore {
     async persist() {
         await mkdir(path.dirname(this.filePath), { recursive: true });
         const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-        await writeFile(tempPath, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), rules: this.rules }, null, 2), { mode: 0o600 });
+        await writeFile(tempPath, JSON.stringify({
+            version: STORE_VERSION,
+            updatedAt: new Date().toISOString(),
+            masterEnabled: this.masterEnabled,
+            rules: this.rules
+        }, null, 2), { mode: 0o600 });
         await rename(tempPath, this.filePath);
     }
 
@@ -154,6 +185,14 @@ export class AlgoRuleStore {
         return normalized;
     }
 
+    async setMasterEnabled(enabled) {
+        await this.load();
+        this.masterEnabled = Boolean(enabled);
+        await this.enqueuePersist();
+        return this.masterEnabled;
+    }
+
+    /** Sets every rule's own switch (used when the master is turned on with no rule switched on). */
     async setEnabled(enabled) {
         await this.load();
         this.rules = this.rules.map((rule) => ({ ...rule, enabled: Boolean(enabled) }));

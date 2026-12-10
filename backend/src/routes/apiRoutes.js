@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
 import { brokerCall } from '../broker/angelRateGate.js';
+import { buildPaperSnapshot } from '../services/paperSnapshot.js';
 import crypto from 'node:crypto';
 
 const candleSchema = z.object({
@@ -192,29 +193,7 @@ export async function registerApiRoutes(app, deps) {
 
     app.get('/api/account/snapshot', async () => {
         if (deps.brokerRouter?.isPaperMode?.()) {
-            const paperRes = await deps.brokerRouter.getAccountSummary();
-            const data = paperRes?.data || paperRes || {};
-            const posRes = await deps.brokerRouter.getPositions().catch(() => ({ data: [] }));
-            const positions = Array.isArray(posRes?.data) ? posRes.data : [];
-            const closedRes = await deps.brokerRouter.getClosedPositions().catch(() => ({ data: [] }));
-            const closedPositions = Array.isArray(closedRes?.data) ? closedRes.data : [];
-            const coins = data.coins ?? env.PAPER_TRADING_COINS;
-            const startingCoins = data.startingCoins ?? env.PAPER_TRADING_COINS;
-            return {
-                isPaper: true,
-                currency: 'INR',
-                coins,
-                startingCoins,
-                margin: {
-                    availableCash: coins,
-                    usedMargin: data.usedMargin ?? 0
-                },
-                dayPnl: data.dayPnl ?? 0,
-                realizedPnl: data.realizedPnl ?? 0,
-                unrealizedPnl: data.unrealizedPnl ?? 0,
-                positions: { data: positions },
-                positionHistory: [...positions.map((position) => ({ ...position, status: 'Open' })), ...closedPositions]
-            };
+            return buildPaperSnapshot(deps.brokerRouter, env.PAPER_TRADING_COINS);
         }
         const snapshot = deps.accountService.getSnapshot();
         const rawPositions = Array.isArray(snapshot?.positions?.data) ? snapshot.positions.data : [];
@@ -965,6 +944,8 @@ export async function registerApiRoutes(app, deps) {
             id: z.string().optional(), enabled: z.boolean().optional(),
             accountId: z.string().nullable().optional(),
             lots: z.number().int().min(1).optional(),
+            maxEntriesPerDay: z.number().int().min(0).optional(),
+            reentryDelaySec: z.number().int().min(0).max(3600).optional(),
             signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
             chartType: z.enum(['candle', 'bar', 'heikin', 'line', 'area', 'baseline', 'histogram', 'mountain', 'step']).optional(),
             symboltoken: z.string().optional(), exchange: z.string().optional(), tradingsymbol: z.string().optional(),
@@ -980,8 +961,9 @@ export async function registerApiRoutes(app, deps) {
                 strikePrice: z.number().optional()
             }).optional(),
             schedule: z.object({ startTime: z.string().optional(), noNewEntryAfter: z.string().optional(), squareOffTime: z.string().optional() }).optional(),
-            entryTrigger: z.object({ mode: z.enum(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'INDICATOR']).optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional(),
-            exitTrigger: z.object({ mode: z.enum(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'INDICATOR']).optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional()
+            // Any submitted mode is accepted and stored as start-time entry / risk-only exit.
+            entryTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional(),
+            exitTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional()
         }).parse(request.body);
         try {
             const saved = await deps.signalManager.saveRule(body);

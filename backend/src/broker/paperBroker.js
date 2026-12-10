@@ -61,6 +61,7 @@ export class PaperBroker {
             strikePrice: params.strikePrice ?? null,
             expiryDate: params.expiryDate || null,
             optionType: params.optionType || '-',
+            automated: params.automated === true,
             status: isMarket ? 'complete' : 'trigger pending',
             createdAt: Date.now()
         };
@@ -141,21 +142,22 @@ export class PaperBroker {
 
             pos.netqty = nextNet;
             pos.quantity = Math.abs(nextNet);
+            pos.ltp = fillPrice;
+            // The average price survives adds and partial exits; only a flip
+            // through zero starts a new position at the fill price.
+            const flipped = (currentNet > 0 && nextNet < 0) || (currentNet < 0 && nextNet > 0) || currentNet === 0;
             if (nextNet > 0) {
-                pos.buyavgprice = fillPrice;
-                pos.sellavgprice = 0;
-                pos.ltp = fillPrice;
-                pos.pnl = 0;
+                if (flipped) {
+                    pos.buyavgprice = fillPrice;
+                    pos.sellavgprice = 0;
+                }
+                pos.pnl = (fillPrice - Number(pos.buyavgprice || fillPrice)) * nextNet;
             } else if (nextNet < 0) {
-                pos.sellavgprice = fillPrice;
-                pos.buyavgprice = 0;
-                pos.ltp = fillPrice;
-                pos.pnl = 0;
-            } else {
-                pos.ltp = fillPrice;
-                pos.pnl = currentNet > 0
-                    ? (fillPrice - Number(pos.buyavgprice || fillPrice)) * nextNet
-                    : (Number(pos.sellavgprice || fillPrice) - fillPrice) * Math.abs(nextNet);
+                if (flipped) {
+                    pos.sellavgprice = fillPrice;
+                    pos.buyavgprice = 0;
+                }
+                pos.pnl = (Number(pos.sellavgprice || fillPrice) - fillPrice) * Math.abs(nextNet);
             }
             if (nextNet === 0) {
                 // Closed position: retain it in position history

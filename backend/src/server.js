@@ -28,6 +28,7 @@ import { DurableOrderStore } from './services/durableOrderStore.js';
 import { BrokerReconciliationService } from './services/brokerReconciliationService.js';
 import { isMutatingOriginAllowed } from './auth/requestSecurity.js';
 import { AlgoRuleStore } from './accounts/algoRuleStore.js';
+import { buildPaperSnapshot } from './services/paperSnapshot.js';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -112,6 +113,29 @@ function getLatestTickRecord() {
     return latestTickRecord;
 }
 
+/**
+ * The feed keys subscriptions by exchangeType:token and labels ticks with the
+ * subscribed record's symbol. Automation and risk code often hold partial
+ * records ({ symbol, token, exchange }), so always subscribe the scrip-master
+ * record; otherwise ticks arrive as "2:12345" and never reach the rule.
+ */
+function toStreamRef(instrument) {
+    if (!instrument) return null;
+    const byToken = instrument.token
+        ? instrumentService.getByExchangeToken(instrument.exchange, instrument.token)
+        : null;
+    const ref = byToken || (instrument.symbol ? instrumentService.getBySymbol(instrument.symbol) : null);
+    if (ref) return ref;
+    if (instrument.exchangeType != null && instrument.token && instrument.symbol) return instrument;
+    return null;
+}
+
+function subscribeInstrument(instrument) {
+    const ref = toStreamRef(instrument);
+    if (!ref) return Promise.resolve();
+    return streamClient.upsertSubscription(ref, 3);
+}
+
 const algoRuleStore = new AlgoRuleStore();
 const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
 
@@ -126,7 +150,7 @@ const signalManager = new CentralSignalManager({
     candleAggregator,
     historicalCandleService,
     optionChainService,
-    subscribeSymbol: (instrument) => streamClient?.upsertSubscription?.(instrument, 3)
+    subscribeSymbol: (instrument) => subscribeInstrument(instrument)
 });
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const dashboardSessions = new Map();
@@ -364,11 +388,27 @@ async function syncBrokerSubscriptions() {
     syncingSubs = true;
     try {
         const desired = new Map();
-        const add = (ref) => {
+        const add = (instrument) => {
+            const ref = toStreamRef(instrument);
             if (!ref?.token || ref.exchangeType == null) return;
             desired.set(`${ref.exchangeType}:${ref.token}`, ref);
         };
         for (const ref of watchlist.values()) add(ref);
+        // Automation, risk-managed and paper positions need ticks even when no
+        // chart or watchlist row shows them (only NIFTY sat in the watchlist).
+        for (const inst of signalManager.getRequiredInstruments()) add(inst);
+        for (const pos of riskManagementService.positions.values()) {
+            add({ symbol: pos.symbol, token: pos.token, exchange: pos.exchange });
+        }
+        for (const pos of paperBroker.positions) {
+            add({ symbol: pos.tradingsymbol, token: pos.symboltoken, exchange: pos.exchange });
+        }
+        // Pending paper LIMIT orders fill from ticks.
+        for (const order of paperBroker.orders) {
+            if (order.status === 'trigger pending') {
+                add({ symbol: order.tradingsymbol, token: order.symboltoken, exchange: order.exchange });
+            }
+        }
         for (const subs of clientChartSubscriptions.values()) {
             for (const key of subs) {
                 const splitAt = key.lastIndexOf(':');
@@ -457,30 +497,7 @@ function broadcastAccountPayload(snapshot) {
 
 async function publishAccountSnapshot() {
     if (brokerRouter.isPaperMode()) {
-        const [paperRes, posRes, closedRes] = await Promise.all([
-            brokerRouter.getAccountSummary().catch(() => null),
-            brokerRouter.getPositions().catch(() => ({ data: [] })),
-            brokerRouter.getClosedPositions().catch(() => ({ data: [] }))
-        ]);
-        const data = paperRes?.data || paperRes || {};
-        const positions = Array.isArray(posRes?.data) ? posRes.data : [];
-        const closedPositions = Array.isArray(closedRes?.data) ? closedRes.data : [];
-        const coins = data.coins ?? 10000;
-        broadcastAccountPayload({
-            isPaper: true,
-            currency: 'INR',
-            coins,
-            margin: {
-                availableCash: coins,
-                usedMargin: data.usedMargin ?? 0
-            },
-            dayPnl: data.dayPnl ?? 0,
-            realizedPnl: data.realizedPnl ?? 0,
-            unrealizedPnl: data.unrealizedPnl ?? 0,
-            positions: { data: positions },
-            positionHistory: [...positions.map((position) => ({ ...position, status: 'Open' })), ...closedPositions],
-            updatedAt: Date.now()
-        });
+        broadcastAccountPayload(await buildPaperSnapshot(brokerRouter, env.PAPER_TRADING_COINS));
         return;
     }
     broadcastAccountPayload(accountService.getSnapshot());
@@ -948,7 +965,34 @@ signalManager.on('algo:status', (status) => {
     for (const client of wsClients) {
         if (client.readyState === 1) client.send(payload);
     }
+    // Automated entries/exits change positions, P&L and the order book.
+    if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
+        scheduleAccountSnapshot();
+        scheduleSubscriptionSync();
+    }
 });
+
+// Stop-loss, CTC, profit-lock and universal exits are placed by the risk
+// service directly; refresh positions / P&L for those too.
+riskManagementService.on('risk:force_exit', () => scheduleAccountSnapshot());
+
+let subscriptionSyncTimer = null;
+function scheduleSubscriptionSync() {
+    if (subscriptionSyncTimer) return;
+    subscriptionSyncTimer = setTimeout(() => {
+        subscriptionSyncTimer = null;
+        void syncBrokerSubscriptions();
+    }, 1_000);
+    subscriptionSyncTimer.unref?.();
+}
+
+// Open paper positions: keep LTP-driven P&L fresh on every screen.
+const paperSnapshotTimer = setInterval(() => {
+    if (brokerRouter.isPaperMode() && paperBroker.positions.length > 0 && wsClients.size > 0) {
+        scheduleAccountSnapshot();
+    }
+}, 3_000);
+paperSnapshotTimer.unref?.();
 
 try {
         const paperSettings = JSON.parse(await readFile(path.join(process.cwd(), '.data', 'paper-settings.json'), 'utf8'));

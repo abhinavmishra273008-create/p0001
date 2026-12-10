@@ -149,7 +149,13 @@ export function CandleChart({
     onIntervalChange,
     feedState = null,
     symbol = '',
-    notice = ''
+    notice = '',
+    // Optional trade marks: [{ time (UTC sec), position: 'belowBar'|'aboveBar', color, shape, text }]
+    markers = null,
+    // Optional horizontal lines: [{ price, color, title }]
+    priceLines = null,
+    // When set (e.g. by an automation rule), switches the chart type to this value.
+    chartTypeOverride = null
 }) {
     const hostRef = useRef(null);
     const chartRef = useRef(null);
@@ -488,6 +494,57 @@ export function CandleChart({
             fitKeyRef.current = fitKey;
         }
     }, [chartReady, chartType, data, enabled, studies, symbol, interval, indicatorStyles]);
+
+    useEffect(() => {
+        if (chartTypeOverride && CHART_TYPES.some((item) => item.id === chartTypeOverride)) {
+            setChartType(chartTypeOverride);
+        }
+    }, [chartTypeOverride]);
+
+    // Trade markers (entry/exit arrows). Re-applied when the price series is rebuilt
+    // (chart type change) or when the first bars arrive.
+    const markersKey = JSON.stringify(markers || []);
+    const hasBars = data.length > 0;
+    useEffect(() => {
+        const series = bagRef.current.price;
+        if (!series || typeof series.setMarkers !== 'function') return;
+        const list = (markers || [])
+            .filter((m) => Number.isFinite(m?.time))
+            .sort((a, b) => a.time - b.time);
+        try {
+            series.setMarkers(list);
+        } catch (error) {
+            console.error('Chart markers update failed', error);
+        }
+    }, [markersKey, chartReady, chartType, hasBars, symbol, interval]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Horizontal price lines (e.g. entry price of an open automated position).
+    const priceLinesKey = JSON.stringify(priceLines || []);
+    useEffect(() => {
+        const series = bagRef.current.price;
+        if (!series || typeof series.createPriceLine !== 'function') return undefined;
+        const created = [];
+        for (const line of priceLines || []) {
+            if (!(Number(line?.price) > 0)) continue;
+            try {
+                created.push(series.createPriceLine({
+                    price: Number(line.price),
+                    color: line.color || '#22d3ee',
+                    lineWidth: 1,
+                    lineStyle: LineStyle.Dashed,
+                    axisLabelVisible: true,
+                    title: line.title || ''
+                }));
+            } catch {
+                // series was replaced mid-update; the next run re-creates the line
+            }
+        }
+        return () => {
+            for (const pl of created) {
+                try { series.removePriceLine(pl); } catch { /* series already removed */ }
+            }
+        };
+    }, [priceLinesKey, chartReady, chartType, hasBars, symbol]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const feedStatus = useMemo(() => {
         const state = feedState?.state || 'DISCONNECTED';

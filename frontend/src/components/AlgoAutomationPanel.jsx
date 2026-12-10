@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost } from '../lib/api';
+import { AutomationChart } from './AutomationChart';
 
 const DEFAULT_RULE = {
     id: 'default',
@@ -11,6 +12,8 @@ const DEFAULT_RULE = {
     exchange: 'NSE',
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
+    maxEntriesPerDay: 0,
+    reentryDelaySec: 30,
     strikeSelection: {
         enabled: false,
         underlying: 'NIFTY',
@@ -22,11 +25,51 @@ const DEFAULT_RULE = {
         strikePrice: 0
     },
     schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-    entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
-    exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' }
+    entryTrigger: { mode: 'IMMEDIATE', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
+    exitTrigger: { mode: 'RISK_ONLY', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' }
 };
 
+
 const FALLBACK_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
+
+const INDEX_UNDERLYINGS = {
+    'NIFTY 50': 'NIFTY',
+    NIFTY: 'NIFTY',
+    'NIFTY BANK': 'BANKNIFTY',
+    BANKNIFTY: 'BANKNIFTY',
+    'NIFTY FIN SERVICE': 'FINNIFTY',
+    FINNIFTY: 'FINNIFTY',
+    'NIFTY MID SELECT': 'MIDCPNIFTY',
+    MIDCPNIFTY: 'MIDCPNIFTY',
+    SENSEX: 'SENSEX'
+};
+
+/** F&O underlying for the symbol being viewed (e.g. RELIANCE-EQ -> RELIANCE), or ''. */
+function underlyingFromSymbol(symbol, available) {
+    const s = String(symbol || '').trim().toUpperCase();
+    if (!s) return '';
+    if (INDEX_UNDERLYINGS[s]) return INDEX_UNDERLYINGS[s];
+    const base = s.replace(/-(EQ|BE|BZ)$/, '');
+    if (available.includes(base)) return base;
+    const contract = /^([A-Z&-]+?)\d{2}[A-Z]{3}/.exec(s);
+    if (contract && available.includes(contract[1])) return contract[1];
+    return '';
+}
+
+const STATE_TEXT = {
+    WAITING_FOR_START_TIME: 'Waiting for start time',
+    SCANNING_GREEN_ENTRY: 'Looking for entry',
+    ENTERING: 'Entering',
+    IN_POSITION: 'In position',
+    EXITING: 'Exiting',
+    NO_NEW_ENTRIES: 'No new entries',
+    SQUARED_OFF: 'Squared off today',
+    RISK_LOCKED: 'Risk locked',
+    MAX_TRADES_DONE: 'Daily trade limit reached',
+    DISABLED: 'Off'
+};
+
+const stateText = (state) => STATE_TEXT[state] || state || '—';
 
 const MONEYNESS_OPTIONS = [
     'ITM5', 'ITM4', 'ITM3', 'ITM2', 'ITM1',
@@ -57,22 +100,6 @@ const CHART_TYPE_OPTIONS = [
     { value: 'step', label: 'Step Line' }
 ];
 
-const ENTRY_INDICATOR_CONDITIONS = [
-    { value: 'SMA_CROSS_UP', label: 'SMA Cross Up' },
-    { value: 'EMA_CROSS_UP', label: 'EMA Cross Up' },
-    { value: 'SUPERTREND_BUY', label: 'Supertrend Flip Bullish' },
-    { value: 'RSI_OVERSOLD_CROSS_UP', label: 'RSI Crosses Above Oversold' },
-    { value: 'MACD_CROSS_UP', label: 'MACD Cross Above Signal' }
-];
-
-const EXIT_INDICATOR_CONDITIONS = [
-    { value: 'SMA_CROSS_DOWN', label: 'SMA Cross Down' },
-    { value: 'EMA_CROSS_DOWN', label: 'EMA Cross Down' },
-    { value: 'SUPERTREND_SELL', label: 'Supertrend Flip Bearish' },
-    { value: 'RSI_OVERBOUGHT_CROSS_DOWN', label: 'RSI Crosses Below Overbought' },
-    { value: 'MACD_CROSS_DOWN', label: 'MACD Cross Below Signal' }
-];
-
 function makeRuleId(prefix = 'rule') {
     const clean = String(prefix || 'rule').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'rule';
     return `${clean}-${Date.now().toString(36).slice(-4)}`;
@@ -95,6 +122,7 @@ const DEFAULT_RISK = {
     sl_points: 10,
     ctc_enabled: false,
     ctc_trigger_points: 10,
+    ctc_lock_points: 0,
     pl_enabled: false,
     pl_trigger_amount: 1000,
     pl_lock_amount: 500,
@@ -106,8 +134,91 @@ const DEFAULT_RISK = {
     csl_max_count: 3
 };
 
-export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
-    const [status, setStatus] = useState({ enabled: false, stopAll: false, ruleStates: {}, legContracts: {}, risk: null, rules: [] });
+const pts = (n) => Number(Number(n || 0).toFixed(2));
+const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+
+/** Plain-language explanation of the 5 risk controls, with an example using the current values. */
+function RiskGuide({ risk }) {
+    const entry = 100;
+    const qty = 75;
+    const sl = pts(risk.sl_points);
+    const trig = pts(risk.ctc_trigger_points);
+    let lock = pts(risk.ctc_lock_points);
+    if (trig > 0 && lock >= trig) lock = trig / 2;
+    const plTrig = Number(risk.pl_trigger_amount || 0);
+    const plLock = Number(risk.pl_lock_amount || 0);
+    const profitUnit = risk.ue_profit_mode === 'PERCENT' ? `${risk.ue_max_profit}% of capital` : inr(risk.ue_max_profit);
+
+    const items = [
+        {
+            title: '1. Stop Loss',
+            on: risk.sl_enabled,
+            what: 'Closes a trade when price moves the set number of points against your entry. This caps the loss on every single trade.',
+            example: `Buy at ${entry}, SL ${sl} pts → exits if price falls to ${pts(entry - sl)} (loss ${inr(sl * qty)} on ${qty} qty). Counts as an "SL hit".`
+        },
+        {
+            title: '2. Cost-to-Cost (CTC)',
+            on: risk.ctc_enabled,
+            what: 'Once the trade is in profit by "Activate at" points, the stop moves up to entry + "Move stop to" points. From then on a winning trade cannot turn into a loss. It replaces the stop loss for that trade and is not counted as an SL hit.',
+            example: `Buy at ${entry}. When price reaches ${pts(entry + trig)}, the stop moves to ${pts(entry + lock)}${lock > 0 ? ` (locks ${inr(lock * qty)})` : ' (exact cost, no loss)'}. If price then falls back to ${pts(entry + lock)}, the trade exits.`
+        },
+        {
+            title: '3. Profit Lock (₹ per trade)',
+            on: risk.pl_enabled,
+            what: 'Watches the rupee profit of each open trade. When it reaches "Trigger ₹" the lock arms; if the profit then drops back to "Lock ₹" or below, the trade exits and keeps that profit. Keep Lock lower than Trigger.',
+            example: `Trigger ${inr(plTrig)}, Lock ${inr(plLock)}: profit touches ${inr(plTrig)} → armed; if it falls to ${inr(plLock)} the trade closes with about ${inr(plLock)} profit.`
+        },
+        {
+            title: '4. Universal Exit (whole day)',
+            on: risk.ue_enabled,
+            what: "Watches the day's total P&L across all positions. When it reaches the max loss or the max profit, every open position is closed and trading stops for the rest of the day.",
+            example: `Day P&L ≤ -${inr(risk.ue_max_loss)} or ≥ ${profitUnit} → exit everything and halt. Use "Unlock" to trade again the same day.`
+        },
+        {
+            title: '5. Max SL Hits',
+            on: risk.csl_enabled,
+            what: 'Counts stop-loss exits in a row. When the count reaches the limit, no new trades are taken for the rest of the day. Open trades stay protected. A profit-lock exit resets the count; CTC exits do not change it.',
+            example: `Limit ${risk.csl_max_count}: after ${risk.csl_max_count} SL hits in a row, automation stops entering until tomorrow (or "Unlock").`
+        }
+    ];
+
+    return (
+        <details className="rounded border border-slate-800 bg-slate-950/60 p-2.5">
+            <summary className="cursor-pointer select-none text-[11px] font-bold text-cyan-300">
+                What do these 5 risk controls do? (example with your numbers)
+            </summary>
+            <div className="mt-2 grid gap-2 md:grid-cols-2 lg:grid-cols-3">
+                {items.map((item) => (
+                    <div key={item.title} className="rounded border border-slate-800 bg-slate-900/60 p-2">
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-200">{item.title}</span>
+                            <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${item.on ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'}`}>
+                                {item.on ? 'ON' : 'OFF'}
+                            </span>
+                        </div>
+                        <p className="mt-1 text-[11px] leading-snug text-slate-400">{item.what}</p>
+                        <p className="mt-1 text-[11px] leading-snug text-slate-300">{item.example}</p>
+                    </div>
+                ))}
+                <div className="rounded border border-slate-800 bg-slate-900/60 p-2 text-[11px] leading-snug text-slate-400">
+                    <span className="font-bold text-slate-200">Order they are checked on every price tick:</span> Stop Loss (or the CTC stop once active) → Cost-to-Cost → Profit Lock. Universal Exit is checked for the whole account at most once a second. The SL, CTC activation and profit-lock levels of an open automated trade are drawn on the Automated Chart.
+                </div>
+            </div>
+        </details>
+    );
+}
+
+export function AlgoAutomationPanel({
+    selectedSymbol = '',
+    preset = null,
+    feedState = null,
+    ticks = {},
+    subscribeChart,
+    unsubscribeChart,
+    addCandleListener
+}) {
+    const [status, setStatus] = useState({ enabled: false, masterEnabled: false, activeRuleCount: 0, stopAll: false, ruleStates: {}, legContracts: {}, entriesToday: {}, risk: null, rules: [] });
+    const [statusLoaded, setStatusLoaded] = useState(false);
     const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
     const [riskForm, setRiskForm] = useState(DEFAULT_RISK);
     const [underlyings, setUnderlyings] = useState(FALLBACK_UNDERLYINGS);
@@ -155,6 +266,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
         try {
             const nextStatus = await apiGet('/api/algo/status');
             setStatus(nextStatus);
+            setStatusLoaded(true);
             if (!riskDirtyRef.current && nextStatus?.risk?.settings) {
                 setRiskForm((prev) => ({ ...prev, ...nextStatus.risk.settings }));
             }
@@ -186,7 +298,9 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
 
     // Apply incoming preset from Option Chain or Trading Panel ("⚡ Automate")
     useEffect(() => {
-        if (!preset?.key || appliedPresetRef.current === preset.key) return;
+        // Wait for the saved rules: a preset applied against an empty list
+        // would reuse the id 'default' and overwrite an existing rule.
+        if (!preset?.key || !statusLoaded || appliedPresetRef.current === preset.key) return;
         appliedPresetRef.current = preset.key;
         dirtyRef.current = true;
         initializedRef.current = true;
@@ -221,7 +335,6 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                 setRule({
                     ...DEFAULT_RULE,
                     id: useId,
-                    enabled: true,
                     tradingsymbol: preset.symbol || '',
                     symboltoken: preset.token || '',
                     exchange: preset.exchange || 'NFO',
@@ -247,14 +360,13 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                 setRule({
                     ...DEFAULT_RULE,
                     id: useId,
-                    enabled: true,
                     tradingsymbol: sym,
                     symboltoken: '',
                     strikeSelection: { ...DEFAULT_RULE.strikeSelection, enabled: false }
                 });
             }
         }
-    }, [preset, status.rules]);
+    }, [preset, statusLoaded, status.rules]);
 
     useEffect(() => {
         if (selectedSymbol && !dirtyRef.current && !rule.tradingsymbol && !rule.strikeSelection?.enabled) {
@@ -357,21 +469,85 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
     const maxLossRemaining = riskSettings.ue_enabled
         ? Math.max(0, Number(riskSettings.ue_max_loss || 0) - Math.abs(Math.min(0, Number(status.risk?.dayPnl || 0))))
         : null;
-    const currentState = status.ruleStates?.[rule.id] || (rule.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+    const masterOn = Boolean(status.masterEnabled ?? status.enabled);
+    const savedRule = (Array.isArray(status.rules) ? status.rules : []).find((item) => item.id === rule.id) || null;
+    const currentState = status.ruleStates?.[rule.id] || (savedRule?.enabled && masterOn ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+    const ruleIsActive = Boolean(savedRule?.enabled) && masterOn && !status.stopAll;
+
+    const ruleTrades = useMemo(
+        () => (Array.isArray(status.tradeLog) ? status.tradeLog : []).filter((t) => t.ruleId === rule.id),
+        [status.tradeLog, rule.id]
+    );
+
+    // What the chart shows: the contract(s) this rule trades (the one actually held, if any),
+    // plus the underlying spot for option rules.
+    const chartInstruments = useMemo(() => {
+        const list = [];
+        const entries = status.activeEntries || {};
+        const toPosition = (entry) => (entry ? { quantity: entry.quantity, entryPrice: entry.entryPrice } : null);
+        const addLeg = (key, label, contract, entry) => {
+            const symbol = entry?.symbol || contract?.symbol;
+            if (!symbol) return;
+            list.push({
+                key,
+                label: `${label}${symbol ? ` · ${symbol}` : ''}`,
+                symbol,
+                token: String(entry?.token || contract?.token || ''),
+                exchange: entry?.exchange || contract?.exchange || 'NFO',
+                position: toPosition(entry)
+            });
+        };
+
+        if (rule.strikeSelection?.enabled) {
+            const legs = status.legContracts?.[rule.id] || {};
+            if (rule.strikeSelection.optionType === 'BOTH') {
+                addLeg('CE', 'CE', legs.CE || resolvedContracts?.CE, entries[`${rule.id}:CE`]);
+                addLeg('PE', 'PE', legs.PE || resolvedContracts?.PE, entries[`${rule.id}:PE`]);
+            } else {
+                const type = rule.strikeSelection.optionType;
+                addLeg(type, type, legs[type] || resolvedStrike, entries[rule.id]);
+            }
+            const spot = status.spotInstruments?.[rule.id];
+            if (spot?.symbol) {
+                list.push({ key: 'SPOT', label: `Spot · ${rule.strikeSelection.underlying}`, symbol: spot.symbol, token: spot.token, exchange: spot.exchange || 'NSE', position: null });
+            }
+        } else if (rule.tradingsymbol) {
+            const entry = entries[rule.id];
+            list.push({
+                key: 'DIRECT',
+                label: rule.tradingsymbol,
+                symbol: entry?.symbol || rule.tradingsymbol,
+                token: String(entry?.token || rule.symboltoken || ''),
+                exchange: entry?.exchange || rule.exchange || 'NSE',
+                position: toPosition(entry)
+            });
+        }
+        return list;
+    }, [rule.id, rule.tradingsymbol, rule.symboltoken, rule.exchange, rule.strikeSelection, status.activeEntries, status.legContracts, status.spotInstruments, resolvedContracts, resolvedStrike]);
 
     const stateLabel = useMemo(() => {
-        if (status.stopAll) return 'Paused — Global Stop All Active';
-        if (!status.enabled && !rule.enabled) return 'Automation Disabled';
-        if (currentState === 'WAITING_FOR_START_TIME') return `Waiting for ${rule.schedule.startTime} IST`;
-        if (currentState === 'NO_NEW_ENTRIES') return `No New Entries After ${rule.schedule.noNewEntryAfter} IST`;
-        if (currentState === 'SCANNING_GREEN_ENTRY') return 'Scanning for Entry Signal';
-        if (currentState === 'ENTERING') return 'Entering Position';
-        if (currentState === 'IN_POSITION') return 'In Position — Watching for Exit';
-        if (currentState === 'EXITING') return 'Exiting Position';
-        if (currentState === 'RISK_LOCKED') return `Blocked by Risk Rule: ${status.risk?.haltReason || 'RISK_LOCKED'}`;
-        if (currentState === 'SQUARED_OFF') return 'Squared Off for Today';
-        return currentState;
-    }, [status.stopAll, status.enabled, rule.enabled, currentState, rule.schedule.startTime, rule.schedule.noNewEntryAfter, status.risk?.haltReason]);
+        if (status.stopAll) return 'Paused — Global Stop All is active';
+        if (!savedRule) return 'Not saved yet';
+        if (!masterOn) return 'Paused — Automation master is OFF';
+        if (!savedRule.enabled) return 'This rule is OFF';
+        const exitText = `hold until risk rules or ${savedRule.schedule?.squareOffTime || '15:15'} square-off`;
+        if (currentState === 'WAITING_FOR_START_TIME') return `Waiting for ${savedRule.schedule?.startTime} IST`;
+        if (currentState === 'NO_NEW_ENTRIES') return `No new entries after ${savedRule.schedule?.noNewEntryAfter} IST`;
+        if (currentState === 'SCANNING_GREEN_ENTRY') {
+            return 'Entering at next live price (re-entry delay applies after an exit)';
+        }
+        if (currentState === 'ENTERING') return 'Entering position';
+        if (currentState === 'IN_POSITION') return `In position — ${exitText}`;
+        if (currentState === 'EXITING') return 'Exiting position';
+        if (currentState === 'RISK_LOCKED') {
+            return status.risk?.halted
+                ? `Stopped by risk: ${status.risk?.haltReason || 'halt'} — use Unlock & Resume`
+                : 'Locked after manual exit — switch the rule OFF and ON to resume';
+        }
+        if (currentState === 'MAX_TRADES_DONE') return `Daily trade limit (${savedRule.maxEntriesPerDay}) reached`;
+        if (currentState === 'SQUARED_OFF') return 'Squared off for today';
+        return stateText(currentState);
+    }, [status.stopAll, savedRule, masterOn, currentState, status.risk?.halted, status.risk?.haltReason]);
 
     const updateRuleField = (updater) => {
         dirtyRef.current = true;
@@ -473,7 +649,8 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
             if (riskDirtyRef.current) {
                 await saveRiskSettings(true);
             }
-            const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean(rule.enabled || status.enabled);
+            // "Save Rule" keeps the rule's own switch; only "Save & Enable" turns it on.
+            const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean(savedRule?.enabled ?? rule.enabled);
             const payload = { ...rule, enabled: shouldEnable };
             const res = await apiPost('/api/algo/rules', payload);
             if (res?.rule) applyStoredRule(res.rule);
@@ -490,7 +667,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
     };
 
     const toggleMaster = async () => {
-        const nextEnabled = !status.enabled;
+        const nextEnabled = !masterOn;
         setBusy(true);
         setError('');
         setSavedMsg('');
@@ -499,6 +676,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                 await saveRiskSettings(true);
             }
             const rulesList = Array.isArray(status.rules) ? status.rules : [];
+            // Turning ON with an unsaved/edited rule on screen: save it (switched on) first.
             if (nextEnabled && (rulesList.length === 0 || dirtyRef.current)) {
                 if (!rule.strikeSelection?.enabled && !rule.tradingsymbol?.trim() && !rule.symboltoken?.trim()) {
                     throw new Error('Select any stock/IPO symbol or enable Option Strike Selection before turning Automation ON.');
@@ -508,7 +686,15 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                 dirtyRef.current = false;
                 initializedRef.current = true;
             }
-            await apiPost('/api/algo/master', { enabled: nextEnabled });
+            const res = await apiPost('/api/algo/master', { enabled: nextEnabled });
+            if (nextEnabled) {
+                const count = Number(res?.activeRuleCount || 0);
+                setSavedMsg(count > 0
+                    ? `Automation ON — ${count} rule(s) running. Each runs from its start time until risk rules or square-off close it.`
+                    : 'Automation ON, but no rule is switched on. Switch a rule ON below.');
+            } else {
+                setSavedMsg('Automation OFF — no new entries. Open positions stay protected by risk rules and are squared off at the set time.');
+            }
             await refresh(rule.id);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to toggle automation');
@@ -520,11 +706,30 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
     const toggleSingleRule = async (item) => {
         setBusy(true);
         setError('');
+        setSavedMsg('');
         try {
-            await apiPost('/api/algo/rules', { ...item, enabled: !item.enabled });
+            const res = await apiPost('/api/algo/rules', { ...item, enabled: !item.enabled });
+            const label = describeRule(res?.rule || item);
+            setSavedMsg(!item.enabled
+                ? `${label} switched ON${masterOn ? '' : ' — turn the Automation master ON to start it'}`
+                : `${label} switched OFF`);
+            if (item.id === rule.id) dirtyRef.current = false;
             await refresh(item.id === rule.id ? item.id : null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to toggle rule');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const resumeStopAll = async () => {
+        setBusy(true);
+        setError('');
+        try {
+            await apiPost('/api/trading/stop-all', { stop: false });
+            await refresh(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to resume trading');
         } finally {
             setBusy(false);
         }
@@ -554,9 +759,15 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
         setRule({
             ...DEFAULT_RULE,
             id: makeRuleId('rule'),
-            enabled: true,
             tradingsymbol: ''
         });
+    };
+
+    const switchToOptionMode = () => {
+        if (rule.strikeSelection?.enabled) return;
+        // Start from the symbol being viewed instead of always NIFTY.
+        const derived = underlyingFromSymbol(rule.tradingsymbol || selectedSymbol, underlyings);
+        updateStrikeField({ enabled: true, ...(derived ? { underlying: derived, expiry: '' } : {}) });
     };
 
     const savedRules = Array.isArray(status.rules) ? status.rules : [];
@@ -589,12 +800,30 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                         type="button"
                         disabled={busy}
                         onClick={toggleMaster}
-                        className={`rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 ${status.enabled ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                        title={masterOn ? 'Turn OFF: no new entries on any rule (rules keep their own ON/OFF)' : 'Turn ON: run every rule that is switched ON'}
+                        className={`flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 ${masterOn ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
                     >
-                        {status.enabled ? 'All Automation ON' : 'All Automation OFF'}
+                        <span className={`inline-block h-2 w-2 rounded-full ${masterOn ? 'bg-slate-950' : 'bg-slate-500'}`} />
+                        {masterOn
+                            ? `Automation ON · ${Number(status.activeRuleCount || 0)} running`
+                            : 'Automation OFF'}
                     </button>
                 </div>
             </div>
+
+            {status.stopAll && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
+                    <span>Global STOP ALL is active — automation places no orders until trading is resumed.</span>
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void resumeStopAll()}
+                        className="rounded bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
+                    >
+                        Resume Trading
+                    </button>
+                </div>
+            )}
 
             {error && <p className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">{error}</p>}
             {savedMsg && <p className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-300">{savedMsg}</p>}
@@ -604,15 +833,26 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
                     <div className="flex items-center justify-between text-xs">
                         <span className="font-bold text-slate-200">Configured Automation Rules ({savedRules.length})</span>
-                        <span className="text-[11px] text-slate-400">Click any rule to edit or toggle individually</span>
+                        <span className="text-[11px] text-slate-400">
+                            {masterOn ? 'Click a rule to edit; ON/OFF switches that rule only' : 'Master is OFF — rules marked ON start when it is turned ON'}
+                        </span>
                     </div>
                     <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
                         {savedRules.map((item) => {
-                            const rState = status.ruleStates?.[item.id] || (item.enabled ? 'WAITING_FOR_START_TIME' : 'DISABLED');
+                            const rState = status.ruleStates?.[item.id] || (item.enabled && masterOn ? 'WAITING_FOR_START_TIME' : 'DISABLED');
                             const isDual = Boolean(item.strikeSelection?.enabled && item.strikeSelection.optionType === 'BOTH');
                             const ceLegState = isDual ? (status.ruleStates?.[`${item.id}:CE`] || rState) : null;
                             const peLegState = isDual ? (status.ruleStates?.[`${item.id}:PE`] || rState) : null;
                             const isSelected = item.id === rule.id;
+                            const trades = isDual
+                                ? Number(status.entriesToday?.[`${item.id}:CE`] || 0) + Number(status.entriesToday?.[`${item.id}:PE`] || 0)
+                                : Number(status.entriesToday?.[item.id] || 0);
+                            const modeText = 'start-time entry · risk/time exit';
+                            const stateSummary = !item.enabled
+                                ? 'Off'
+                                : !masterOn
+                                    ? 'Paused (master OFF)'
+                                    : isDual ? `CE: ${stateText(ceLegState)} | PE: ${stateText(peLegState)}` : stateText(rState);
                             return (
                                 <div
                                     key={item.id}
@@ -630,7 +870,10 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                                     >
                                         <div className="truncate font-bold text-slate-100">{describeRule(item)}</div>
                                         <div className="mt-0.5 truncate text-[10px] text-slate-400">
-                                            {item.chartType || 'candle'} · {item.timeframe} · {item.lots || 1} lot(s) · {isDual ? `CE:${ceLegState} | PE:${peLegState}` : rState}
+                                            {item.lots || 1} lot(s) · {modeText} · trades today {trades}{item.maxEntriesPerDay ? `/${item.maxEntriesPerDay}` : ''}
+                                        </div>
+                                        <div className={`mt-0.5 truncate text-[10px] font-semibold ${item.enabled && masterOn ? 'text-cyan-300' : 'text-slate-500'}`}>
+                                            {stateSummary}
                                         </div>
                                     </button>
                                     <div className="flex items-center gap-1">
@@ -638,8 +881,11 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                                             type="button"
                                             disabled={busy}
                                             onClick={() => void toggleSingleRule(item)}
-                                            className={`rounded px-2 py-1 text-[10px] font-bold ${
-                                                item.enabled ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-400'
+                                            title={item.enabled ? 'Switch this rule OFF' : 'Switch this rule ON'}
+                                            className={`rounded px-2 py-1 text-[10px] font-bold disabled:opacity-50 ${
+                                                item.enabled
+                                                    ? (masterOn ? 'bg-emerald-500 text-slate-950' : 'bg-emerald-900 text-emerald-300')
+                                                    : 'bg-slate-800 text-slate-400'
                                             }`}
                                         >
                                             {item.enabled ? 'ON' : 'OFF'}
@@ -660,6 +906,20 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                     </div>
                 </div>
             )}
+
+            {/* Live chart of what the selected rule trades */}
+            <AutomationChart
+                instruments={chartInstruments}
+                defaultInterval={rule.timeframe || 'ONE_MINUTE'}
+                chartType={rule.chartType || 'candle'}
+                trades={ruleTrades}
+                risk={status.risk}
+                feedState={feedState}
+                ticks={ticks}
+                subscribeChart={subscribeChart}
+                unsubscribeChart={unsubscribeChart}
+                addCandleListener={addCandleListener}
+            />
 
             {/* Simultaneous Risk Management Engine Under Automation */}
             <div className="space-y-3 rounded-lg border border-cyan-500/30 bg-cyan-950/15 p-3 text-xs">
@@ -725,7 +985,9 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                         <div className="mt-0.5 font-bold text-slate-200">
                             {riskForm.sl_enabled ? `SL ${riskForm.sl_points} pts` : 'SL Off'}
                             {' · '}
-                            {riskForm.ctc_enabled ? `CTC ${riskForm.ctc_trigger_points} pts` : 'CTC Off'}
+                            {riskForm.ctc_enabled
+                                ? `CTC at +${riskForm.ctc_trigger_points} → stop ${Number(riskForm.ctc_lock_points || 0) > 0 ? `+${riskForm.ctc_lock_points}` : 'at cost'}`
+                                : 'CTC Off'}
                         </div>
                     </div>
                     <div className="rounded border border-slate-800 bg-slate-950/60 p-2">
@@ -769,14 +1031,33 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                             />
                             Cost-to-Cost (pts)
                         </label>
-                        <input
-                            type="number"
-                            min="0"
-                            step="0.5"
-                            value={riskForm.ctc_trigger_points ?? 0}
-                            onChange={(e) => updateRiskField('ctc_trigger_points', Math.max(0, Number(e.target.value) || 0))}
-                            className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
+                        <div className="grid grid-cols-2 gap-1">
+                            <label className="block text-[10px] text-slate-500">Activate at +
+                                <input
+                                    type="number"
+                                    min="0"
+                                    step="0.5"
+                                    title="Price must move this many points in your favour before cost-to-cost starts"
+                                    value={riskForm.ctc_trigger_points ?? 0}
+                                    onChange={(e) => updateRiskField('ctc_trigger_points', Math.max(0, Number(e.target.value) || 0))}
+                                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
+                                />
+                            </label>
+                            <label className="block text-[10px] text-slate-500">Move stop to +
+                                <input
+                                    type="number"
+                                    min="0"
+                                    step="0.5"
+                                    title="Where the stop moves once active: 0 = exact entry (cost), 2 = entry + 2 points"
+                                    value={riskForm.ctc_lock_points ?? 0}
+                                    onChange={(e) => updateRiskField('ctc_lock_points', Math.max(0, Number(e.target.value) || 0))}
+                                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
+                                />
+                            </label>
+                        </div>
+                        {Number(riskForm.ctc_lock_points || 0) >= Number(riskForm.ctc_trigger_points || 0) && Number(riskForm.ctc_trigger_points || 0) > 0 && (
+                            <div className="text-[10px] text-amber-300">"Move stop to" must be below "Activate at"; it will be capped at half the trigger.</div>
+                        )}
                     </div>
 
                     <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
@@ -883,6 +1164,8 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                     </div>
                 </div>
 
+                <RiskGuide risk={riskForm} />
+
                 {/* Live Protected Open Positions Monitor */}
                 {(status.risk?.positions?.length || 0) > 0 && (
                     <div className="overflow-x-auto rounded border border-slate-800 bg-slate-950/80 p-2">
@@ -943,7 +1226,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                         </button>
                         <button
                             type="button"
-                            onClick={() => updateStrikeField({ enabled: true })}
+                            onClick={switchToOptionMode}
                             className={`rounded-md px-2.5 py-1 font-semibold ${rule.strikeSelection?.enabled ? 'bg-cyan-500 text-slate-950' : 'text-slate-400 hover:text-slate-200'}`}
                         >
                             Option Chain Strike (CE / PE)
@@ -1097,9 +1380,7 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
 
                         {rule.strikeSelection.optionType === 'BOTH' && (
                             <p className="rounded border border-cyan-500/25 bg-cyan-950/20 px-2.5 py-1.5 text-[11px] text-cyan-200">
-                                {rule.signalSource === 'SPOT'
-                                    ? 'Simultaneous CE + PE (Spot Candle): Spot Green exits PE & enters CE; Spot Red exits CE & enters PE.'
-                                    : 'Simultaneous CE + PE (Option Candles): Green candle on CE enters CE & Green candle on PE enters PE; Red candle on either leg exits that leg while Green on the other enters.'}
+                                Simultaneous CE + PE: both legs are bought at the start time; each leg is held until risk management or square-off closes it, then re-entered on its own.
                             </p>
                         )}
 
@@ -1229,26 +1510,33 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                             </button>
                         </div>
                     </label>
+                    <label className="block text-[11px] text-slate-400">Max trades per day (0 = unlimited)
+                        <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={rule.maxEntriesPerDay ?? 0}
+                            onChange={(event) => updateRuleField((current) => ({ ...current, maxEntriesPerDay: Math.max(0, parseInt(event.target.value, 10) || 0) }))}
+                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                        />
+                    </label>
+                    <label className="block text-[11px] text-slate-400">Re-entry delay after exit (sec)
+                        <input
+                            type="number"
+                            min="0"
+                            step="5"
+                            value={rule.reentryDelaySec ?? 30}
+                            onChange={(event) => updateRuleField((current) => ({ ...current, reentryDelaySec: Math.max(0, parseInt(event.target.value, 10) || 0) }))}
+                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                        />
+                    </label>
                 </div>
 
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-                    <h3 className="text-xs font-bold text-slate-300">Chart / Candle Selection &amp; Entry</h3>
-                    {rule.strikeSelection?.enabled && (
-                        <label className="block text-[11px] text-slate-400">Signal Candle Source
-                            <select
-                                value={rule.signalSource || 'CONTRACT'}
-                                onChange={(event) => updateRuleField((current) => ({ ...current, signalSource: event.target.value }))}
-                                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                            >
-                                <option value="CONTRACT">
-                                    {rule.strikeSelection.optionType === 'BOTH'
-                                        ? 'Option Contract Candles (CE & PE Simultaneously)'
-                                        : `Option Contract Candle (${rule.strikeSelection.optionType})`}
-                                </option>
-                                <option value="SPOT">Underlying Spot Candle ({rule.strikeSelection.underlying})</option>
-                            </select>
-                        </label>
-                    )}
+                    <h3 className="text-xs font-bold text-slate-300">Entry &amp; Chart</h3>
+                    <div className="rounded border border-emerald-500/25 bg-emerald-950/20 px-2.5 py-2 text-[11px] leading-snug text-emerald-200">
+                        <strong>Entry:</strong> buys at the Start Algo Time. After a risk exit (SL / CTC / profit lock) it buys again once the re-entry delay passes, until "Stop New Entries" or the max trades per day.
+                    </div>
                     <label className="block text-[11px] text-slate-400">Chart / Candle Type
                         <select value={rule.chartType || 'candle'} onChange={(event) => updateRuleField((current) => ({ ...current, chartType: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             {CHART_TYPE_OPTIONS.map((ct) => (
@@ -1256,67 +1544,41 @@ export function AlgoAutomationPanel({ selectedSymbol = '', preset = null }) {
                             ))}
                         </select>
                     </label>
-                    <label className="block text-[11px] text-slate-400">Candle Timeframe
+                    <label className="block text-[11px] text-slate-400">Chart Timeframe (display only)
                         <select value={rule.timeframe} onChange={(event) => updateRuleField((current) => ({ ...current, timeframe: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             {TIMEFRAME_OPTIONS.map((tf) => (
                                 <option key={tf.value} value={tf.value}>{tf.label}</option>
                             ))}
                         </select>
                     </label>
-                    <label className="block text-[11px] text-slate-400">Entry Candle Rule
-                        <select value={rule.entryTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                            <option value="CANDLE_GREEN_TICK">Live Forming Green Candle (Tick)</option>
-                            <option value="CANDLE_GREEN_CLOSE">Green Candle Close</option>
-                            <option value="INDICATOR">Configured Indicator Signal</option>
-                        </select>
-                    </label>
-                    {rule.entryTrigger.mode === 'INDICATOR' && (
-                        <label className="block text-[11px] text-slate-400">Entry Indicator Condition
-                            <select value={rule.entryTrigger.indicatorCondition} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, indicatorCondition: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                                {ENTRY_INDICATOR_CONDITIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                            </select>
-                        </label>
-                    )}
+                    <p className="text-[10px] leading-snug text-slate-500">
+                        Chart type and timeframe only change the Automated Chart. They never change when the rule buys or sells.
+                    </p>
                 </div>
 
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-                    <h3 className="text-xs font-bold text-slate-300">Exit Candle Rule</h3>
-                    <label className="block text-[11px] text-slate-400">Exit Mode
-                        <select value={rule.exitTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                            <option value="CANDLE_RED_TICK_START">Live Forming Red Candle (Tick)</option>
-                            <option value="CANDLE_RED_CLOSE">Red Candle Close</option>
-                            <option value="INDICATOR">Configured Indicator Signal</option>
-                        </select>
-                    </label>
-                    {rule.exitTrigger.mode === 'INDICATOR' && (
-                        <label className="block text-[11px] text-slate-400">Exit Indicator Condition
-                            <select value={rule.exitTrigger.indicatorCondition} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, indicatorCondition: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                                {EXIT_INDICATOR_CONDITIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                            </select>
-                        </label>
-                    )}
-                    <label className="block text-[11px] text-slate-400">Anti-Whipsaw Buffer (points)
-                        <input type="number" min="0" step="0.05" value={rule.entryTrigger.tickBufferPoints} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, tickBufferPoints: Math.max(0, Number(event.target.value) || 0) }, exitTrigger: { ...current.exitTrigger, tickBufferPoints: Math.max(0, Number(event.target.value) || 0) } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100" />
-                    </label>
+                    <h3 className="text-xs font-bold text-slate-300">Exit</h3>
+                    <div className="rounded border border-rose-500/25 bg-rose-950/20 px-2.5 py-2 text-[11px] leading-snug text-rose-200">
+                        <strong>Exit:</strong> the position is held until Risk Management closes it (Stop Loss, Cost-to-Cost, Profit Lock, Universal Exit) or the Auto Square-Off time is reached. Candles never close it.
+                    </div>
+                    <p className="text-[10px] leading-snug text-slate-500">
+                        Set the risk levels in the Risk Management box above; they apply to every automated trade.
+                    </p>
                 </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">
-                    <span className={`rounded-full px-3 py-1.5 text-xs font-bold ${rule.enabled && !status.stopAll ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-400'}`}>{stateLabel}</span>
+                    <span className={`rounded-full px-3 py-1.5 text-xs font-bold ${ruleIsActive && !status.stopAll ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30' : 'bg-slate-800 text-slate-400'}`}>{stateLabel}</span>
                     {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' && (
                         <>
                             <span className="rounded-full border border-emerald-500/30 bg-emerald-950/40 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
-                                CE: {status.ruleStates?.[`${rule.id}:CE`] || currentState}
-                                {status.legContracts?.[`${rule.id}:CE`]?.symbol ? ` (${status.legContracts[`${rule.id}:CE`].symbol})` : ''}
+                                CE: {stateText(status.ruleStates?.[`${rule.id}:CE`] || currentState)}
+                                {status.legContracts?.[rule.id]?.CE?.symbol ? ` (${status.legContracts[rule.id].CE.symbol})` : ''}
                             </span>
                             <span className="rounded-full border border-rose-500/30 bg-rose-950/40 px-2.5 py-1 text-[11px] font-semibold text-rose-300">
-                                PE: {status.ruleStates?.[`${rule.id}:PE`] || currentState}
-                                {status.legContracts?.[`${rule.id}:PE`]?.symbol ? ` (${status.legContracts[`${rule.id}:PE`].symbol})` : ''}
+                                PE: {stateText(status.ruleStates?.[`${rule.id}:PE`] || currentState)}
+                                {status.legContracts?.[rule.id]?.PE?.symbol ? ` (${status.legContracts[rule.id].PE.symbol})` : ''}
                             </span>
                         </>
                     )}

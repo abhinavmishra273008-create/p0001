@@ -52,6 +52,42 @@ describe('Risk management state machine', () => {
         expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
     });
 
+    it('moves the CTC stop to entry + lock points and exits there as CTC, not as an SL hit', async () => {
+        const { service, brokerRouter } = createRisk({
+            ctc_enabled: true, ctc_trigger_points: 10, ctc_lock_points: 3,
+            sl_enabled: true, sl_points: 10, csl_enabled: true, csl_max_count: 1
+        });
+        const exits = [];
+        service.on('risk:force_exit', (event) => exits.push(event.reason));
+        service.registerEntry({ symbol: 'TEST', side: 'BUY', quantity: 1, entryPrice: 100 });
+        expect(service.positions.get('TEST').stopLoss).toBe(90);
+        await service.processTick('TEST', 110);
+        expect(service.positions.get('TEST').stopLoss).toBe(103);
+        await service.processTick('TEST', 104);
+        expect(brokerRouter.placeOrder).not.toHaveBeenCalled();
+        await service.processTick('TEST', 103);
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
+        expect(exits).toEqual(['CTC_COST_EXIT']);
+        expect(service.consecutiveSlHits).toBe(0);
+        expect(service.halted).toBe(false);
+    });
+
+    it('mirrors the CTC lock for SELL and caps a lock at or above the trigger', async () => {
+        const { service } = createRisk({ ctc_enabled: true, ctc_trigger_points: 10, ctc_lock_points: 15 });
+        service.registerEntry({ symbol: 'TEST', side: 'SELL', quantity: 1, entryPrice: 100 });
+        await service.processTick('TEST', 90);
+        expect(service.positions.get('TEST').stopLoss).toBe(95);
+    });
+
+    it('keeps protecting open positions after trading is halted', async () => {
+        const { service, brokerRouter } = createRisk({ sl_enabled: true, sl_points: 10 });
+        service.registerEntry({ symbol: 'TEST', side: 'BUY', quantity: 1, entryPrice: 100 });
+        service.halted = true;
+        service.haltReason = 'CONSECUTIVE_SL_LIMIT';
+        await service.processTick('TEST', 89);
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
+    });
+
     it('places mirrored BUY/SELL stop loss state after entry', () => {
         const buy = createRisk({ sl_enabled: true, sl_points: 10 });
         buy.service.registerEntry({ symbol: 'BUYTEST', side: 'BUY', quantity: 1, entryPrice: 100 });

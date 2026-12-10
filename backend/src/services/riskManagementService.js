@@ -98,12 +98,26 @@ export class RiskManagementService extends EventEmitter {
         this.exitingSymbols.delete(String(symbol || '').toUpperCase());
     }
 
+    /**
+     * Where the stop sits once cost-to-cost is active: entry + lock points for a BUY,
+     * entry - lock points for a SELL. The lock is capped below the trigger so arming
+     * never puts the stop above the price that armed it.
+     */
+    ctcStopPrice(position, settings = this.getSettings()) {
+        const trigger = Math.max(0, Number(settings.ctc_trigger_points || 0));
+        let lock = Number(settings.ctc_lock_points || 0);
+        if (!Number.isFinite(lock) || lock < 0) lock = 0;
+        if (trigger > 0 && lock >= trigger) lock = trigger / 2;
+        const stop = position.side === 'SELL' ? position.entryPrice - lock : position.entryPrice + lock;
+        return Number(stop.toFixed(2));
+    }
+
     syncOpenPositionsWithSettings() {
         const settings = this.getSettings();
         const slPoints = Number(settings.sl_points || 0);
         for (const position of this.positions.values()) {
-            if (position.ctcArmed) {
-                position.stopLoss = position.entryPrice;
+            if (position.ctcArmed && settings.ctc_enabled) {
+                position.stopLoss = this.ctcStopPrice(position, settings);
             } else if (settings.sl_enabled && slPoints > 0) {
                 position.stopLoss = position.side === 'BUY'
                     ? Number((position.entryPrice - slPoints).toFixed(2))
@@ -286,7 +300,8 @@ export class RiskManagementService extends EventEmitter {
 
         const key = String(symbol).toUpperCase();
         const position = this.positions.get(key);
-        if (!position || this.halted) return;
+        // A halt blocks new entries; positions still open keep their SL / CTC / profit lock.
+        if (!position) return;
 
         const price = Number(ltp);
         if (!Number.isFinite(price) || price <= 0) return;
@@ -294,7 +309,9 @@ export class RiskManagementService extends EventEmitter {
         const settings = this.getSettings();
 
         // SL fires before CTC/profit lock (supports dynamic SL updates on already-open positions).
-        if (settings.sl_enabled && Number(settings.sl_points || 0) > 0) {
+        // Once cost-to-cost is active the CTC stop replaces the SL, so that exit is reported
+        // as CTC and does not count towards the consecutive-SL limit.
+        if (settings.sl_enabled && Number(settings.sl_points || 0) > 0 && !(settings.ctc_enabled && position.ctcArmed)) {
             const effectiveSl = position.stopLoss != null
                 ? position.stopLoss
                 : (position.side === 'BUY'
@@ -311,7 +328,8 @@ export class RiskManagementService extends EventEmitter {
             }
         }
 
-        // Cost-to-cost: arm only after trigger; never arm and exit on the same tick.
+        // Cost-to-cost: once price has moved `ctc_trigger_points` in favour, the stop moves
+        // to entry ± `ctc_lock_points` (0 = exact cost). Never arm and exit on the same tick.
         if (settings.ctc_enabled) {
             const trigger = Number(settings.ctc_trigger_points || 0);
             const inProfitAtTrigger = position.side === 'BUY'
@@ -319,15 +337,17 @@ export class RiskManagementService extends EventEmitter {
                 : price <= position.entryPrice - trigger;
             if (!position.ctcArmed && inProfitAtTrigger) {
                 position.ctcArmed = true;
-                position.stopLoss = position.entryPrice;
-                this.record('CTC_ACTIVE', `${key} moved to cost; SL is now entry price`, {
-                    symbol: key, entryPrice: position.entryPrice, price
+                position.stopLoss = this.ctcStopPrice(position, settings);
+                this.record('CTC_ACTIVE', `${key} cost-to-cost active; stop moved to ${position.stopLoss}`, {
+                    symbol: key, entryPrice: position.entryPrice, price, stopLoss: position.stopLoss
                 });
             } else if (position.ctcArmed) {
-                const backAtCost = position.side === 'BUY'
-                    ? price <= position.entryPrice
-                    : price >= position.entryPrice;
-                if (backAtCost) {
+                const ctcStop = this.ctcStopPrice(position, settings);
+                position.stopLoss = ctcStop;
+                const backToStop = position.side === 'BUY'
+                    ? price <= ctcStop
+                    : price >= ctcStop;
+                if (backToStop) {
                     await this.placeExit(position, 'CTC_COST_EXIT', price);
                     return;
                 }

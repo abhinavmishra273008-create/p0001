@@ -88,59 +88,34 @@ describe('CentralSignalManager', () => {
                 enabled: true,
                 tradingsymbol: 'SBIN-EQ',
                 timeframe: 'ONE_MINUTE',
-                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-                entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0 },
-                exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0 }
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
             expect(saved.symboltoken).toBe('3045');
             expect(subscribeSymbol).toHaveBeenCalledTimes(1);
 
-            const tActive = createIstTimestamp('10:00');
-            // Unrelated symbol must never trigger the rule
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'INFY-EQ', interval: 'ONE_MINUTE', now: tActive,
-                candle: { time: 1000, open: 100, close: 105 }
-            });
-            expect(paperBroker.orders).toHaveLength(0);
-
-            // Flat opening tick (open === close) must NOT enter
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE', now: tActive,
-                candle: { time: 1000, open: 800, close: 800 }
-            });
-            expect(paperBroker.orders).toHaveLength(0);
-
-            // Green tick triggers MARKET BUY fill in PaperBroker
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE', now: tActive,
-                candle: { time: 1000, open: 800, close: 805 }
-            });
+            // The clock enters with a MARKET BUY fill in PaperBroker.
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('10:00')));
             expect(paperBroker.orders).toHaveLength(1);
             expect(paperBroker.orders[0].status).toBe('complete');
             expect(paperBroker.positions).toHaveLength(1);
             // Position quantity defaults to 1 broker lot (lotSize = 1 -> 1 unit), not doubled
             expect(riskService.positions.get('SBIN-EQ')?.quantity).toBe(1);
 
-            // Red tick in same candle triggers MARKET SELL exit and does not whip-reenter on next green tick of same candle
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE', now: tActive,
-                candle: { time: 1000, open: 800, close: 798 }
-            });
+            // A second clock tick while in position does not add to it.
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('10:01')));
+            expect(paperBroker.orders).toHaveLength(1);
+
+            // An algo exit closes it once, and the risk book is cleared too.
+            await manager.dispatchAlgoExit(manager.ruleStore.rules[0], 'MANUAL_RISK_EXIT');
             expect(paperBroker.orders).toHaveLength(2);
             expect(paperBroker.positions).toHaveLength(0);
             expect(riskService.positions.has('SBIN-EQ')).toBe(false);
-
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE', now: tActive,
-                candle: { time: 1000, open: 800, close: 804 }
-            });
-            expect(paperBroker.orders).toHaveLength(2);
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
     });
 
-    it('enforces IST schedule windows, CANDLE_GREEN_CLOSE, and square-off without duplicate risk exits', async () => {
+    it('enforces IST schedule windows, LIMIT live orders and square-off without duplicate risk exits', async () => {
         const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-sched-'));
         try {
             const placed = [];
@@ -160,55 +135,36 @@ describe('CentralSignalManager', () => {
             const accountManager = new MultiAccountManager({ store: { load: async () => [], save: async () => {} } });
             const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
 
+            const ticks = { 'SBIN-EQ': { tick: { ltp: 810 } } };
             const manager = new CentralSignalManager({
-                accountManager, primaryRouter, instrumentService, getLatestTicks: () => ({}), riskService, ruleStore
+                accountManager, primaryRouter, instrumentService, getLatestTicks: () => ticks, riskService, ruleStore
             });
             await manager.init();
             await manager.saveRule({
                 id: 'close-rule', enabled: true, tradingsymbol: 'SBIN-EQ', timeframe: 'ONE_MINUTE',
-                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE', tickBufferPoints: 0 },
-                exitTrigger: { mode: 'CANDLE_RED_CLOSE', tickBufferPoints: 0 }
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
 
             // After noNewEntryAfter (14:50): must stay NO_NEW_ENTRIES and never enter
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('14:50'), candle: { time: 200, open: 800, close: 810 }
-            });
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('14:50')));
             expect(placed).toHaveLength(0);
             expect(manager.ruleStates.get('close-rule')).toBe('NO_NEW_ENTRIES');
 
             // Before startTime (09:16): stays WAITING_FOR_START_TIME
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('09:16'), candle: { time: 210, open: 800, close: 810 }
-            });
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('09:16')));
             expect(placed).toHaveLength(0);
             expect(manager.ruleStates.get('close-rule')).toBe('WAITING_FOR_START_TIME');
 
-            // Inside active window (10:00): tick update must NOT trigger CANDLE_GREEN_CLOSE
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('10:00'), candle: { time: 220, open: 800, close: 810 }
-            });
-            expect(placed).toHaveLength(0);
-
-            // Finalized green candle triggers LIVE LIMIT entry with positive price
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('10:01'), candle: { time: 220, open: 800, close: 810 }
-            });
+            // Start time: LIVE LIMIT entry at the live price
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('10:00')));
             expect(placed).toHaveLength(1);
             expect(placed[0].ordertype).toBe('LIMIT');
             expect(placed[0].price).toBe('810');
             expect(manager.ruleStates.get('close-rule')).toBe('IN_POSITION');
 
             // At squareOffTime (15:15): exits with positive LIMIT price and transitions to SQUARED_OFF
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('15:15'), candle: { time: 300, open: 812, close: 815 }
-            });
+            ticks['SBIN-EQ'].tick.ltp = 815;
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('15:15')));
             expect(placed).toHaveLength(2);
             expect(placed[1].transactiontype).toBe('SELL');
             expect(placed[1].ordertype).toBe('LIMIT');
@@ -218,78 +174,6 @@ describe('CentralSignalManager', () => {
             // Risk force exit event must NOT place a second duplicate exit order
             await manager.handleRiskForceExit({ symbol: 'SBIN-EQ', reason: 'SL_HIT' });
             expect(placed).toHaveLength(2);
-        } finally {
-            rmSync(dir, { recursive: true, force: true });
-        }
-    });
-
-    it('evaluates INDICATOR mode using SMA cross up/down on candle history', async () => {
-        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-ind-'));
-        try {
-            const paperBroker = new PaperBroker(10000);
-            const primaryRouter = new BrokerRouter({ paperBroker });
-            const instrumentService = {
-                getBySymbol: () => ({ symbol: 'NIFTY-IND', token: '999', exchange: 'NSE', lotSize: 1 }),
-                getByExchangeToken: () => ({ symbol: 'NIFTY-IND', token: '999', exchange: 'NSE', lotSize: 1 })
-            };
-            const indicatorStore = {
-                getSettings: () => ({
-                    settings: {
-                        useLiveCandle: false,
-                        sma: {
-                            enabled: true,
-                            source: 'close',
-                            lines: [
-                                { id: 'sma1', period: 3, enabled: true },
-                                { id: 'sma2', period: 5, enabled: true }
-                            ]
-                        }
-                    }
-                })
-            };
-            const history = [
-                { time: 60, open: 100, high: 101, low: 99, close: 100 },
-                { time: 120, open: 100, high: 100, low: 98, close: 98 },
-                { time: 180, open: 98, high: 98, low: 95, close: 96 },
-                { time: 240, open: 96, high: 96, low: 94, close: 94 },
-                { time: 300, open: 94, high: 95, low: 93, close: 94 }
-            ];
-            const candleAggregator = { getHistory: () => history };
-            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
-            const manager = new CentralSignalManager({
-                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
-                primaryRouter,
-                instrumentService,
-                getLatestTicks: () => ({}),
-                ruleStore,
-                indicatorStore,
-                candleAggregator
-            });
-            await manager.init();
-            await manager.saveRule({
-                id: 'ind-rule', enabled: true, tradingsymbol: 'NIFTY-IND', timeframe: 'ONE_MINUTE',
-                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-                entryTrigger: { mode: 'INDICATOR', indicatorCondition: 'SMA_CROSS_UP' },
-                exitTrigger: { mode: 'INDICATOR', indicatorCondition: 'SMA_CROSS_DOWN' }
-            });
-
-            // Flat close: fast SMA (3) still below slow SMA (5) -> no entry
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'NIFTY-IND', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('11:00'),
-                candle: { time: 360, open: 94, high: 95, low: 94, close: 94 }
-            });
-            expect(paperBroker.orders).toHaveLength(0);
-
-            // Sharp rise finishes bar -> SMA(3) crosses above SMA(5) -> enters BUY
-            history.push({ time: 360, open: 94, high: 95, low: 94, close: 94 });
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'NIFTY-IND', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('11:01'),
-                candle: { time: 420, open: 94, high: 120, low: 94, close: 120 }
-            });
-            expect(paperBroker.orders).toHaveLength(1);
-            expect(manager.ruleStates.get('ind-rule')).toBe('IN_POSITION');
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
@@ -307,11 +191,12 @@ describe('CentralSignalManager', () => {
             const settingsStore = { getSettings: () => ({ settings: { risk: { sl_enabled: false } } }) };
             const riskService = new RiskManagementService({ brokerRouter: primaryRouter, settingsStore, instrumentService });
             const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const ticks = { NIFTY26DEC25000CE: { tick: { ltp: 210 } } };
             const manager = new CentralSignalManager({
                 accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
                 primaryRouter,
                 instrumentService,
-                getLatestTicks: () => ({}),
+                getLatestTicks: () => ticks,
                 riskService,
                 ruleStore
             });
@@ -322,32 +207,25 @@ describe('CentralSignalManager', () => {
                 id: 'lot-rule', enabled: true, tradingsymbol: 'NIFTY26DEC25000CE', timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC25000CE', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('10:30'), candle: { time: 500, open: 200, close: 210 }
-            });
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('10:30')));
             expect(paperBroker.orders[0].quantity).toBe(75);
 
             // Exit, increase lots to 100 (= 7,500 units @ ₹1000 = ₹75,00,000) -> no upper bound
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC25000CE', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('10:31'), candle: { time: 500, open: 200, close: 195 }
-            });
+            await manager.dispatchAlgoExit(manager.ruleStore.rules[0], 'MANUAL_RISK_EXIT');
             await manager.saveRule({
                 id: 'lot-rule', enabled: true, lots: 100, tradingsymbol: 'NIFTY26DEC25000CE', timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC25000CE', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('10:32'), candle: { time: 560, open: 1000, close: 1010 }
-            });
+            ticks.NIFTY26DEC25000CE.tick.ltp = 1010;
+            manager.lastExitAt.set('lot-rule', 0);
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('10:32')));
             expect(paperBroker.orders[0].quantity).toBe(7500);
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
     });
 
-    it('resolves ITM1-5 / OTM1-5 and Delta strikes for CE & PE and executes on Spot candle', async () => {
+    it('resolves ITM1-5 / OTM1-5 and Delta strikes for CE & PE and trades the resolved contract on the clock', async () => {
         const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-strike-'));
         try {
             const paperBroker = new PaperBroker(500000);
@@ -418,101 +296,32 @@ describe('CentralSignalManager', () => {
             expect(deltaPe.ok).toBe(true);
             expect(deltaPe.contract.symbol).toBe('NIFTY26DEC24450PE');
 
-            // Spot 5-minute green candle triggers BUY on Delta-resolved CE option, then red candle exits that CE option
+            // At the start time the rule buys the Delta-resolved CE and holds it; square-off sells it.
             await manager.saveRule({
-                id: 'spot-delta-rule',
+                id: 'delta-rule',
                 enabled: true,
                 lots: 1,
-                signalSource: 'SPOT',
                 timeframe: 'FIVE_MINUTE',
                 strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'CE', mode: 'DELTA', targetDelta: 0.3 },
-                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE', tickBufferPoints: 0 },
-                exitTrigger: { mode: 'CANDLE_RED_CLOSE', tickBufferPoints: 0 }
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
 
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'Nifty 50', interval: 'FIVE_MINUTE',
-                now: createIstTimestamp('10:15'), candle: { time: 900, open: 24530, close: 24555 }
-            });
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('10:15')));
             expect(paperBroker.orders).toHaveLength(1);
             expect(paperBroker.orders[0].tradingsymbol).toBe('NIFTY26DEC24700CE');
             expect(paperBroker.orders[0].transactiontype).toBe('BUY');
 
+            // Spot candles of any colour do not close it.
             await manager.processCandleEvent({
                 type: 'candle:final', symbol: 'Nifty 50', interval: 'FIVE_MINUTE',
                 now: createIstTimestamp('10:20'), candle: { time: 1200, open: 24555, close: 24540 }
             });
+            expect(paperBroker.orders).toHaveLength(1);
+
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('15:15')));
             expect(paperBroker.orders).toHaveLength(2);
             expect(paperBroker.orders[0].tradingsymbol).toBe('NIFTY26DEC24700CE');
             expect(paperBroker.orders[0].transactiontype).toBe('SELL');
-        } finally {
-            rmSync(dir, { recursive: true, force: true });
-        }
-    });
-
-    it('supports Heikin Ashi, OHLC, and Line chart types in algo automation rules', async () => {
-        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-charttype-'));
-        try {
-            const paperBroker = new PaperBroker(100000);
-            const primaryRouter = new BrokerRouter({ paperBroker });
-            const inst = { symbol: 'SBIN-EQ', token: '3045', exchange: 'NSE', lotSize: 1 };
-            const instrumentService = {
-                getBySymbol: () => inst,
-                getByExchangeToken: () => inst
-            };
-            const history = [
-                // Prior strong bearish bar -> HA open stays high (~105)
-                { time: 60, open: 110, high: 112, low: 98, close: 100 }
-            ];
-            const candleAggregator = { getHistory: () => history };
-            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
-            const manager = new CentralSignalManager({
-                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
-                primaryRouter,
-                instrumentService,
-                getLatestTicks: () => ({ 'SBIN-EQ': { tick: { ltp: 102 } } }),
-                ruleStore,
-                candleAggregator
-            });
-            await manager.init();
-
-            // Heikin Ashi rule: raw bar is slightly green (open 99 -> close 102), but HA close is 100.75 < HA open 105 -> must NOT enter!
-            await manager.saveRule({
-                id: 'ha-rule',
-                enabled: true,
-                chartType: 'heikin',
-                tradingsymbol: 'SBIN-EQ',
-                timeframe: 'ONE_MINUTE',
-                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE', tickBufferPoints: 0 },
-                exitTrigger: { mode: 'CANDLE_RED_CLOSE', tickBufferPoints: 0 }
-            });
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('10:00'),
-                candle: { time: 120, open: 99, high: 103, low: 99, close: 102 }
-            });
-            expect(paperBroker.orders).toHaveLength(0);
-
-            // Switch to Line chart: close 102 > previous close 100 -> bullish, enters BUY!
-            await manager.saveRule({
-                id: 'ha-rule',
-                enabled: true,
-                chartType: 'line',
-                tradingsymbol: 'SBIN-EQ',
-                timeframe: 'ONE_MINUTE',
-                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE', tickBufferPoints: 0 },
-                exitTrigger: { mode: 'CANDLE_RED_CLOSE', tickBufferPoints: 0 }
-            });
-            await manager.processCandleEvent({
-                type: 'candle:final', symbol: 'SBIN-EQ', interval: 'ONE_MINUTE',
-                now: createIstTimestamp('10:01'),
-                candle: { time: 120, open: 103, high: 103, low: 101, close: 102 }
-            });
-            expect(paperBroker.orders).toHaveLength(1);
-            expect(paperBroker.orders[0].transactiontype).toBe('BUY');
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
@@ -723,7 +532,7 @@ describe('CentralSignalManager', () => {
         }
     });
 
-    it('runs Call (CE) and Put (PE) simultaneously on their respective option candles (Green = entry, Red = exit)', async () => {
+    it('runs Call (CE) and Put (PE) together from the start time; candles never move them, risk closes each leg on its own', async () => {
         const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-both-contract-'));
         try {
             const master = new InstrumentMasterService();
@@ -744,6 +553,8 @@ describe('CentralSignalManager', () => {
                 NIFTY26DEC24500CE: { tick: { ltp: 155 } },
                 NIFTY26DEC24500PE: { tick: { ltp: 148 } }
             };
+            const settingsStore = { getSettings: () => ({ settings: { risk: { sl_enabled: true, sl_points: 10 } } }) };
+            const riskService = new RiskManagementService({ brokerRouter: primaryRouter, settingsStore, instrumentService: master });
             const subscribedTokens = [];
             const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
             const manager = new CentralSignalManager({
@@ -752,6 +563,7 @@ describe('CentralSignalManager', () => {
                 instrumentService: master,
                 optionChainService,
                 getLatestTicks: () => ticks,
+                riskService,
                 subscribeSymbol: (inst) => { subscribedTokens.push(inst.symbol); },
                 ruleStore
             });
@@ -761,7 +573,6 @@ describe('CentralSignalManager', () => {
                 id: 'dual-opt',
                 enabled: true,
                 lots: 1,
-                signalSource: 'CONTRACT',
                 timeframe: 'ONE_MINUTE',
                 strikeSelection: {
                     enabled: true,
@@ -777,125 +588,30 @@ describe('CentralSignalManager', () => {
             expect(subscribedTokens).toContain('NIFTY26DEC24500CE');
             expect(subscribedTokens).toContain('NIFTY26DEC24500PE');
 
-            const t1 = createIstTimestamp('10:01');
-            // 1) Green candle on Call -> enters CE; Red candle on Put -> PE does not enter
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC24500CE', interval: 'ONE_MINUTE', now: t1,
-                candle: { time: 1000, open: 150, close: 155 }
-            });
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC24500PE', interval: 'ONE_MINUTE', now: t1,
-                candle: { time: 1000, open: 152, close: 148 }
-            });
-            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500CE']);
-            expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('IN_POSITION');
-            expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('SCANNING_GREEN_ENTRY');
-
-            // 2) Next minute: Red candle on Call -> exits CE; Green candle on Put -> enters PE
-            const t2 = createIstTimestamp('10:02');
-            ticks.NIFTY26DEC24500CE.tick.ltp = 146;
-            ticks.NIFTY26DEC24500PE.tick.ltp = 160;
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC24500CE', interval: 'ONE_MINUTE', now: t2,
-                candle: { time: 1060, open: 155, close: 146 }
-            });
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC24500PE', interval: 'ONE_MINUTE', now: t2,
-                candle: { time: 1060, open: 148, close: 160 }
-            });
-            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500PE']);
-            expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('SCANNING_GREEN_ENTRY');
-            expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('IN_POSITION');
-
-            // 3) Next minute: Green candle on Call while Put also stays Green -> BOTH CE and PE open simultaneously
-            const t3 = createIstTimestamp('10:03');
-            ticks.NIFTY26DEC24500CE.tick.ltp = 152;
-            ticks.NIFTY26DEC24500PE.tick.ltp = 164;
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC24500CE', interval: 'ONE_MINUTE', now: t3,
-                candle: { time: 1120, open: 146, close: 152 }
-            });
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC24500PE', interval: 'ONE_MINUTE', now: t3,
-                candle: { time: 1120, open: 160, close: 164 }
-            });
+            // 1) Start time: both legs bought together.
+            await manager.refreshScheduleStates(new Date(createIstTimestamp('09:20')));
             expect(paperBroker.positions.map((p) => p.tradingsymbol).sort()).toEqual([
                 'NIFTY26DEC24500CE',
                 'NIFTY26DEC24500PE'
             ]);
-        } finally {
-            rmSync(dir, { recursive: true, force: true });
-        }
-    });
+            expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('IN_POSITION');
+            expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('IN_POSITION');
 
-    it('flips between Call (CE) and Put (PE) on Spot candle when optionType is BOTH and signalSource is SPOT', async () => {
-        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-both-spot-'));
-        try {
-            const master = new InstrumentMasterService();
-            master.symbols = [
-                { symbol: 'NIFTY', token: '99926000', name: 'NIFTY', expiry: '', strike: null, lotSize: 1, instrumentType: 'AMXIDX', exchangeType: 1, exchange: 'NSE' },
-                { symbol: 'NIFTY26DEC24500CE', token: '81001', name: 'NIFTY', expiry: '26DEC2026', strike: 24500, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' },
-                { symbol: 'NIFTY26DEC24500PE', token: '81002', name: 'NIFTY', expiry: '26DEC2026', strike: 24500, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' }
-            ];
-            master.indexSymbols();
+            // 2) Red candles on either leg do nothing.
+            for (const symbol of ['NIFTY26DEC24500CE', 'NIFTY26DEC24500PE']) {
+                await manager.processCandleEvent({
+                    type: 'candle:final', symbol, interval: 'ONE_MINUTE', now: createIstTimestamp('10:02'),
+                    candle: { time: 1060, open: 160, close: 140 }
+                });
+            }
+            expect(paperBroker.orders).toHaveLength(2);
 
-            const paperBroker = new PaperBroker(1000000);
-            const primaryRouter = new BrokerRouter({ paperBroker });
-            const optionChainService = {
-                getOptionChain: async () => ({ spotPrice: 24505, atmStrike: 24500, rows: [] })
-            };
-            const ticks = {
-                NIFTY: { tick: { ltp: 24510 } },
-                NIFTY26DEC24500CE: { tick: { ltp: 160 } },
-                NIFTY26DEC24500PE: { tick: { ltp: 140 } }
-            };
-            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
-            const manager = new CentralSignalManager({
-                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
-                primaryRouter,
-                instrumentService: master,
-                optionChainService,
-                getLatestTicks: () => ticks,
-                ruleStore
-            });
-            await manager.init();
-
-            await manager.saveRule({
-                id: 'spot-dual',
-                enabled: true,
-                lots: 1,
-                signalSource: 'SPOT',
-                timeframe: 'ONE_MINUTE',
-                strikeSelection: {
-                    enabled: true,
-                    underlying: 'NIFTY',
-                    optionType: 'BOTH',
-                    mode: 'ATM_OFFSET',
-                    moneyness: 'ATM'
-                },
-                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
-            });
-
-            // 1) Spot Green candle -> enters CE
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY', interval: 'ONE_MINUTE', now: createIstTimestamp('10:05'),
-                candle: { time: 2000, open: 24500, close: 24515 }
-            });
-            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500CE']);
-
-            // 2) Next Spot Red candle -> exits CE and enters PE
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY', interval: 'ONE_MINUTE', now: createIstTimestamp('10:06'),
-                candle: { time: 2060, open: 24515, close: 24490 }
-            });
-            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500PE']);
-
-            // 3) Next Spot Green candle -> exits PE and enters CE
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY', interval: 'ONE_MINUTE', now: createIstTimestamp('10:07'),
-                candle: { time: 2120, open: 24490, close: 24520 }
-            });
-            expect(paperBroker.positions.map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500CE']);
+            // 3) SL on CE closes only CE; PE keeps running.
+            await riskService.processTick('NIFTY26DEC24500CE', 144);
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            expect(paperBroker.positions.filter((p) => Number(p.netqty) !== 0).map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500PE']);
+            expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('SCANNING_GREEN_ENTRY');
+            expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('IN_POSITION');
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

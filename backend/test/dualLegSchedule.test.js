@@ -28,7 +28,11 @@ async function setup(dir) {
         primaryRouter: new BrokerRouter({ paperBroker: new PaperBroker(1_000_000) }),
         instrumentService: master,
         optionChainService: { getOptionChain: async () => ({ spotPrice: 24505, atmStrike: 24500, rows: [] }) },
-        getLatestTicks: () => ({ NIFTY: { tick: { ltp: 24505 } } }),
+        getLatestTicks: () => ({
+            NIFTY: { tick: { ltp: 24505 } },
+            NIFTY26DEC24500CE: { tick: { ltp: 150 } },
+            NIFTY26DEC24500PE: { tick: { ltp: 145 } }
+        }),
         subscribeSymbol: (inst) => { subscribed.push(inst.symbol); },
         ruleStore: new AlgoRuleStore(path.join(dir, 'rules.json'))
     });
@@ -47,24 +51,7 @@ async function setup(dir) {
 }
 
 describe('simultaneous CE + PE schedule', () => {
-    it('moves PE to scanning when only CE has printed a candle after start time', async () => {
-        const dir = mkdtempSync(path.join(os.tmpdir(), 'dual-sched-'));
-        try {
-            const { manager } = await setup(dir);
-            // A doji (no green/red signal) on CE only; PE has not ticked yet.
-            await manager.processCandleEvent({
-                type: 'candle:tick', symbol: 'NIFTY26DEC24500CE', interval: 'ONE_MINUTE', now: ist('10:01'),
-                candle: { time: 1000, open: 150, close: 150 }
-            });
-            const states = manager.getStatus().ruleStates;
-            expect(states['both:CE']).toBe('SCANNING_GREEN_ENTRY');
-            expect(states['both:PE']).toBe('SCANNING_GREEN_ENTRY');
-        } finally {
-            rmSync(dir, { recursive: true, force: true });
-        }
-    });
-
-    it('moves both legs on the clock with no candles at all, and back after no-entry time', async () => {
+    it('enters both legs from the clock with no candles, and stops new entries after the no-entry time', async () => {
         const dir = mkdtempSync(path.join(os.tmpdir(), 'dual-sched-'));
         try {
             const { manager } = await setup(dir);
@@ -72,12 +59,16 @@ describe('simultaneous CE + PE schedule', () => {
             expect(manager.getStatus().ruleStates['both:PE']).toBe('WAITING_FOR_START_TIME');
             await manager.refreshScheduleStates(new Date(ist('09:21')));
             let states = manager.getStatus().ruleStates;
-            expect(states['both:CE']).toBe('SCANNING_GREEN_ENTRY');
-            expect(states['both:PE']).toBe('SCANNING_GREEN_ENTRY');
-            expect(states.both).toBe('SCANNING_GREEN_ENTRY');
+            expect(states['both:CE']).toBe('IN_POSITION');
+            expect(states['both:PE']).toBe('IN_POSITION');
+
+            // A flat leg after the no-entry time is not re-entered.
+            manager.markLegFlat(manager.ruleStore.rules[0], 'both:PE', 'SL_HIT');
+            manager.lastExitAt.set('both:PE', 0);
             await manager.refreshScheduleStates(new Date(ist('14:50')));
             states = manager.getStatus().ruleStates;
             expect(states['both:PE']).toBe('NO_NEW_ENTRIES');
+            expect(states['both:CE']).toBe('IN_POSITION');
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

@@ -133,6 +133,7 @@ export const DEFAULT_INDICATOR_SETTINGS = {
     risk: {
         ctc_enabled: false,
         ctc_trigger_points: 10,
+        ctc_lock_points: 0,
         sl_enabled: false,
         sl_points: 10,
         pl_enabled: false,
@@ -323,6 +324,7 @@ export function sanitizeIndicatorSettings(input) {
         out.risk = {
             ctc_enabled: typeof rawRisk.ctc_enabled === 'boolean' ? rawRisk.ctc_enabled : defRisk.ctc_enabled,
             ctc_trigger_points: riskNumber('ctc_trigger_points', defRisk.ctc_trigger_points, false),
+            ctc_lock_points: riskNumber('ctc_lock_points', defRisk.ctc_lock_points, true),
             sl_enabled: typeof rawRisk.sl_enabled === 'boolean' ? rawRisk.sl_enabled : defRisk.sl_enabled,
             sl_points: riskNumber('sl_points', defRisk.sl_points, false),
             pl_enabled: typeof rawRisk.pl_enabled === 'boolean' ? rawRisk.pl_enabled : defRisk.pl_enabled,
