@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { env } from '../config.js';
 import { EventEmitter } from 'node:events';
 import { evaluateIndicatorCondition } from './indicatorEvaluator.js';
@@ -64,6 +66,7 @@ export class CentralSignalManager extends EventEmitter {
         this.entriesToday = new Map();
         // Today's automated entries/exits, used to mark trades on the automation chart.
         this.tradeLog = [];
+        this.tradeLogWriteQueue = Promise.resolve();
         this.activeEntries = new Map();
         this.resolvedLegContracts = new Map();
         this.subscribedLegContracts = new Set();
@@ -156,9 +159,44 @@ export class CentralSignalManager extends EventEmitter {
         return 'SCANNING_GREEN_ENTRY';
     }
 
-    /** Remember an automated entry or exit so the UI can mark it on the chart. */
-    recordTrade({ ruleId = null, legKey = null, symbol, side, price, quantity = 0, reason = '' }) {
+    tradeLogFilePath() {
+        if (!this.ruleStore?.filePath) return null;
+        return path.join(path.dirname(this.ruleStore.filePath), 'algo-trades.json');
+    }
+
+    async loadPersistedTradeLog() {
+        const filePath = this.tradeLogFilePath();
+        if (!filePath) return;
+        try {
+            const raw = await readFile(filePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed?.dayKey === this.dayKey && Array.isArray(parsed.tradeLog)) {
+                this.tradeLog = parsed.tradeLog.slice(-500);
+            }
+        } catch {
+            // No saved trade log for today yet
+        }
+    }
+
+    persistTradeLog() {
+        const filePath = this.tradeLogFilePath();
+        if (!filePath) return;
+        const snapshot = { dayKey: this.dayKey, tradeLog: this.tradeLog.slice(-500) };
+        this.tradeLogWriteQueue = this.tradeLogWriteQueue
+            .catch(() => {})
+            .then(async () => {
+                await mkdir(path.dirname(filePath), { recursive: true });
+                await writeFile(filePath, JSON.stringify(snapshot));
+            })
+            .catch(() => {});
+    }
+
+    /** Remember an automated entry or exit so the UI can mark Initial & Final on the chart. */
+    recordTrade({ ruleId = null, legKey = null, symbol, side, price, quantity = 0, reason = '', candleTime = null }) {
         if (!symbol) return;
+        const normalizedCandleTime = Number.isFinite(Number(candleTime)) && Number(candleTime) > 0
+            ? Number(candleTime)
+            : null;
         this.tradeLog.push({
             ruleId: ruleId || (legKey ? String(legKey).split(':')[0] : null),
             legKey,
@@ -167,13 +205,15 @@ export class CentralSignalManager extends EventEmitter {
             price: Number(price) || 0,
             quantity: Number(quantity) || 0,
             reason,
+            candleTime: normalizedCandleTime,
             time: Date.now()
         });
         if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
+        this.persistTradeLog();
     }
 
     /** Record the exit of an open leg (if it is open), using the best known price. */
-    recordLegExit(legKey, reason, price = 0) {
+    recordLegExit(legKey, reason, price = 0, candleTime = null) {
         const entry = this.activeEntries.get(legKey);
         if (!entry) return;
         const ltp = Number(this.getLatestTicks?.()?.[entry.symbol]?.tick?.ltp || 0);
@@ -183,13 +223,14 @@ export class CentralSignalManager extends EventEmitter {
             side: entry.side === 'SELL' ? 'BUY' : 'SELL',
             price: Number(price) > 0 ? price : (ltp || entry.entryPrice),
             quantity: entry.quantity,
-            reason: reason || 'EXIT'
+            reason: reason || 'EXIT',
+            candleTime
         });
     }
 
     /** The leg's position was closed elsewhere (risk exit, manual square-off). */
-    markLegFlat(rule, legKey, reason = '', exitPrice = 0) {
-        this.recordLegExit(legKey, reason || 'POSITION_CLOSED', exitPrice);
+    markLegFlat(rule, legKey, reason = '', exitPrice = 0, candleTime = null) {
+        this.recordLegExit(legKey, reason || 'POSITION_CLOSED', exitPrice, candleTime);
         this.activeEntries.delete(legKey);
         this.lastExitAt.set(legKey, Date.now());
         this.ruleStates.set(legKey, this.postExitState(rule, legKey, reason));
@@ -213,6 +254,7 @@ export class CentralSignalManager extends EventEmitter {
 
     async init() {
         if (this.ruleStore) await this.ruleStore.load();
+        await this.loadPersistedTradeLog();
         const rules = this.ruleStore ? await this.ruleStore.list() : [];
         for (const rule of rules) {
             for (const key of this.getLegKeys(rule)) {
@@ -656,6 +698,7 @@ export class CentralSignalManager extends EventEmitter {
         this.lastExitAt.clear();
         this.entriesToday.clear();
         this.tradeLog = [];
+        this.persistTradeLog();
         const rules = this.ruleStore ? this.ruleStore.rules : [];
         for (const rule of rules) {
             for (const key of this.getLegKeys(rule)) {
@@ -726,9 +769,16 @@ export class CentralSignalManager extends EventEmitter {
             type: 'algo:status',
             state: status.activeRule ? (status.ruleStates[status.activeRule] || 'DISABLED') : 'DISABLED',
             activeRule: status.activeRule,
+            activeRuleCount: status.activeRuleCount,
             enabled: status.enabled,
             masterEnabled: status.masterEnabled,
             stopAll: status.stopAll,
+            ruleStates: status.ruleStates,
+            legContracts: status.legContracts,
+            spotInstruments: status.spotInstruments,
+            entriesToday: status.entriesToday,
+            tradeLog: status.tradeLog,
+            activeEntries: status.activeEntries,
             lastSignal,
             riskBlockReason,
             nextActionTime: null,
@@ -794,7 +844,7 @@ export class CentralSignalManager extends EventEmitter {
                 // SL / CTC / profit-lock exits keep the rule scanning (it runs
                 // until a risk halt or the time limit); a manual "exit all"
                 // (MANUAL_RISK_EXIT) and halts lock it.
-                this.markLegFlat(rule, legKey, event?.reason || 'RISK_FORCE_EXIT', Number(event?.exitPrice) || 0);
+                this.markLegFlat(rule, legKey, event?.reason || 'RISK_FORCE_EXIT', Number(event?.exitPrice) || 0, activeCandleTime ?? null);
             }
             if (touched) this.syncAggregateRuleState(rule);
         }
@@ -1097,6 +1147,9 @@ export class CentralSignalManager extends EventEmitter {
                     enteredAt: Date.now(),
                     accountId: targetAccountId
                 });
+                const entryCandleTime = candle?.time
+                    ?? this.candleAggregator?.getActiveCandle?.(instrument.symbol, rule.timeframe)?.time
+                    ?? null;
                 this.recordTrade({
                     ruleId: rule.id,
                     legKey,
@@ -1104,7 +1157,8 @@ export class CentralSignalManager extends EventEmitter {
                     side: 'BUY',
                     price: entryPrice,
                     quantity: sizing.units,
-                    reason: 'ENTRY'
+                    reason: 'ENTRY',
+                    candleTime: entryCandleTime
                 });
                 if (typeof this.subscribeSymbol === 'function') {
                     void Promise.resolve(this.subscribeSymbol(instrument)).catch(() => {});
@@ -1242,7 +1296,10 @@ export class CentralSignalManager extends EventEmitter {
                     touched = true;
                     if (executed.status === 'SUBMITTED') {
                         if (candle?.time != null) this.lastExitedCandleTime.set(k, candle.time);
-                        this.markLegFlat(item, k, reason, exitPrice);
+                        const exitCandleTime = candle?.time
+                            ?? this.candleAggregator?.getActiveCandle?.(instrument.symbol, item.timeframe)?.time
+                            ?? null;
+                        this.markLegFlat(item, k, reason, exitPrice, exitCandleTime);
                     } else {
                         this.ruleStates.set(k, 'IN_POSITION');
                     }

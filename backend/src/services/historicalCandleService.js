@@ -97,7 +97,9 @@ const FETCH_TIMEOUT_MS = 15_000;
 const FAILED_CHUNK_RETRY_MS = 2 * 60_000;
 const TODAY_REFRESH_THROTTLE_MS = 2 * 60_000;
 const COOLDOWN_BASE_MS = 5_000;
-const COOLDOWN_MAX_MS = 60_000;
+const COOLDOWN_MAX_MS = 30_000;
+// Escalation resets after a quiet minute (see AngelRateGate STRIKE_DECAY_MS).
+const COOLDOWN_DECAY_MS = 60_000;
 const INTERVAL_SECONDS = {
     ONE_MINUTE: 60,
     TWO_MINUTE: 120,
@@ -185,6 +187,7 @@ export class HistoricalCandleService {
     symbolIndex = new Map();
     rateLimitedUntil = 0;
     rateLimitStrikes = 0;
+    lastRateLimitAt = 0;
     todayRefreshAt = new Map();
 
     constructor(sessionManager, candleAggregator = null) {
@@ -276,6 +279,9 @@ export class HistoricalCandleService {
     }
 
     noteRateLimit() {
+        const now = Date.now();
+        if (now - this.lastRateLimitAt > COOLDOWN_DECAY_MS) this.rateLimitStrikes = 0;
+        this.lastRateLimitAt = now;
         this.rateLimitStrikes += 1;
         const delay = Math.min(COOLDOWN_MAX_MS, COOLDOWN_BASE_MS * (2 ** (this.rateLimitStrikes - 1)));
         this.rateLimitedUntil = Math.max(this.rateLimitedUntil, Date.now() + delay);
@@ -378,7 +384,8 @@ export class HistoricalCandleService {
                             interval,
                             day: chunk.id,
                             cooldownMs: delay,
-                            status: error?.status || 403
+                            status: error?.status || 403,
+                            detail: lastError
                         });
                         break;
                     }
@@ -433,7 +440,7 @@ export class HistoricalCandleService {
                         retryAfterMs: rateLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : FAILED_CHUNK_RETRY_MS,
                         message: record.complete
                             ? null
-                            : 'Jo history mili woh chart par hai. Live candle WebSocket se update ho rahi hai.',
+                            : 'Partial history loaded — fetching the rest from the broker…',
                         candles: this.withLive(symbol, interval, candles)
                     };
                 }
@@ -453,8 +460,8 @@ export class HistoricalCandleService {
                 retryAfterMs: rateLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 10_000,
                 error: lastError,
                 message: merged.length > 0
-                    ? 'Broker history nahi aayi. Saved candles dikha rahe hain. Live update WebSocket se aayega.'
-                    : 'Historical candles nahi mili. Live ticks se candle banegi.',
+                    ? 'Broker history unavailable — showing saved candles, retrying…'
+                    : 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.',
                 candles: this.withLive(symbol, interval, merged)
             };
         } catch (error) {
@@ -481,8 +488,8 @@ export class HistoricalCandleService {
                 retryAfterMs: isLimited ? Math.max(0, this.rateLimitedUntil - Date.now()) : 10_000,
                 error: message,
                 message: fallback.length > 0
-                    ? 'Broker history nahi aayi. Saved candles dikha rahe hain. Live update WebSocket se aayega.'
-                    : 'Historical candles nahi mili. Live ticks se candle banegi.',
+                    ? 'Broker history unavailable — showing saved candles, retrying…'
+                    : 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.',
                 candles: fallback
             };
         }
@@ -497,8 +504,8 @@ export class HistoricalCandleService {
             rateLimited: cooldownMs > 0,
             retryAfterMs: cooldownMs,
             message: candles.length === 0
-                ? 'Historical cache nahi mila. Live ticks se candle banegi.'
-                : (fresh ? null : 'Saved candles dikha rahe hain. Live update WebSocket se aayega.'),
+                ? 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.'
+                : (fresh ? null : 'Showing saved candles — refreshing from the broker…'),
             candles
         };
     }

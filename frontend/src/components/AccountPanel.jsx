@@ -1,20 +1,6 @@
 import { useState } from 'react';
 import { TONE_PANEL, TONE_TEXT, formatPct, formatSignedInr, liveTickOf, toneOf } from '../lib/priceTone';
 
-function parsePositions(positions) {
-    return positions.map(pos => {
-        const pnl = parseFloat(pos.pnl || '0');
-        const sym = pos.tradingsymbol || pos.symbolname;
-        const netQty = parseInt(pos.netqty || '0', 10);
-        return {
-            ...pos,
-            pnl,
-            sym,
-            netQty,
-        };
-    });
-}
-
 function parseOptionDetails(position) {
     const symbol = String(position.tradingsymbol || position.symbolname || position.symbol || '').toUpperCase();
     const optionType = position.optionType || (symbol.endsWith('CE') ? 'CE' : symbol.endsWith('PE') ? 'PE' : '-');

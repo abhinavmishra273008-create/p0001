@@ -10,6 +10,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { mkdtempSync, rmSync } from 'node:fs';
 
+// These tests cover start-time entry / risk-only exit; candle rules set their own modes.
+const START_TIME_MODES = { entryTrigger: { mode: 'IMMEDIATE' }, exitTrigger: { mode: 'RISK_ONLY' } };
+
 function createHarness() {
     const account = {
         id: 'ACC-1', label: 'Paper Account', enabled: true, quantity: 2, lotSize: 25,
@@ -83,7 +86,7 @@ describe('CentralSignalManager', () => {
                 subscribeSymbol
             });
             await manager.init();
-            const saved = await manager.saveRule({
+            const saved = await manager.saveRule({ ...START_TIME_MODES,
                 id: 'default',
                 enabled: true,
                 tradingsymbol: 'SBIN-EQ',
@@ -140,7 +143,7 @@ describe('CentralSignalManager', () => {
                 accountManager, primaryRouter, instrumentService, getLatestTicks: () => ticks, riskService, ruleStore
             });
             await manager.init();
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'close-rule', enabled: true, tradingsymbol: 'SBIN-EQ', timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
@@ -203,7 +206,7 @@ describe('CentralSignalManager', () => {
             await manager.init();
 
             // Default 1 lot -> 75 units (even > 50)
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'lot-rule', enabled: true, tradingsymbol: 'NIFTY26DEC25000CE', timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
@@ -212,7 +215,7 @@ describe('CentralSignalManager', () => {
 
             // Exit, increase lots to 100 (= 7,500 units @ ₹1000 = ₹75,00,000) -> no upper bound
             await manager.dispatchAlgoExit(manager.ruleStore.rules[0], 'MANUAL_RISK_EXIT');
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'lot-rule', enabled: true, lots: 100, tradingsymbol: 'NIFTY26DEC25000CE', timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
@@ -297,7 +300,7 @@ describe('CentralSignalManager', () => {
             expect(deltaPe.contract.symbol).toBe('NIFTY26DEC24450PE');
 
             // At the start time the rule buys the Delta-resolved CE and holds it; square-off sells it.
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'delta-rule',
                 enabled: true,
                 lots: 1,
@@ -369,21 +372,21 @@ describe('CentralSignalManager', () => {
             });
             await manager.init();
 
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'ipo-nse',
                 enabled: true,
                 tradingsymbol: 'SWIGGY-EQ',
                 timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'ipo-bse',
                 enabled: true,
                 tradingsymbol: '544280',
                 timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
-            const relRule = await manager.saveRule({
+            const relRule = await manager.saveRule({ ...START_TIME_MODES,
                 id: 'stock-opt',
                 enabled: true,
                 timeframe: 'ONE_MINUTE',
@@ -471,14 +474,14 @@ describe('CentralSignalManager', () => {
             });
             await manager.init();
 
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'r-sbin',
                 enabled: true,
                 tradingsymbol: 'SBIN-EQ',
                 timeframe: 'ONE_MINUTE',
                 schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
             });
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'r-infy',
                 enabled: true,
                 tradingsymbol: 'INFY-EQ',
@@ -569,7 +572,7 @@ describe('CentralSignalManager', () => {
             });
             await manager.init();
 
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'dual-opt',
                 enabled: true,
                 lots: 1,
@@ -612,6 +615,105 @@ describe('CentralSignalManager', () => {
             expect(paperBroker.positions.filter((p) => Number(p.netqty) !== 0).map((p) => p.tradingsymbol)).toEqual(['NIFTY26DEC24500PE']);
             expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('SCANNING_GREEN_ENTRY');
             expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('IN_POSITION');
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('records Initial (ENTRY) and Final (EXIT) trades with candleTime, broadcasts them on algo:status, and persists across restarts', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'algo-tradelog-'));
+        try {
+            const master = new InstrumentMasterService();
+            master.symbols = [
+                { symbol: 'NIFTY', token: '99926000', name: 'NIFTY', expiry: '', strike: null, lotSize: 1, instrumentType: 'AMXIDX', exchangeType: 1, exchange: 'NSE' },
+                { symbol: 'NIFTY26DEC24500CE', token: '81001', name: 'NIFTY', expiry: '26DEC2026', strike: 24500, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' }
+            ];
+            master.indexSymbols();
+
+            const paperBroker = new PaperBroker(500000);
+            const primaryRouter = new BrokerRouter({ paperBroker });
+            const ticks = {
+                NIFTY: { tick: { ltp: 24505 } },
+                NIFTY26DEC24500CE: { tick: { ltp: 152 } }
+            };
+            const ruleStore = new AlgoRuleStore(path.join(dir, 'rules.json'));
+            const manager = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService: master,
+                getLatestTicks: () => ticks,
+                ruleStore
+            });
+            const broadcasts = [];
+            manager.on('algo:status', (evt) => broadcasts.push(evt));
+            await manager.init();
+
+            await manager.saveRule({
+                id: 'ce-chart',
+                enabled: true,
+                lots: 1,
+                signalSource: 'CONTRACT',
+                timeframe: 'ONE_MINUTE',
+                strikeSelection: {
+                    enabled: true,
+                    underlying: 'NIFTY',
+                    optionType: 'CE',
+                    mode: 'EXACT_STRIKE',
+                    strikePrice: 24500
+                },
+                entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0 },
+                exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0 },
+                schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' }
+            });
+
+            await manager.processCandleEvent({
+                type: 'candle:tick',
+                symbol: 'NIFTY26DEC24500CE',
+                interval: 'ONE_MINUTE',
+                now: createIstTimestamp('10:01'),
+                candle: { time: 3000, open: 148, close: 152 }
+            });
+
+            ticks.NIFTY26DEC24500CE.tick.ltp = 165;
+            await manager.processCandleEvent({
+                type: 'candle:tick',
+                symbol: 'NIFTY26DEC24500CE',
+                interval: 'ONE_MINUTE',
+                now: createIstTimestamp('10:02'),
+                candle: { time: 3060, open: 170, close: 165 }
+            });
+            await manager.tradeLogWriteQueue;
+
+            const lastBroadcast = broadcasts[broadcasts.length - 1];
+            expect(lastBroadcast.tradeLog).toHaveLength(2);
+            expect(lastBroadcast.tradeLog[0]).toMatchObject({
+                ruleId: 'ce-chart',
+                symbol: 'NIFTY26DEC24500CE',
+                side: 'BUY',
+                price: 152,
+                reason: 'ENTRY',
+                candleTime: 3000
+            });
+            expect(lastBroadcast.tradeLog[1]).toMatchObject({
+                ruleId: 'ce-chart',
+                symbol: 'NIFTY26DEC24500CE',
+                side: 'SELL',
+                price: 165,
+                reason: 'ALGO_EXIT_TRIGGER',
+                candleTime: 3060
+            });
+
+            // Restart a fresh manager on the same trading day -> Initial & Final marks persist
+            const restarted = new CentralSignalManager({
+                accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+                primaryRouter,
+                instrumentService: master,
+                getLatestTicks: () => ticks,
+                ruleStore: new AlgoRuleStore(path.join(dir, 'rules.json'))
+            });
+            restarted.dayKey = manager.dayKey;
+            await restarted.init();
+            expect(restarted.getStatus().tradeLog).toHaveLength(2);
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

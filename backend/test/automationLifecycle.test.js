@@ -11,6 +11,9 @@ import { RiskManagementService } from '../src/services/riskManagementService.js'
 import { InstrumentMasterService } from '../src/services/instrumentMasterService.js';
 import { paperHoldingsFrom } from '../src/services/paperSnapshot.js';
 
+// These tests cover start-time entry / risk-only exit; candle rules set their own modes.
+const START_TIME_MODES = { entryTrigger: { mode: 'IMMEDIATE' }, exitTrigger: { mode: 'RISK_ONLY' } };
+
 function ist(hhmm) {
     const [hh, mm] = hhmm.split(':').map(Number);
     return new Date(Date.UTC(2026, 11, 7, 0, 0, 0) + (hh * 60 + mm - 330) * 60_000);
@@ -56,7 +59,7 @@ describe('time-independent automation (enter at start, exit by risk or time)', (
             const ticks = { 'RELIANCE-EQ': { tick: { ltp: 1300 } } };
             const { manager, paperBroker, riskService } = harness(dir, { symbols: [RELIANCE], ticks, risk: { sl_enabled: true, sl_points: 10 } });
             await manager.init();
-            await manager.saveRule({ id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', maxEntriesPerDay: 2, reentryDelaySec: 30, schedule: SCHEDULE });
+            await manager.saveRule({ ...START_TIME_MODES, id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', maxEntriesPerDay: 2, reentryDelaySec: 30, schedule: SCHEDULE });
 
             await manager.refreshScheduleStates(ist('09:10'));
             expect(paperBroker.orders).toHaveLength(0);
@@ -113,7 +116,7 @@ describe('time-independent automation (enter at start, exit by risk or time)', (
             const ticks = { 'RELIANCE-EQ': { tick: { ltp: 1300 } } };
             const { manager, paperBroker, riskService } = harness(dir, { symbols: [RELIANCE], ticks });
             await manager.init();
-            await manager.saveRule({ id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', schedule: SCHEDULE });
+            await manager.saveRule({ ...START_TIME_MODES, id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', schedule: SCHEDULE });
             await manager.refreshScheduleStates(ist('09:25'));
             expect(manager.ruleStates.get('rel')).toBe('IN_POSITION');
 
@@ -133,45 +136,38 @@ describe('time-independent automation (enter at start, exit by risk or time)', (
         }
     });
 
-    it('never lets the timeframe, chart type or candle modes affect trading', async () => {
-        const dir = mkdtempSync(path.join(os.tmpdir(), 'auto-no-timeframe-'));
+    it('trades candle entry/exit rules on 1-minute candles whatever timeframe is submitted', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'auto-candle-modes-'));
         try {
             const ticks = { 'RELIANCE-EQ': { tick: { ltp: 1300 } } };
             const { manager, paperBroker } = harness(dir, { symbols: [RELIANCE], ticks });
             await manager.init();
-            // A client asking for candle/indicator trading gets start-time entry / risk-only exit.
             const saved = await manager.saveRule({
-                id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', timeframe: 'FIVE_MINUTE', chartType: 'heikin',
-                signalSource: 'SPOT', schedule: SCHEDULE,
-                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE' }, exitTrigger: { mode: 'INDICATOR' }
+                id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', timeframe: 'FIVE_MINUTE', chartType: 'candle',
+                schedule: SCHEDULE,
+                entryTrigger: { mode: 'CANDLE_GREEN_CLOSE' }, exitTrigger: { mode: 'CANDLE_RED_CLOSE' }
             });
-            expect(saved.entryTrigger.mode).toBe('IMMEDIATE');
-            expect(saved.exitTrigger.mode).toBe('RISK_ONLY');
-            expect(saved.signalSource).toBe('CONTRACT');
-            // Timeframe and chart type are kept for the chart only.
-            expect(saved.timeframe).toBe('FIVE_MINUTE');
-            expect(saved.chartType).toBe('heikin');
+            expect(saved.entryTrigger.mode).toBe('CANDLE_GREEN_CLOSE');
+            expect(saved.exitTrigger.mode).toBe('CANDLE_RED_CLOSE');
+            expect(saved.timeframe).toBe('ONE_MINUTE');
 
-            // Green candles before the start time do not enter.
-            for (const interval of ['ONE_MINUTE', 'FIVE_MINUTE', 'FIFTEEN_MINUTE']) {
-                await manager.processCandleEvent({ type: 'candle:final', symbol: 'RELIANCE-EQ', interval, now: ist('09:10'), candle: { time: 100, open: 1290, close: 1310 } });
-            }
+            // The start time alone does not buy: a candle entry waits for its candle.
+            await manager.refreshScheduleStates(ist('09:20'));
             expect(paperBroker.orders).toHaveLength(0);
 
-            // The clock enters at the start time with no candle at all.
-            await manager.refreshScheduleStates(ist('09:20'));
-            expect(paperBroker.orders).toHaveLength(1);
-
-            // Red candles on any timeframe never exit; only risk or square-off does.
-            for (const interval of ['ONE_MINUTE', 'FIVE_MINUTE', 'FIFTEEN_MINUTE']) {
-                await manager.processCandleEvent({ type: 'candle:final', symbol: 'RELIANCE-EQ', interval, now: ist('09:40'), candle: { time: 900, open: 1300, close: 1250 } });
-            }
+            // A green 5m candle is ignored; the green 1m candle enters.
+            await manager.processCandleEvent({ type: 'candle:final', symbol: 'RELIANCE-EQ', interval: 'FIVE_MINUTE', now: ist('09:25'), candle: { time: 100, open: 1290, close: 1310 } });
+            expect(paperBroker.orders).toHaveLength(0);
+            await manager.processCandleEvent({ type: 'candle:final', symbol: 'RELIANCE-EQ', interval: 'ONE_MINUTE', now: ist('09:25'), candle: { time: 200, open: 1290, close: 1310 } });
             expect(paperBroker.orders).toHaveLength(1);
             expect(manager.ruleStates.get('rel')).toBe('IN_POSITION');
 
-            await manager.refreshScheduleStates(ist('15:15'));
+            // A red 5m candle does not exit; a red 1m candle close does.
+            await manager.processCandleEvent({ type: 'candle:final', symbol: 'RELIANCE-EQ', interval: 'FIVE_MINUTE', now: ist('09:40'), candle: { time: 300, open: 1300, close: 1250 } });
+            expect(paperBroker.orders).toHaveLength(1);
+            await manager.processCandleEvent({ type: 'candle:final', symbol: 'RELIANCE-EQ', interval: 'ONE_MINUTE', now: ist('09:40'), candle: { time: 400, open: 1300, close: 1250 } });
             expect(paperBroker.orders).toHaveLength(2);
-            expect(manager.ruleStates.get('rel')).toBe('SQUARED_OFF');
+            expect(paperBroker.orders[0].transactiontype).toBe('SELL');
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }
@@ -186,8 +182,8 @@ describe('automation master switch', () => {
             const ticks = { 'RELIANCE-EQ': { tick: { ltp: 1300 } }, 'INFY-EQ': { tick: { ltp: 1500 } } };
             const { manager, paperBroker } = harness(dir, { symbols: [RELIANCE, INFY], ticks });
             await manager.init();
-            await manager.saveRule({ id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', schedule: SCHEDULE });
-            await manager.saveRule({ id: 'infy', enabled: false, tradingsymbol: 'INFY-EQ', schedule: SCHEDULE });
+            await manager.saveRule({ ...START_TIME_MODES, id: 'rel', enabled: true, tradingsymbol: 'RELIANCE-EQ', schedule: SCHEDULE });
+            await manager.saveRule({ ...START_TIME_MODES, id: 'infy', enabled: false, tradingsymbol: 'INFY-EQ', schedule: SCHEDULE });
 
             const off = await manager.setMasterEnabled(false);
             expect(off.masterEnabled).toBe(false);
@@ -213,7 +209,7 @@ describe('automation master switch', () => {
             const ticks = { 'RELIANCE-EQ': { tick: { ltp: 1300 } } };
             const { manager } = harness(dir, { symbols: [RELIANCE], ticks });
             await manager.init();
-            await manager.saveRule({ id: 'rel', enabled: false, tradingsymbol: 'RELIANCE-EQ', schedule: SCHEDULE });
+            await manager.saveRule({ ...START_TIME_MODES, id: 'rel', enabled: false, tradingsymbol: 'RELIANCE-EQ', schedule: SCHEDULE });
             await manager.setMasterEnabled(false);
             const status = await manager.setMasterEnabled(true);
             expect(status.rules[0].enabled).toBe(true);
@@ -240,7 +236,7 @@ describe('any underlying, not only NIFTY', () => {
             };
             const { manager, paperBroker, subscribed } = harness(dir, { symbols, ticks });
             await manager.init();
-            await manager.saveRule({
+            await manager.saveRule({ ...START_TIME_MODES,
                 id: 'bnf', enabled: true, lots: 1, schedule: SCHEDULE,
                 strikeSelection: { enabled: true, underlying: 'BANKNIFTY', optionType: 'BOTH', mode: 'ATM_OFFSET', moneyness: 'ATM' }
             });
@@ -266,30 +262,30 @@ describe('any underlying, not only NIFTY', () => {
 });
 
 describe('rule store migration', () => {
-    it('moves saved candle rules (v1 and v2 files) to start-time entry and risk-only exit and keeps the master on', async () => {
+    it('keeps saved candle/indicator modes, fills in the candle defaults and keeps the master on', async () => {
         const dir = mkdtempSync(path.join(os.tmpdir(), 'auto-migrate-'));
         try {
             const file = path.join(dir, 'rules.json');
             writeFileSync(file, JSON.stringify({
-                version: 1,
-                rules: [{ id: 'old', enabled: true, tradingsymbol: 'SBIN-EQ', entryTrigger: { mode: 'CANDLE_GREEN_TICK' }, exitTrigger: { mode: 'CANDLE_RED_TICK_START' } }]
+                version: 2,
+                rules: [
+                    { id: 'v2', enabled: true, tradingsymbol: 'SBIN-EQ', signalSource: 'SPOT', entryTrigger: { mode: 'INDICATOR' }, exitTrigger: { mode: 'CANDLE_RED_CLOSE' } },
+                    { id: 'v3', enabled: true, tradingsymbol: 'SBIN-EQ', signalSource: 'SPOT', entryTrigger: { mode: 'IMMEDIATE' }, exitTrigger: { mode: 'RISK_ONLY' } },
+                    { id: 'bad', enabled: true, tradingsymbol: 'SBIN-EQ', entryTrigger: { mode: 'NOPE' } }
+                ]
             }));
             const store = new AlgoRuleStore(file);
-            const [rule] = await store.load();
-            expect(rule.entryTrigger.mode).toBe('IMMEDIATE');
-            expect(rule.exitTrigger.mode).toBe('RISK_ONLY');
+            const [v2, v3, bad] = await store.load();
+            expect(v2.entryTrigger.mode).toBe('INDICATOR');
+            expect(v2.exitTrigger.mode).toBe('CANDLE_RED_CLOSE');
+            expect(v2.signalSource).toBe('SPOT');
+            expect(v3.entryTrigger.mode).toBe('IMMEDIATE');
+            expect(v3.exitTrigger.mode).toBe('RISK_ONLY');
+            // A start-time entry has no candle to read, so it trades the contract.
+            expect(v3.signalSource).toBe('CONTRACT');
+            expect(bad.entryTrigger.mode).toBe('CANDLE_GREEN_TICK');
+            expect(bad.exitTrigger.mode).toBe('CANDLE_RED_TICK_START');
             expect(store.masterEnabled).toBe(true);
-
-            const file2 = path.join(dir, 'rules-v2.json');
-            writeFileSync(file2, JSON.stringify({
-                version: 2,
-                masterEnabled: true,
-                rules: [{ id: 'v2', enabled: true, tradingsymbol: 'SBIN-EQ', signalSource: 'SPOT', entryTrigger: { mode: 'INDICATOR' }, exitTrigger: { mode: 'CANDLE_RED_CLOSE' } }]
-            }));
-            const [rule2] = await new AlgoRuleStore(file2).load();
-            expect(rule2.entryTrigger.mode).toBe('IMMEDIATE');
-            expect(rule2.exitTrigger.mode).toBe('RISK_ONLY');
-            expect(rule2.signalSource).toBe('CONTRACT');
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

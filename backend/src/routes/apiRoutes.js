@@ -961,7 +961,7 @@ export async function registerApiRoutes(app, deps) {
                 strikePrice: z.number().optional()
             }).optional(),
             schedule: z.object({ startTime: z.string().optional(), noNewEntryAfter: z.string().optional(), squareOffTime: z.string().optional() }).optional(),
-            // Any submitted mode is accepted and stored as start-time entry / risk-only exit.
+            // Unknown modes fall back to the default candle modes in the rule store.
             entryTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional(),
             exitTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional()
         }).parse(request.body);
@@ -986,6 +986,10 @@ export async function registerApiRoutes(app, deps) {
         if (!deps.signalManager?.resolveStrikeForRule) {
             return reply.status(503).send({ ok: false, error: 'Algo strike resolver unavailable' });
         }
+        const spotRaw = deps.signalManager.getSpotInstrumentForUnderlying?.(body.underlying) || null;
+        const spotInstrument = spotRaw?.symbol
+            ? { symbol: spotRaw.symbol, token: spotRaw.token ? String(spotRaw.token) : '', exchange: spotRaw.exchange || 'NSE' }
+            : null;
         if (body.optionType === 'BOTH') {
             const [ceRes, peRes] = await Promise.all([
                 deps.signalManager.resolveStrikeForRule({ strikeSelection: { enabled: true, ...body, optionType: 'CE' } }),
@@ -1000,7 +1004,8 @@ export async function registerApiRoutes(app, deps) {
                 contracts: {
                     CE: ceRes?.contract || null,
                     PE: peRes?.contract || null
-                }
+                },
+                spotInstrument
             };
         }
         const resolved = await deps.signalManager.resolveStrikeForRule({
@@ -1012,7 +1017,12 @@ export async function registerApiRoutes(app, deps) {
         if (!resolved?.ok) {
             return reply.status(400).send({ ok: false, error: resolved?.error || 'Could not resolve strike' });
         }
-        return { ok: true, contract: resolved.contract, contracts: { [body.optionType]: resolved.contract } };
+        return {
+            ok: true,
+            contract: resolved.contract,
+            contracts: { [body.optionType]: resolved.contract },
+            spotInstrument
+        };
     });
 
     app.delete('/api/algo/rules/:id', async (request) => {

@@ -1,15 +1,13 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-// v3: the timeframe never drives trading. Every rule enters at its start time and
-// holds until risk management (SL / CTC / profit lock / universal exit / max SL hits)
-// or the square-off time closes it. `timeframe` and `chartType` only set the chart.
-const STORE_VERSION = 3;
+// v4: candle entry/exit modes are back. `timeframe` is fixed to ONE_MINUTE so it
+// never changes how a rule trades; the chart has its own view switch. IMMEDIATE entry (buy at start time)
+// and RISK_ONLY exit (hold until SL / CTC / profit lock / square-off) stay as options.
+const STORE_VERSION = 4;
 
-// The only modes a rule can have. Candle/indicator modes were removed so the
-// timeframe cannot affect trading; any stored or submitted older mode is coerced.
-export const ENTRY_MODES = ['IMMEDIATE'];
-export const EXIT_MODES = ['RISK_ONLY'];
+export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'INDICATOR', 'IMMEDIATE'];
+export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'INDICATOR', 'RISK_ONLY'];
 
 export const DEFAULT_ALGO_RULE = {
     id: 'default',
@@ -39,27 +37,16 @@ export const DEFAULT_ALGO_RULE = {
         squareOffTime: '15:15'
     },
     entryTrigger: {
-        mode: 'IMMEDIATE',
+        mode: 'CANDLE_GREEN_TICK',
         tickBufferPoints: 0,
         indicatorCondition: 'SMA_CROSS_UP'
     },
     exitTrigger: {
-        mode: 'RISK_ONLY',
+        mode: 'CANDLE_RED_TICK_START',
         tickBufferPoints: 0,
         indicatorCondition: 'SMA_CROSS_DOWN'
     }
 };
-
-const ALLOWED_TIMEFRAMES = [
-    'ONE_MINUTE',
-    'TWO_MINUTE',
-    'THREE_MINUTE',
-    'FIVE_MINUTE',
-    'TEN_MINUTE',
-    'FIFTEEN_MINUTE',
-    'THIRTY_MINUTE',
-    'ONE_HOUR'
-];
 
 const ALLOWED_CHART_TYPES = [
     'candle',
@@ -107,10 +94,10 @@ export class AlgoRuleStore {
         normalized.symboltoken = String(normalized.symboltoken || '').trim();
         normalized.exchange = String(normalized.exchange || 'NSE').toUpperCase();
         normalized.tradingsymbol = String(normalized.tradingsymbol || '').trim().toUpperCase();
-        normalized.entryTrigger.mode = 'IMMEDIATE';
-        normalized.exitTrigger.mode = 'RISK_ONLY';
-        // Spot-candle CE/PE flipping was candle-driven; both legs now trade on the clock.
-        normalized.signalSource = 'CONTRACT';
+        if (!ENTRY_MODES.includes(normalized.entryTrigger.mode)) normalized.entryTrigger.mode = DEFAULT_ALGO_RULE.entryTrigger.mode;
+        if (!EXIT_MODES.includes(normalized.exitTrigger.mode)) normalized.exitTrigger.mode = DEFAULT_ALGO_RULE.exitTrigger.mode;
+        // Spot-candle CE/PE flipping needs a candle entry; a start-time entry trades the contracts.
+        if (normalized.entryTrigger.mode === 'IMMEDIATE') normalized.signalSource = 'CONTRACT';
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
         normalized.exitTrigger.tickBufferPoints = Math.max(0, Number(normalized.exitTrigger.tickBufferPoints) || 0);
 
@@ -129,9 +116,9 @@ export class AlgoRuleStore {
             : 0.5;
         sel.strikePrice = Math.max(0, Number(sel.strikePrice) || 0);
 
-        if (!ALLOWED_TIMEFRAMES.includes(normalized.timeframe)) {
-            normalized.timeframe = 'ONE_MINUTE';
-        }
+        // The timeframe is not a setting: candle rules always read 1-minute candles,
+        // so only the entry/exit rules and risk management decide trades.
+        normalized.timeframe = 'ONE_MINUTE';
         return normalized;
     }
 
@@ -140,7 +127,6 @@ export class AlgoRuleStore {
         try {
             const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
             const rawRules = Array.isArray(parsed?.rules) ? parsed.rules : [];
-            // normalizeRule forces start-time entry / risk-only exit for rules of every version.
             this.rules = rawRules.map((rule) => this.normalizeRule(rule));
             this.masterEnabled = typeof parsed?.masterEnabled === 'boolean' ? parsed.masterEnabled : true;
         } catch (error) {

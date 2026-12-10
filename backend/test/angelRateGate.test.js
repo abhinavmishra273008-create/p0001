@@ -124,4 +124,22 @@ describe('AngelRateGate', () => {
         ]);
         expect(quoteStarts[1] - quoteStarts[0]).toBeGreaterThanOrEqual(1_100);
     });
+
+    it('caps chart-history backoff at 30s and forgets old 403s after a quiet minute', () => {
+        const { gate, advance } = controllableGate();
+        const err = Object.assign(new Error('Access denied because of exceeding access rate'), { status: 403 });
+        for (let i = 0; i < 8; i += 1) gate.penalize('getCandleData', err, 1);
+        expect(gate.pausedUntil.get('getCandleData') - gate.now()).toBeLessThanOrEqual(30_000);
+        expect(gate.bucketStrikes('getCandleData')).toBe(8);
+
+        // Other endpoints keep the longer ceiling.
+        for (let i = 0; i < 8; i += 1) gate.penalize('getHolding', err, 1);
+        expect(gate.pausedUntil.get('getHolding') - gate.now()).toBeGreaterThan(30_000);
+
+        advance(61_000);
+        gate.penalize('getCandleData', err, 1);
+        expect(gate.bucketStrikes('getCandleData')).toBe(1);
+        expect(gate.pausedUntil.get('getCandleData') - gate.now()).toBe(2_000);
+    });
 });
+

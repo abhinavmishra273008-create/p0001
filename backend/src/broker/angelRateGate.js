@@ -14,6 +14,12 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const GLOBAL_PAUSE_CAP_MS = 1_000;
 const MAX_BUCKET_PAUSE_MS = 120_000;
+// Chart history is what the user is looking at: one refused request must not
+// blank every chart for minutes, so its escalation stops at 30s.
+const BUCKET_MAX_PAUSE_MS = { getCandleData: 30_000 };
+// A 403 counts toward escalation only if the previous one was recent; after a
+// quiet minute the endpoint starts again from the base delay.
+const STRIKE_DECAY_MS = 60_000;
 
 /** Priorities for the shared queue: user-facing chart loads jump background polls. */
 export const BROKER_PRIORITY = {
@@ -98,6 +104,7 @@ export class AngelRateGate {
         this.inflight = new Map();
         this.cache = new Map();
         this.strikes = new Map();
+        this.strikeAt = new Map();
         this.seq = 0;
         this.wakeSleeper = null;
     }
@@ -160,10 +167,14 @@ export class AngelRateGate {
 
     /** Escalating per-bucket backoff: repeated 403s on one endpoint back it off harder. */
     penalize(bucket, error, attempt) {
-        const strikes = (this.strikes.get(bucket) || 0) + 1;
+        const now = this.now();
+        const recent = now - (this.strikeAt.get(bucket) || 0) < STRIKE_DECAY_MS;
+        const strikes = (recent ? (this.strikes.get(bucket) || 0) : 0) + 1;
         this.strikes.set(bucket, strikes);
+        this.strikeAt.set(bucket, now);
         const base = retryDelayMs(error, attempt);
-        const escalated = Math.min(MAX_BUCKET_PAUSE_MS, base * (2 ** Math.max(0, strikes - 1)));
+        const cap = BUCKET_MAX_PAUSE_MS[bucket] || MAX_BUCKET_PAUSE_MS;
+        const escalated = Math.min(cap, base * (2 ** Math.max(0, strikes - 1)));
         this.pause(bucket, this.now() + escalated);
         return Math.min(base, escalated);
     }

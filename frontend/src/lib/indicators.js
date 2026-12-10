@@ -12,8 +12,19 @@ export const INTERVAL_SECONDS = {
     ONE_DAY: 86400
 };
 
+// Arrays produced by sanitizeCandles / mergeLiveCandle: already valid, deduped
+// and sorted. mergeLiveCandle runs on every tick for every chart, so it reuses
+// these instead of re-validating and re-sorting the whole history each time.
+const SANITIZED = new WeakSet();
+
 export function sanitizeCandles(rows) {
     if (!Array.isArray(rows)) return [];
+    const result = sanitizeRows(rows);
+    SANITIZED.add(result);
+    return result;
+}
+
+function sanitizeRows(rows) {
     const seen = new Set();
     const valid = [];
 
@@ -120,8 +131,22 @@ export function applyTickToBar(prev, price, timeSec) {
     };
 }
 
+/** True when two bars would draw identically (same bucket, OHLC and volume). */
+export function sameBar(prev, next) {
+    return Boolean(prev && next)
+        && prev.time === next.time
+        && prev.open === next.open
+        && prev.high === next.high
+        && prev.low === next.low
+        && prev.close === next.close
+        && prev.volume === next.volume;
+}
+
 export function mergeLiveCandle(candles, live, intervalSeconds = 60) {
-    const base = sanitizeCandles(candles);
+    // Bars are never mutated in place below (the last one is replaced), so a
+    // shallow copy of an already-sanitized history is safe to share.
+    const base = SANITIZED.has(candles) ? candles.slice() : sanitizeCandles(candles);
+    SANITIZED.add(base);
     if (!live) return base;
     const bar = sanitizeCandles([live])[0];
     if (!bar) return base;

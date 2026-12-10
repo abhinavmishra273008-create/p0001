@@ -9,6 +9,9 @@ import { PaperBroker } from '../src/broker/paperBroker.js';
 import { BrokerRouter } from '../src/broker/brokerAdapter.js';
 import { InstrumentMasterService } from '../src/services/instrumentMasterService.js';
 
+// These tests cover start-time entry / risk-only exit; candle rules set their own modes.
+const START_TIME_MODES = { entryTrigger: { mode: 'IMMEDIATE' }, exitTrigger: { mode: 'RISK_ONLY' } };
+
 function ist(hhmm) {
     const [hh, mm] = hhmm.split(':').map(Number);
     return Date.UTC(2026, 11, 7, 0, 0, 0) + (hh * 60 + mm - 330) * 60_000;
@@ -37,7 +40,7 @@ async function setup(dir) {
         ruleStore: new AlgoRuleStore(path.join(dir, 'rules.json'))
     });
     await manager.init();
-    await manager.saveRule({
+    await manager.saveRule({ ...START_TIME_MODES,
         id: 'both',
         enabled: true,
         lots: 1,

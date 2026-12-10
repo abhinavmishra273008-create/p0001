@@ -1,5 +1,5 @@
 import { createChart, LineStyle } from 'lightweight-charts';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
     atr,
     bollinger,
@@ -142,7 +142,7 @@ function loadPrefs() {
     }
 }
 
-export function CandleChart({
+function CandleChartView({
     candles = [],
     liveCandle = null,
     interval = 'ONE_MINUTE',
@@ -225,22 +225,7 @@ export function CandleChart({
                 barSpacing: 8,
                 minBarSpacing: 2,
                 shiftVisibleRangeOnNewBar: true,
-                tickMarkFormatter: (time) => {
-                    const d = new Date(Number(time) * 1000);
-                    if (interval === 'ONE_DAY') {
-                        return d.toLocaleDateString('en-IN', {
-                            timeZone: 'Asia/Kolkata',
-                            day: '2-digit',
-                            month: 'short'
-                        });
-                    }
-                    return d.toLocaleTimeString('en-IN', {
-                        timeZone: 'Asia/Kolkata',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        hour12: false
-                    });
-                }
+                tickMarkFormatter: tickFormatterFor(interval)
             },
             kineticScroll: { mouse: true, touch: true },
             handleScroll: { vertTouchDrag: false },
@@ -467,30 +452,8 @@ export function CandleChart({
         syncRef.current = { key: structureKey, length: data.length, lastTime };
         const fitKey = `${symbol}|${interval}|${data[0]?.time || 0}`;
         if (data.length && fitKeyRef.current !== fitKey) {
-            chart.timeScale().applyOptions({
-                tickMarkFormatter: (time) => {
-                    const d = new Date(Number(time) * 1000);
-                    if (interval === 'ONE_DAY') {
-                        return d.toLocaleDateString('en-IN', {
-                            timeZone: 'Asia/Kolkata',
-                            day: '2-digit',
-                            month: 'short'
-                        });
-                    }
-                    return d.toLocaleTimeString('en-IN', {
-                        timeZone: 'Asia/Kolkata',
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        hour12: false
-                    });
-                }
-            });
-            const last = data.length - 1;
-            const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
-            chart.timeScale().setVisibleLogicalRange({
-                from: Math.max(0, last - visibleBars),
-                to: last + 5
-            });
+            chart.timeScale().applyOptions({ tickMarkFormatter: tickFormatterFor(interval) });
+            showLatestBars(chart, data.length, interval);
             fitKeyRef.current = fitKey;
         }
     }, [chartReady, chartType, data, enabled, studies, symbol, interval, indicatorStyles]);
@@ -501,24 +464,44 @@ export function CandleChart({
         }
     }, [chartTypeOverride]);
 
-    // Trade markers (entry/exit arrows). Re-applied when the price series is rebuilt
-    // (chart type change) or when the first bars arrive.
+    // Trade markers (Initial entry / Final exit arrows). Snapped onto actual bar timestamps
+    // and re-applied whenever the price series or bar range updates.
     const markersKey = JSON.stringify(markers || []);
-    const hasBars = data.length > 0;
+    const firstBarTime = data[0]?.time || 0;
+    const lastBarTime = data[data.length - 1]?.time || 0;
     useEffect(() => {
         const series = bagRef.current.price;
         if (!series || typeof series.setMarkers !== 'function') return;
+        const snapTime = (rawTime) => {
+            if (!data.length) return rawTime;
+            if (rawTime <= data[0].time) return data[0].time;
+            if (rawTime >= data[data.length - 1].time) return data[data.length - 1].time;
+            let lo = 0;
+            let hi = data.length - 1;
+            while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                if (data[mid].time === rawTime) return data[mid].time;
+                if (data[mid].time < rawTime) lo = mid + 1;
+                else hi = mid - 1;
+            }
+            return data[Math.max(0, hi)].time;
+        };
         const list = (markers || [])
             .filter((m) => Number.isFinite(m?.time))
+            .map((m) => ({
+                ...m,
+                time: snapTime(Number(m.time)),
+                size: m.size ?? 1.4
+            }))
             .sort((a, b) => a.time - b.time);
         try {
             series.setMarkers(list);
         } catch (error) {
             console.error('Chart markers update failed', error);
         }
-    }, [markersKey, chartReady, chartType, hasBars, symbol, interval]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [markersKey, chartReady, chartType, firstBarTime, lastBarTime, data.length, symbol, interval]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    // Horizontal price lines (e.g. entry price of an open automated position).
+    // Horizontal price lines (e.g. Initial entry, Final exit, SL, CTC, Profit Lock).
     const priceLinesKey = JSON.stringify(priceLines || []);
     useEffect(() => {
         const series = bagRef.current.price;
@@ -526,12 +509,17 @@ export function CandleChart({
         const created = [];
         for (const line of priceLines || []) {
             if (!(Number(line?.price) > 0)) continue;
+            const style = line.lineStyle === 'solid'
+                ? LineStyle.Solid
+                : line.lineStyle === 'dotted'
+                    ? LineStyle.Dotted
+                    : LineStyle.Dashed;
             try {
                 created.push(series.createPriceLine({
                     price: Number(line.price),
                     color: line.color || '#22d3ee',
-                    lineWidth: 1,
-                    lineStyle: LineStyle.Dashed,
+                    lineWidth: Number(line.lineWidth) || 1,
+                    lineStyle: style,
                     axisLabelVisible: true,
                     title: line.title || ''
                 }));
@@ -544,7 +532,7 @@ export function CandleChart({
                 try { series.removePriceLine(pl); } catch { /* series already removed */ }
             }
         };
-    }, [priceLinesKey, chartReady, chartType, hasBars, symbol]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [priceLinesKey, chartReady, chartType, firstBarTime, lastBarTime, symbol]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const feedStatus = useMemo(() => {
         const state = feedState?.state || 'DISCONNECTED';
@@ -583,43 +571,55 @@ export function CandleChart({
     ].filter(Boolean);
 
     const chartNotice = notice || '';
+    // Loading / timeframe switch / broker retry: something is still on its way.
+    const isLoadingNotice = /^(loading|updating)|retrying|fetching|refreshing/i.test(chartNotice);
     const latestBar = data[data.length - 1] || null;
     const activeReadoutText = hover
         ? formatHover(hover, chartType)
         : (latestBar ? formatHover({ time: latestBar.time, bar: latestBar }, chartType) : '');
 
+    const openIndicatorSettings = (id) => {
+        setSettingsIndicator(id);
+        setSettingsTab('inputs');
+        setIndicatorSettingsOpen(true);
+    };
+
+    useEffect(() => {
+        if (!indicatorSettingsOpen) return undefined;
+        const onKey = (event) => {
+            if (event.key === 'Escape') setIndicatorSettingsOpen(false);
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, [indicatorSettingsOpen]);
+
     const handleFitChart = () => {
         const chart = chartRef.current;
-        if (!chart || data.length === 0) return;
-        const last = data.length - 1;
-        const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
-        chart.timeScale().setVisibleLogicalRange({
-            from: Math.max(0, last - visibleBars),
-            to: last + 5
-        });
+        if (chart && data.length > 0) showLatestBars(chart, data.length, interval);
     };
 
     return (
-        <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
-                <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-slate-300">{symbol || 'Chart'}</span>
-                    <span className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${feedStatus.bg}`}>
+        <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
+                <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate text-sm font-bold tracking-tight text-slate-100">{symbol || 'Chart'}</span>
+                    <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${feedStatus.bg}`}>
                         {feedStatus.text}
                     </span>
-                    {lastUpdatedText && <span className="text-[10px] text-slate-500">Last tick: {lastUpdatedText}</span>}
+                    {lastUpdatedText && <span className="hidden text-[10px] text-slate-500 sm:inline">Last tick {lastUpdatedText}</span>}
                 </div>
                 {onIntervalChange && (
-                    <div className="flex gap-1">
+                    <div className="segmented scroll-x max-w-full" role="group" aria-label="Timeframe">
                         {INTERVALS.map((item) => (
                             <button
                                 key={item.value}
                                 type="button"
                                 onClick={() => onIntervalChange(item.value)}
-                                className={`rounded px-2.5 py-0.5 text-[11px] font-bold ${
+                                aria-pressed={interval === item.value}
+                                className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-bold ${
                                     interval === item.value
-                                        ? 'bg-cyan-500 text-slate-950'
-                                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                                        ? 'bg-cyan-400 text-slate-950 shadow-sm shadow-cyan-500/30'
+                                        : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'
                                 }`}
                             >
                                 {item.label}
@@ -629,81 +629,73 @@ export function CandleChart({
                 )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1">
-                {CHART_TYPES.map((item) => (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="segmented scroll-x max-w-full" role="group" aria-label="Chart type">
+                    {CHART_TYPES.map((item) => (
+                        <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => setChartType(item.id)}
+                            aria-pressed={chartType === item.id}
+                            className={`shrink-0 rounded-md px-2 py-1 text-[11px] font-semibold ${
+                                chartType === item.id
+                                    ? 'bg-slate-100 text-slate-950'
+                                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'
+                            }`}
+                        >
+                            {item.label}
+                        </button>
+                    ))}
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
                     <button
-                        key={item.id}
                         type="button"
-                        onClick={() => setChartType(item.id)}
-                        className={`rounded px-2 py-0.5 text-[11px] font-semibold ${
-                            chartType === item.id
-                                ? 'bg-slate-100 text-slate-950'
-                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                        }`}
+                        onClick={() => setEnabled(Object.fromEntries(INDICATORS.map((item) => [item.id, true])))}
+                        className="btn-ghost px-2 py-1 text-[11px] text-cyan-300"
                     >
-                        {item.label}
+                        All
                     </button>
-                ))}
-                <span className="mx-1 text-slate-700">|</span>
-                <button
-                    type="button"
-                    onClick={() => setEnabled(Object.fromEntries(INDICATORS.map((item) => [item.id, true])))}
-                    className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-cyan-300"
-                >
-                    All
-                </button>
-                <button
-                    type="button"
-                    onClick={() => setEnabled(DEFAULT_ENABLED)}
-                    className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-400"
-                >
-                    Reset
-                </button>
-                <button
-                    type="button"
-                    onClick={() => {
-                        setSettingsIndicator('supertrend');
-                        setSettingsTab('inputs');
-                        setIndicatorSettingsOpen(true);
-                    }}
-                    className="rounded bg-cyan-500/15 border border-cyan-500/30 px-2 py-0.5 text-[11px] font-bold text-cyan-300"
-                >
-                    ⚙ Indicator Settings
-                </button>
-                <button
-                    type="button"
-                    onClick={handleFitChart}
-                    className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-700"
-                    title="Reset zoom & jump to latest candle"
-                >
-                    ⤢ Fit
-                </button>
+                    <button type="button" onClick={() => setEnabled(DEFAULT_ENABLED)} className="btn-ghost px-2 py-1 text-[11px]">
+                        Reset
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => openIndicatorSettings('supertrend')}
+                        className="btn border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[11px] text-cyan-300 hover:bg-cyan-500/20"
+                    >
+                        ⚙ Indicators
+                    </button>
+                    <button
+                        type="button"
+                        onClick={handleFitChart}
+                        className="btn-secondary px-2 py-1 text-[11px]"
+                        title="Reset zoom & jump to latest candle"
+                    >
+                        ⤢ Fit
+                    </button>
+                </div>
             </div>
 
             <div className="flex flex-wrap gap-1">
                 {INDICATORS.map((item) => (
                     <div
                         key={item.id}
-                        className={`flex items-center rounded-full border ${enabled[item.id] ? 'border-cyan-500/40 bg-cyan-500/15' : 'border-slate-700 bg-slate-900'}`}
+                        className={`flex items-center rounded-full border transition-colors ${enabled[item.id] ? 'border-cyan-500/40 bg-cyan-500/15' : 'border-slate-800 bg-slate-900/80 hover:border-slate-700'}`}
                     >
                         <button
-                            key={`${item.id}-toggle`}
                             type="button"
                             onClick={() => setEnabled((current) => ({ ...current, [item.id]: !current[item.id] }))}
-                            className={`px-2 py-0.5 text-[10px] font-bold ${enabled[item.id] ? 'text-cyan-200' : 'text-slate-500'}`}
+                            aria-pressed={Boolean(enabled[item.id])}
+                            className={`rounded-l-full py-0.5 pl-2.5 pr-1.5 text-[10px] font-bold ${enabled[item.id] ? 'text-cyan-200' : 'text-slate-500 hover:text-slate-300'}`}
                         >
                             {item.label}
                         </button>
                         <button
-                            key={`${item.id}-settings`}
                             type="button"
-                            onClick={() => {
-                                setSettingsIndicator(item.id);
-                                setSettingsTab('inputs');
-                                setIndicatorSettingsOpen(true);
-                            }}
-                            className="px-1.5 py-0.5 text-[11px] text-slate-400 hover:text-cyan-300"
+                            onClick={() => openIndicatorSettings(item.id)}
+                            className="rounded-r-full py-0.5 pl-1 pr-2 text-[11px] text-slate-500 hover:text-cyan-300"
                             title={`Configure ${item.label}`}
+                            aria-label={`Configure ${item.label}`}
                         >
                             ⚙
                         </button>
@@ -711,12 +703,15 @@ export function CandleChart({
                 ))}
             </div>
 
-            {chartNotice && (
-                <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-200">{chartNotice}</p>
+            {chartNotice && data.length > 0 && (
+                <p className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-amber-400" aria-hidden="true" />
+                    {chartNotice}
+                </p>
             )}
 
             {(activeReadoutText || readouts.length > 0) && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-900/60 px-2.5 py-1 text-[11px] font-mono text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
                     <span className="text-slate-200">{activeReadoutText}</span>
                     {readouts.length > 0 && (
                         <span className="flex flex-wrap gap-2 text-cyan-300">
@@ -726,11 +721,20 @@ export function CandleChart({
                 </div>
             )}
 
-            <div className="relative w-full">
+            <div className="relative w-full overflow-hidden rounded-xl border border-slate-800/80">
                 <div ref={hostRef} className="w-full" />
                 {data.length === 0 && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-slate-950/80 text-xs text-slate-400">
-                        No candle data available for this range / market closed
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/85 text-xs text-slate-400">
+                        {isLoadingNotice ? (
+                            <span className="h-5 w-5 animate-spin rounded-full border-2 border-cyan-400/30 border-t-cyan-400" aria-hidden="true" />
+                        ) : (
+                            <span className="text-2xl opacity-40" aria-hidden="true">📈</span>
+                        )}
+                        <span className="max-w-xs text-center">
+                            {!symbol
+                                ? 'Select a symbol to view its chart'
+                                : chartNotice || 'No candle data for this range — market may be closed'}
+                        </span>
                     </div>
                 )}
             </div>
@@ -854,6 +858,27 @@ export function CandleChart({
     );
 }
 
+// Parents re-render on every broadcast tick of any symbol; skip the chart's
+// render unless one of its own props actually changed.
+export const CandleChart = memo(CandleChartView);
+
+function tickFormatterFor(interval) {
+    return (time) => {
+        const d = new Date(Number(time) * 1000);
+        if (interval === 'ONE_DAY') {
+            return d.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short' });
+        }
+        return d.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false });
+    };
+}
+
+/** Scroll so the latest bars fill the view with a little room on the right. */
+function showLatestBars(chart, length, interval) {
+    const last = length - 1;
+    const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, last - visibleBars), to: last + 5 });
+}
+
 function lineSpec(color, points, lineStyle = LineStyle.Solid, lineWidth = 2) {
     return {
         type: 'line',
@@ -932,22 +957,6 @@ function safeSetData(series, points) {
     } catch (error) {
         console.error('Chart series update failed', error);
     }
-}
-
-function Num({ label, value, onChange, step = '1' }) {
-    return (
-        <label className="flex items-center gap-1 rounded bg-slate-900 px-1.5 py-1">
-            <span>{label}</span>
-            <input
-                type="number"
-                min="2"
-                step={step}
-                value={value}
-                onChange={(event) => onChange(Number(event.target.value))}
-                className="w-12 bg-transparent text-slate-200 outline-none"
-            />
-        </label>
-    );
 }
 
 function fmt(value) {

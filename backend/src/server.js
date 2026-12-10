@@ -30,6 +30,7 @@ import { isMutatingOriginAllowed } from './auth/requestSecurity.js';
 import { AlgoRuleStore } from './accounts/algoRuleStore.js';
 import { buildPaperSnapshot } from './services/paperSnapshot.js';
 import { readFile } from 'node:fs/promises';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const app = Fastify({
@@ -86,6 +87,42 @@ const brokerReconciliationService = new BrokerReconciliationService({
     riskService: riskManagementService
 });
 const watchlist = new Map();
+// The watchlist survives restarts so the user's own symbols come back, rather
+// than the server resetting it to a single default index every start.
+const WATCHLIST_FILE = path.join(process.cwd(), '.data', 'watchlist.json');
+let watchlistRestored = false;
+
+function persistWatchlist() {
+    if (!watchlistRestored) return;
+    try {
+        mkdirSync(path.dirname(WATCHLIST_FILE), { recursive: true });
+        const tmp = `${WATCHLIST_FILE}.tmp`;
+        writeFileSync(tmp, JSON.stringify(Array.from(watchlist.keys())));
+        renameSync(tmp, WATCHLIST_FILE);
+    } catch (error) {
+        logError('Watchlist save failed', { error: error instanceof Error ? error.message : String(error) });
+    }
+}
+
+async function restoreWatchlist() {
+    let symbols = [];
+    try {
+        const parsed = JSON.parse(await readFile(WATCHLIST_FILE, 'utf8'));
+        if (Array.isArray(parsed)) symbols = parsed.filter((item) => typeof item === 'string');
+    } catch {
+        // First run or unreadable file: start with an empty watchlist.
+    }
+    for (const name of symbols) {
+        const ref = instrumentService.getBySymbol(name);
+        if (!ref) continue;
+        watchlist.set(ref.symbol, ref);
+        void streamClient.upsertSubscription(ref, 3).catch((error) => {
+            logError('Watchlist subscription failed', { symbol: ref.symbol, error: error instanceof Error ? error.message : String(error) });
+        });
+    }
+    watchlistRestored = true;
+    if (watchlist.size > 0) broadcastWatchlist();
+}
 const latestTicks = new Map();
 // Plain-object mirror of latestTicks, kept in step on every write so readers
 // (option chain, signal manager, order route) never rebuild it per call.
@@ -288,7 +325,7 @@ function publishChart(socket, symbolRef, interval, canonical, { allowBroker = tr
                 candles: [],
                 stale: true,
                 source: 'websocket',
-                message: result?.message || 'Historical cache nahi mila. Live ticks se candle banegi.'
+                message: result?.message || 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.'
             });
         }
 
@@ -368,6 +405,7 @@ function extractToken(request) {
 }
 
 function broadcastWatchlist() {
+    persistWatchlist();
     const payload = JSON.stringify({
         type: 'watchlist',
         watchlist: Array.from(watchlist.values())
@@ -395,7 +433,7 @@ async function syncBrokerSubscriptions() {
         };
         for (const ref of watchlist.values()) add(ref);
         // Automation, risk-managed and paper positions need ticks even when no
-        // chart or watchlist row shows them (only NIFTY sat in the watchlist).
+        // chart or watchlist row shows them (the watchlist only holds what the user added).
         for (const inst of signalManager.getRequiredInstruments()) add(inst);
         for (const pos of riskManagementService.positions.values()) {
             add({ symbol: pos.symbol, token: pos.token, exchange: pos.exchange });
@@ -797,18 +835,7 @@ async function bootstrap() {
 
     feedHealthManager.start();
     await instrumentService.init();
-    if (watchlist.size === 0) {
-        const defaultSymbol = instrumentService.getBySymbol('Nifty 50')
-            || instrumentService.search('NIFTY', 1)[0]
-            || null;
-        if (defaultSymbol) {
-            watchlist.set(defaultSymbol.symbol, defaultSymbol);
-            broadcastWatchlist();
-            void streamClient.upsertSubscription(defaultSymbol, 3).catch((error) => {
-                logError('Default chart subscription failed', { error: error instanceof Error ? error.message : String(error) });
-            });
-        }
-    }
+    await restoreWatchlist();
     await accountManager.init();
     accountManager.startPolling(30_000);
 

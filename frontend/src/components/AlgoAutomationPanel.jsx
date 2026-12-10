@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost } from '../lib/api';
 import { AutomationChart } from './AutomationChart';
+import { UNDERLYING_KEY } from './OptionChain';
+import { sameSymbol } from '../lib/symbols';
 
 const DEFAULT_RULE = {
     id: 'default',
@@ -25,8 +27,8 @@ const DEFAULT_RULE = {
         strikePrice: 0
     },
     schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-    entryTrigger: { mode: 'IMMEDIATE', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
-    exitTrigger: { mode: 'RISK_ONLY', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' }
+    entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
+    exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' }
 };
 
 
@@ -77,17 +79,6 @@ const MONEYNESS_OPTIONS = [
     'OTM1', 'OTM2', 'OTM3', 'OTM4', 'OTM5'
 ];
 
-const TIMEFRAME_OPTIONS = [
-    { value: 'ONE_MINUTE', label: '1 minute' },
-    { value: 'TWO_MINUTE', label: '2 minute' },
-    { value: 'THREE_MINUTE', label: '3 minute' },
-    { value: 'FIVE_MINUTE', label: '5 minute' },
-    { value: 'TEN_MINUTE', label: '10 minute' },
-    { value: 'FIFTEEN_MINUTE', label: '15 minute' },
-    { value: 'THIRTY_MINUTE', label: '30 minute' },
-    { value: 'ONE_HOUR', label: '1 hour' }
-];
-
 const CHART_TYPE_OPTIONS = [
     { value: 'candle', label: 'Candle (Candlestick)' },
     { value: 'bar', label: 'OHLC Bars' },
@@ -99,6 +90,61 @@ const CHART_TYPE_OPTIONS = [
     { value: 'mountain', label: 'Mountain' },
     { value: 'step', label: 'Step Line' }
 ];
+
+const ENTRY_INDICATOR_CONDITIONS = [
+    { value: 'SMA_CROSS_UP', label: 'SMA Cross Up' },
+    { value: 'EMA_CROSS_UP', label: 'EMA Cross Up' },
+    { value: 'SUPERTREND_BUY', label: 'Supertrend Flip Bullish' },
+    { value: 'RSI_OVERSOLD_CROSS_UP', label: 'RSI Crosses Above Oversold' },
+    { value: 'MACD_CROSS_UP', label: 'MACD Cross Above Signal' }
+];
+
+const EXIT_INDICATOR_CONDITIONS = [
+    { value: 'SMA_CROSS_DOWN', label: 'SMA Cross Down' },
+    { value: 'EMA_CROSS_DOWN', label: 'EMA Cross Down' },
+    { value: 'SUPERTREND_SELL', label: 'Supertrend Flip Bearish' },
+    { value: 'RSI_OVERBOUGHT_CROSS_DOWN', label: 'RSI Crosses Below Overbought' },
+    { value: 'MACD_CROSS_DOWN', label: 'MACD Cross Below Signal' }
+];
+
+const ENTRY_MODE_TEXT = {
+    CANDLE_GREEN_TICK: 'green candle (live) entry',
+    CANDLE_GREEN_CLOSE: 'green candle close entry',
+    INDICATOR: 'indicator entry',
+    IMMEDIATE: 'start-time entry'
+};
+const EXIT_MODE_TEXT = {
+    CANDLE_RED_TICK_START: 'red candle (live) exit',
+    CANDLE_RED_CLOSE: 'red candle close exit',
+    INDICATOR: 'indicator exit',
+    RISK_ONLY: 'risk/time exit'
+};
+
+/** e.g. "green candle (live) entry · red candle (live) exit" */
+function modeSummary(rule) {
+    const entry = ENTRY_MODE_TEXT[rule?.entryTrigger?.mode] || ENTRY_MODE_TEXT.CANDLE_GREEN_TICK;
+    const exit = EXIT_MODE_TEXT[rule?.exitTrigger?.mode] || EXIT_MODE_TEXT.CANDLE_RED_TICK_START;
+    return `${entry} · ${exit}`;
+}
+
+function scanningText(rule) {
+    switch (rule?.entryTrigger?.mode) {
+        case 'IMMEDIATE': return 'Entering at next live price (re-entry delay applies after an exit)';
+        case 'CANDLE_GREEN_CLOSE': return 'Waiting for a 1-minute candle to close green';
+        case 'INDICATOR': return 'Waiting for the entry indicator signal';
+        default: return 'Waiting for a green 1-minute candle (enters on the live tick)';
+    }
+}
+
+function holdText(rule) {
+    const squareOff = `${rule?.schedule?.squareOffTime || '15:15'} square-off`;
+    switch (rule?.exitTrigger?.mode) {
+        case 'RISK_ONLY': return `hold until risk rules or ${squareOff}`;
+        case 'CANDLE_RED_CLOSE': return `exits on a red candle close, risk rules or ${squareOff}`;
+        case 'INDICATOR': return `exits on the indicator signal, risk rules or ${squareOff}`;
+        default: return `exits on a red candle (live tick), risk rules or ${squareOff}`;
+    }
+}
 
 function makeRuleId(prefix = 'rule') {
     const clean = String(prefix || 'rule').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'rule';
@@ -227,6 +273,7 @@ export function AlgoAutomationPanel({
     const [suggestions, setSuggestions] = useState([]);
     const [resolvedStrike, setResolvedStrike] = useState(null);
     const [resolvedContracts, setResolvedContracts] = useState(null);
+    const [resolvedSpot, setResolvedSpot] = useState(null);
     const [strikeError, setStrikeError] = useState('');
     const [resolvingStrike, setResolvingStrike] = useState(false);
     const [syncingMaster, setSyncingMaster] = useState(false);
@@ -295,6 +342,28 @@ export function AlgoAutomationPanel({
         const timer = setInterval(() => void refresh(null), 3000);
         return () => clearInterval(timer);
     }, []);
+
+    // Instant real-time sync of Initial/Final trade markers & leg states over WebSocket
+    useEffect(() => {
+        if (!addCandleListener) return undefined;
+        return addCandleListener((event) => {
+            if (event?.type !== 'algo:status') return;
+            setStatus((prev) => ({
+                ...prev,
+                enabled: event.enabled ?? prev.enabled,
+                masterEnabled: event.masterEnabled ?? prev.masterEnabled,
+                activeRuleCount: event.activeRuleCount ?? prev.activeRuleCount,
+                stopAll: event.stopAll ?? prev.stopAll,
+                ruleStates: event.ruleStates || prev.ruleStates,
+                legContracts: event.legContracts || prev.legContracts,
+                spotInstruments: event.spotInstruments || prev.spotInstruments,
+                entriesToday: event.entriesToday || prev.entriesToday,
+                tradeLog: Array.isArray(event.tradeLog) ? event.tradeLog : prev.tradeLog,
+                activeEntries: event.activeEntries || prev.activeEntries,
+                risk: event.risk || prev.risk
+            }));
+        });
+    }, [addCandleListener]);
 
     // Apply incoming preset from Option Chain or Trading Panel ("⚡ Automate")
     useEffect(() => {
@@ -417,6 +486,7 @@ export function AlgoAutomationPanel({
         if (!strikeSel?.enabled) {
             setResolvedStrike(null);
             setResolvedContracts(null);
+            setResolvedSpot(null);
             setStrikeError('');
             return;
         }
@@ -434,9 +504,11 @@ export function AlgoAutomationPanel({
             });
             setResolvedStrike(res?.contract || null);
             setResolvedContracts(res?.contracts || null);
+            setResolvedSpot(res?.spotInstrument || null);
         } catch (err) {
             setResolvedStrike(null);
             setResolvedContracts(null);
+            setResolvedSpot(null);
             setStrikeError(err instanceof Error ? err.message : 'Unable to resolve strike');
         } finally {
             setResolvingStrike(false);
@@ -447,12 +519,13 @@ export function AlgoAutomationPanel({
         if (!rule.strikeSelection?.enabled) {
             setResolvedStrike(null);
             setResolvedContracts(null);
+            setResolvedSpot(null);
             setStrikeError('');
             return undefined;
         }
         const timer = setTimeout(() => {
             void resolveStrikePreview(rule.strikeSelection);
-        }, 300);
+        }, 200);
         return () => clearTimeout(timer);
     }, [
         rule.strikeSelection?.enabled,
@@ -474,68 +547,142 @@ export function AlgoAutomationPanel({
     const currentState = status.ruleStates?.[rule.id] || (savedRule?.enabled && masterOn ? 'WAITING_FOR_START_TIME' : 'DISABLED');
     const ruleIsActive = Boolean(savedRule?.enabled) && masterOn && !status.stopAll;
 
-    const ruleTrades = useMemo(
-        () => (Array.isArray(status.tradeLog) ? status.tradeLog : []).filter((t) => t.ruleId === rule.id),
-        [status.tradeLog, rule.id]
-    );
+    const ruleTrades = useMemo(() => {
+        const all = Array.isArray(status.tradeLog) ? status.tradeLog : [];
+        const byRule = all.filter((t) => t.ruleId === rule.id);
+        return byRule.length > 0 || savedRule ? byRule : all;
+    }, [status.tradeLog, rule.id, savedRule]);
 
-    // What the chart shows: the contract(s) this rule trades (the one actually held, if any),
-    // plus the underlying spot for option rules.
+    // Always display the exact strike contract(s) (Call CE, Put PE, or Both CE+PE) currently chosen,
+    // plus any open held contract (if different from preview) and the underlying Spot.
     const chartInstruments = useMemo(() => {
         const list = [];
         const entries = status.activeEntries || {};
-        const toPosition = (entry) => (entry ? { quantity: entry.quantity, entryPrice: entry.entryPrice } : null);
-        const addLeg = (key, label, contract, entry) => {
-            const symbol = entry?.symbol || contract?.symbol;
-            if (!symbol) return;
+        const toPosition = (entry) => (
+            entry ? { quantity: entry.quantity, entryPrice: entry.entryPrice, enteredAt: entry.enteredAt } : null
+        );
+
+        const addOptionLeg = (type, chosenContract, savedContract, entry) => {
+            const savedMatchesUnderlying = savedRule
+                && String(savedRule.strikeSelection?.underlying || '').toUpperCase()
+                    === String(rule.strikeSelection?.underlying || '').toUpperCase();
+            // A saved, unedited rule shows the contract the backend is trading right now
+            // (it re-picks the ATM strike as the spot moves); the preview is only for edits.
+            const liveContract = savedMatchesUnderlying && !dirtyRef.current ? savedContract : null;
+            const contract = liveContract || chosenContract;
+            const chosenSym = contract?.symbol || entry?.symbol || '';
+            if (!chosenSym) return;
+
+            const entryMatchesChosen = Boolean(entry?.symbol && sameSymbol(entry.symbol, chosenSym));
+            const strikeNum = Number(contract?.strike || 0);
+            const pillTitle = type === 'CE' ? 'CALL (CE)' : 'PUT (PE)';
+            const pillDetail = strikeNum > 0
+                ? `${rule.strikeSelection.underlying} ${strikeNum} ${type}`
+                : chosenSym;
+
             list.push({
-                key,
-                label: `${label}${symbol ? ` · ${symbol}` : ''}`,
-                symbol,
-                token: String(entry?.token || contract?.token || ''),
-                exchange: entry?.exchange || contract?.exchange || 'NFO',
-                position: toPosition(entry)
+                key: type,
+                label: `${pillTitle} · ${pillDetail}`,
+                symbol: chosenSym,
+                token: String(contract?.token || (entryMatchesChosen ? entry?.token : '') || ''),
+                exchange: contract?.exchange || (entryMatchesChosen ? entry?.exchange : '') || 'NFO',
+                optionType: type,
+                strike: strikeNum || null,
+                expiry: contract?.expiry || rule.strikeSelection.expiry || '',
+                moneyness: contract?.moneyness || '',
+                delta: contract?.delta,
+                lotSize: contract?.lotSize || 1,
+                underlying: rule.strikeSelection.underlying,
+                position: entryMatchesChosen ? toPosition(entry) : null
             });
+
+            if (entry?.symbol && !entryMatchesChosen) {
+                list.push({
+                    key: `HELD_${type}`,
+                    label: `Held ${type} · ${entry.symbol}`,
+                    symbol: entry.symbol,
+                    token: String(entry.token || ''),
+                    exchange: entry.exchange || 'NFO',
+                    optionType: type,
+                    position: toPosition(entry)
+                });
+            }
         };
 
         if (rule.strikeSelection?.enabled) {
             const legs = status.legContracts?.[rule.id] || {};
             if (rule.strikeSelection.optionType === 'BOTH') {
-                addLeg('CE', 'CE', legs.CE || resolvedContracts?.CE, entries[`${rule.id}:CE`]);
-                addLeg('PE', 'PE', legs.PE || resolvedContracts?.PE, entries[`${rule.id}:PE`]);
+                addOptionLeg('CE', resolvedContracts?.CE, legs.CE, entries[`${rule.id}:CE`]);
+                addOptionLeg('PE', resolvedContracts?.PE, legs.PE, entries[`${rule.id}:PE`]);
             } else {
-                const type = rule.strikeSelection.optionType;
-                addLeg(type, type, legs[type] || resolvedStrike, entries[rule.id]);
+                const type = rule.strikeSelection.optionType === 'PE' ? 'PE' : 'CE';
+                const previewSingle = resolvedContracts?.[type]
+                    || (resolvedStrike?.optionType === type ? resolvedStrike : null);
+                addOptionLeg(type, previewSingle, legs[type], entries[rule.id]);
             }
-            const spot = status.spotInstruments?.[rule.id];
+            const savedSpot = status.spotInstruments?.[rule.id];
+            const spot = resolvedSpot?.symbol ? resolvedSpot : savedSpot;
             if (spot?.symbol) {
-                list.push({ key: 'SPOT', label: `Spot · ${rule.strikeSelection.underlying}`, symbol: spot.symbol, token: spot.token, exchange: spot.exchange || 'NSE', position: null });
+                list.push({
+                    key: 'SPOT',
+                    label: `Spot · ${rule.strikeSelection.underlying}`,
+                    symbol: spot.symbol,
+                    token: String(spot.token || ''),
+                    exchange: spot.exchange || 'NSE',
+                    underlying: rule.strikeSelection.underlying,
+                    position: null
+                });
             }
         } else if (rule.tradingsymbol) {
             const entry = entries[rule.id];
+            const chosenSym = rule.tradingsymbol.trim().toUpperCase();
+            const entryMatches = Boolean(entry?.symbol && sameSymbol(entry.symbol, chosenSym));
+            const inferredOptType = /^(?:[A-Z&-]+)\d{2}[A-Z0-9]+(CE|PE)$/.exec(chosenSym)?.[1] || null;
             list.push({
                 key: 'DIRECT',
-                label: rule.tradingsymbol,
-                symbol: entry?.symbol || rule.tradingsymbol,
-                token: String(entry?.token || rule.symboltoken || ''),
-                exchange: entry?.exchange || rule.exchange || 'NSE',
-                position: toPosition(entry)
+                label: chosenSym,
+                symbol: chosenSym,
+                token: String(rule.symboltoken || (entryMatches ? entry?.token : '') || ''),
+                exchange: rule.exchange || (entryMatches ? entry?.exchange : '') || 'NSE',
+                optionType: inferredOptType,
+                position: entryMatches ? toPosition(entry) : null
             });
+            if (entry?.symbol && !entryMatches) {
+                list.push({
+                    key: 'HELD_DIRECT',
+                    label: `Held · ${entry.symbol}`,
+                    symbol: entry.symbol,
+                    token: String(entry.token || ''),
+                    exchange: entry.exchange || 'NSE',
+                    position: toPosition(entry)
+                });
+            }
         }
         return list;
-    }, [rule.id, rule.tradingsymbol, rule.symboltoken, rule.exchange, rule.strikeSelection, status.activeEntries, status.legContracts, status.spotInstruments, resolvedContracts, resolvedStrike]);
+    }, [
+        rule.id,
+        rule.tradingsymbol,
+        rule.symboltoken,
+        rule.exchange,
+        rule.strikeSelection,
+        savedRule,
+        status.activeEntries,
+        status.legContracts,
+        status.spotInstruments,
+        resolvedContracts,
+        resolvedStrike,
+        resolvedSpot
+    ]);
 
     const stateLabel = useMemo(() => {
         if (status.stopAll) return 'Paused — Global Stop All is active';
         if (!savedRule) return 'Not saved yet';
         if (!masterOn) return 'Paused — Automation master is OFF';
         if (!savedRule.enabled) return 'This rule is OFF';
-        const exitText = `hold until risk rules or ${savedRule.schedule?.squareOffTime || '15:15'} square-off`;
+        const exitText = holdText(savedRule);
         if (currentState === 'WAITING_FOR_START_TIME') return `Waiting for ${savedRule.schedule?.startTime} IST`;
         if (currentState === 'NO_NEW_ENTRIES') return `No new entries after ${savedRule.schedule?.noNewEntryAfter} IST`;
-        if (currentState === 'SCANNING_GREEN_ENTRY') {
-            return 'Entering at next live price (re-entry delay applies after an exit)';
-        }
+        if (currentState === 'SCANNING_GREEN_ENTRY') return scanningText(savedRule);
         if (currentState === 'ENTERING') return 'Entering position';
         if (currentState === 'IN_POSITION') return `In position — ${exitText}`;
         if (currentState === 'EXITING') return 'Exiting position';
@@ -735,7 +882,13 @@ export function AlgoAutomationPanel({
         }
     };
 
-    const removeSingleRule = async (id) => {
+    const removeSingleRule = async (item) => {
+        const id = item.id;
+        const position = Object.keys(status.activeEntries || {}).some((key) => key === id || key.startsWith(`${id}:`));
+        const warning = position
+            ? `Delete "${describeRule(item)}"?\n\nIt has an OPEN position. Deleting the rule stops automation managing it (risk rules still apply).`
+            : `Delete "${describeRule(item)}"? This cannot be undone.`;
+        if (!window.confirm(warning)) return;
         setBusy(true);
         setError('');
         try {
@@ -766,7 +919,10 @@ export function AlgoAutomationPanel({
     const switchToOptionMode = () => {
         if (rule.strikeSelection?.enabled) return;
         // Start from the symbol being viewed instead of always NIFTY.
-        const derived = underlyingFromSymbol(rule.tradingsymbol || selectedSymbol, underlyings);
+        let lastUsed = '';
+        try { lastUsed = String(localStorage.getItem(UNDERLYING_KEY) || '').toUpperCase(); } catch { /* no storage */ }
+        const derived = underlyingFromSymbol(rule.tradingsymbol || selectedSymbol, underlyings)
+            || (lastUsed && underlyings.includes(lastUsed) ? lastUsed : null);
         updateStrikeField({ enabled: true, ...(derived ? { underlying: derived, expiry: '' } : {}) });
     };
 
@@ -847,7 +1003,7 @@ export function AlgoAutomationPanel({
                             const trades = isDual
                                 ? Number(status.entriesToday?.[`${item.id}:CE`] || 0) + Number(status.entriesToday?.[`${item.id}:PE`] || 0)
                                 : Number(status.entriesToday?.[item.id] || 0);
-                            const modeText = 'start-time entry · risk/time exit';
+                            const modeText = modeSummary(item);
                             const stateSummary = !item.enabled
                                 ? 'Off'
                                 : !masterOn
@@ -893,9 +1049,10 @@ export function AlgoAutomationPanel({
                                         <button
                                             type="button"
                                             disabled={busy}
-                                            onClick={() => void removeSingleRule(item.id)}
+                                            onClick={() => void removeSingleRule(item)}
                                             className="rounded bg-slate-800 hover:bg-rose-950 px-1.5 py-1 text-[10px] text-rose-300"
                                             title="Delete rule"
+                                            aria-label={`Delete rule ${describeRule(item)}`}
                                         >
                                             ✕
                                         </button>
@@ -907,13 +1064,15 @@ export function AlgoAutomationPanel({
                 </div>
             )}
 
-            {/* Live chart of what the selected rule trades */}
+            {/* Live chart of the exact chosen strike(s) / instrument with Initial & Final markings */}
             <AutomationChart
                 instruments={chartInstruments}
                 defaultInterval={rule.timeframe || 'ONE_MINUTE'}
                 chartType={rule.chartType || 'candle'}
                 trades={ruleTrades}
                 risk={status.risk}
+                schedule={rule.schedule}
+                resolving={resolvingStrike}
                 feedState={feedState}
                 ticks={ticks}
                 subscribeChart={subscribeChart}
@@ -1533,10 +1692,19 @@ export function AlgoAutomationPanel({
                 </div>
 
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-                    <h3 className="text-xs font-bold text-slate-300">Entry &amp; Chart</h3>
-                    <div className="rounded border border-emerald-500/25 bg-emerald-950/20 px-2.5 py-2 text-[11px] leading-snug text-emerald-200">
-                        <strong>Entry:</strong> buys at the Start Algo Time. After a risk exit (SL / CTC / profit lock) it buys again once the re-entry delay passes, until "Stop New Entries" or the max trades per day.
-                    </div>
+                    <h3 className="text-xs font-bold text-slate-300">Entry</h3>
+                    {rule.strikeSelection?.enabled && rule.entryTrigger.mode !== 'IMMEDIATE' && (
+                        <label className="block text-[11px] text-slate-400">Signal Candle Source
+                            <select value={rule.signalSource || 'CONTRACT'} onChange={(event) => updateRuleField((current) => ({ ...current, signalSource: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                                <option value="CONTRACT">
+                                    {rule.strikeSelection.optionType === 'BOTH'
+                                        ? 'Option Contract Candles (CE & PE Simultaneously)'
+                                        : `Option Contract Candle (${rule.strikeSelection.optionType})`}
+                                </option>
+                                <option value="SPOT">Underlying Spot Candle ({rule.strikeSelection.underlying})</option>
+                            </select>
+                        </label>
+                    )}
                     <label className="block text-[11px] text-slate-400">Chart / Candle Type
                         <select value={rule.chartType || 'candle'} onChange={(event) => updateRuleField((current) => ({ ...current, chartType: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             {CHART_TYPE_OPTIONS.map((ct) => (
@@ -1544,25 +1712,52 @@ export function AlgoAutomationPanel({
                             ))}
                         </select>
                     </label>
-                    <label className="block text-[11px] text-slate-400">Chart Timeframe (display only)
-                        <select value={rule.timeframe} onChange={(event) => updateRuleField((current) => ({ ...current, timeframe: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                            {TIMEFRAME_OPTIONS.map((tf) => (
-                                <option key={tf.value} value={tf.value}>{tf.label}</option>
-                            ))}
+                    <label className="block text-[11px] text-slate-400">Entry Candle Rule
+                        <select value={rule.entryTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                            <option value="CANDLE_GREEN_TICK">Live Forming Green Candle (Tick)</option>
+                            <option value="CANDLE_GREEN_CLOSE">Green Candle Close</option>
+                            <option value="INDICATOR">Configured Indicator Signal</option>
+                            <option value="IMMEDIATE">Buy at Start Time (no candle)</option>
                         </select>
                     </label>
+                    {rule.entryTrigger.mode === 'INDICATOR' && (
+                        <label className="block text-[11px] text-slate-400">Entry Indicator Condition
+                            <select value={rule.entryTrigger.indicatorCondition} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, indicatorCondition: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                                {ENTRY_INDICATOR_CONDITIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                ))}
+                            </select>
+                        </label>
+                    )}
                     <p className="text-[10px] leading-snug text-slate-500">
-                        Chart type and timeframe only change the Automated Chart. They never change when the rule buys or sells.
+                        Candle rules read live 1-minute candles of this chart type. The rule and Risk Management decide every trade.
                     </p>
                 </div>
 
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-                    <h3 className="text-xs font-bold text-slate-300">Exit</h3>
-                    <div className="rounded border border-rose-500/25 bg-rose-950/20 px-2.5 py-2 text-[11px] leading-snug text-rose-200">
-                        <strong>Exit:</strong> the position is held until Risk Management closes it (Stop Loss, Cost-to-Cost, Profit Lock, Universal Exit) or the Auto Square-Off time is reached. Candles never close it.
-                    </div>
+                    <h3 className="text-xs font-bold text-slate-300">Exit Candle Rule</h3>
+                    <label className="block text-[11px] text-slate-400">Exit Mode
+                        <select value={rule.exitTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                            <option value="CANDLE_RED_TICK_START">Live Forming Red Candle (Tick)</option>
+                            <option value="CANDLE_RED_CLOSE">Red Candle Close</option>
+                            <option value="INDICATOR">Configured Indicator Signal</option>
+                            <option value="RISK_ONLY">Risk Management / Square-Off only</option>
+                        </select>
+                    </label>
+                    {rule.exitTrigger.mode === 'INDICATOR' && (
+                        <label className="block text-[11px] text-slate-400">Exit Indicator Condition
+                            <select value={rule.exitTrigger.indicatorCondition} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, indicatorCondition: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                                {EXIT_INDICATOR_CONDITIONS.map((opt) => (
+                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                ))}
+                            </select>
+                        </label>
+                    )}
+                    <label className="block text-[11px] text-slate-400">Anti-Whipsaw Buffer (points)
+                        <input type="number" min="0" step="0.05" value={rule.entryTrigger.tickBufferPoints} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, tickBufferPoints: Math.max(0, Number(event.target.value) || 0) }, exitTrigger: { ...current.exitTrigger, tickBufferPoints: Math.max(0, Number(event.target.value) || 0) } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100" />
+                    </label>
                     <p className="text-[10px] leading-snug text-slate-500">
-                        Set the risk levels in the Risk Management box above; they apply to every automated trade.
+                        Risk Management (SL / CTC / Profit Lock / Universal Exit) and the Auto Square-Off time still close the trade with any exit mode.
                     </p>
                 </div>
             </div>

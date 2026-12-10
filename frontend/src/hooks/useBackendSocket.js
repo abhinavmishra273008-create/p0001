@@ -128,7 +128,14 @@ export function useBackendSocket(enabled) {
                         setFeedState(payload.feedState);
                     }
 
-                    if (payload.type === 'candle:update' || payload.type === 'candle:final' || payload.type === 'chart:init' || payload.type === 'chart:update' || payload.type === 'chart:reconciled') {
+                    if (
+                        payload.type === 'candle:update'
+                        || payload.type === 'candle:final'
+                        || payload.type === 'chart:init'
+                        || payload.type === 'chart:update'
+                        || payload.type === 'chart:reconciled'
+                        || payload.type === 'algo:status'
+                    ) {
                         for (const listener of candleListenersRef.current) {
                             listener(payload);
                         }
