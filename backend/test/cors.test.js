@@ -1,25 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
-import { allowedOrigins } from '../src/config.js';
+import { isCorsOriginAllowed } from '../src/auth/requestSecurity.js';
 
-function isOriginAllowed(origin) {
-    if (!origin) return true;
-    const clean = origin.trim().replace(/\/+$/, '');
-    if (allowedOrigins.includes(clean) || allowedOrigins.includes('*')) {
-        return true;
-    }
-    if (/^https?:\/\/localhost(:\d+)?$/i.test(clean)) return true;
-    if (/^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(clean)) return true;
-    if (clean === 'https://p001-78zy.vercel.app' || /^https:\/\/[a-z0-9-]+(\.vercel\.app)$/i.test(clean)) {
-        return true;
-    }
-    return false;
-}
+const DEPLOYED = 'https://p001-78zy.vercel.app';
 
 describe('CORS and Preflight Verification', () => {
-    it('accepts https://p001-78zy.vercel.app with preflight and PNA headers', async () => {
+    it('accepts a configured origin with preflight and PNA headers', async () => {
         const app = Fastify({ logger: false });
+        const allowed = [DEPLOYED];
 
         app.addHook('onRequest', async (req, reply) => {
             if (req.headers['access-control-request-private-network']) {
@@ -28,13 +17,7 @@ describe('CORS and Preflight Verification', () => {
         });
 
         await app.register(cors, {
-            origin: (origin, cb) => {
-                if (isOriginAllowed(origin)) {
-                    cb(null, true);
-                    return;
-                }
-                cb(null, false);
-            },
+            origin: (origin, cb) => cb(null, isCorsOriginAllowed(origin, allowed, 'production')),
             credentials: true,
             methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
             allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'access-control-request-private-network']
@@ -46,7 +29,7 @@ describe('CORS and Preflight Verification', () => {
             method: 'OPTIONS',
             url: '/api/dashboard/login',
             headers: {
-                origin: 'https://p001-78zy.vercel.app',
+                origin: DEPLOYED,
                 'access-control-request-method': 'POST',
                 'access-control-request-headers': 'content-type',
                 'access-control-request-private-network': 'true'
@@ -54,16 +37,27 @@ describe('CORS and Preflight Verification', () => {
         });
 
         expect(response.statusCode).toBe(204);
-        expect(response.headers['access-control-allow-origin']).toBe('https://p001-78zy.vercel.app');
+        expect(response.headers['access-control-allow-origin']).toBe(DEPLOYED);
         expect(response.headers['access-control-allow-credentials']).toBe('true');
         expect(response.headers['access-control-allow-private-network']).toBe('true');
     });
 
-    it('accepts localhost and vercel preview origins', () => {
-        expect(isOriginAllowed('http://localhost:5173')).toBe(true);
-        expect(isOriginAllowed('https://p001-78zy.vercel.app')).toBe(true);
-        expect(isOriginAllowed('https://p001-78zy.vercel.app/')).toBe(true);
-        expect(isOriginAllowed('https://p001-git-branch.vercel.app')).toBe(true);
-        expect(isOriginAllowed('https://evil-site.com')).toBe(false);
+    it('accepts only origins listed in FRONTEND_ORIGIN in production', () => {
+        const allowed = [DEPLOYED];
+        expect(isCorsOriginAllowed(DEPLOYED, allowed, 'production')).toBe(true);
+        expect(isCorsOriginAllowed(`${DEPLOYED}/`, allowed, 'production')).toBe(true);
+        // Look-alike Vercel projects must not be trusted.
+        expect(isCorsOriginAllowed('https://p001-evil.vercel.app', allowed, 'production')).toBe(false);
+        expect(isCorsOriginAllowed('https://p001-git-branch.vercel.app', allowed, 'production')).toBe(false);
+        expect(isCorsOriginAllowed('https://evil-site.com', allowed, 'production')).toBe(false);
+        expect(isCorsOriginAllowed('http://localhost:5173', allowed, 'production')).toBe(false);
+        // A wildcard allowlist is ignored in production.
+        expect(isCorsOriginAllowed('https://evil-site.com', ['*'], 'production')).toBe(false);
+    });
+
+    it('accepts localhost outside production', () => {
+        expect(isCorsOriginAllowed('http://localhost:5173', [], 'development')).toBe(true);
+        expect(isCorsOriginAllowed('http://127.0.0.1:8080', [], 'development')).toBe(true);
+        expect(isCorsOriginAllowed('https://evil-site.com', [], 'development')).toBe(false);
     });
 });

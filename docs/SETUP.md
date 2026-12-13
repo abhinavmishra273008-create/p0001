@@ -25,10 +25,12 @@ Create `backend/.env` from `backend/.env.example`, then set:
 - `ANGELONE_CLIENT_CODE`: Angel account client code
 - `ANGELONE_PIN`: Angel PIN
 - `ANGELONE_TOTP_SECRET`: TOTP seed
-- `ACCOUNT_ENCRYPTION_KEY`: dedicated 32+ character key
+- `ACCOUNT_ENCRYPTION_KEY`: dedicated 32+ character key. Generate one with:
+  `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`
+  The server refuses to start with the placeholder from `.env.example`.
 - `ENABLE_TRADING=false`: keep real orders disabled until approved
-- `MAX_ORDER_QTY`: maximum broker units per order; this limit is checked after converting lots to units
-- `MAX_ORDER_VALUE`: maximum order value
+- `MAX_ORDER_QTY`: maximum broker units per order; this limit is checked after converting lots to units (default example: 1800, the NIFTY freeze quantity)
+- `MAX_ORDER_VALUE`: maximum estimated order value in rupees (default example: 500000)
 - `TRUST_PROXY=false`: set true only behind a correctly configured trusted reverse proxy
 
 Do not commit real secrets. Keep `ACCOUNT_ENCRYPTION_KEY` stable once added-account credentials are saved.
@@ -92,6 +94,10 @@ Stop-Process -Id $listenerId -Force
 - Restart the backend after changing account encryption configuration
 - Monitor Angel SmartAPI rate limits and feed health
 
+## Sessions
+
+Dashboard sessions are held in server memory for 12 hours. Restarting the backend signs every user out; the password itself persists. Changing the password signs out every other session.
+
 ## Backups and ENABLE_TRADING
 
 Back up these separately:
@@ -115,5 +121,6 @@ The encryption key and encrypted account file must be restored together. Losing 
 
 - Leave `VITE_BACKEND_HTTP_URL` and `VITE_BACKEND_WS_URL` blank for a same-origin deployment.
 - If frontend and backend are on separate domains, set the frontend variables to the deployed backend HTTP and WSS URLs.
-- Set backend `FRONTEND_ORIGIN` to the exact deployed frontend HTTPS origin(s), separated by commas.
+- Set backend `FRONTEND_ORIGIN` to the exact deployed frontend HTTPS origin(s), separated by commas, for example `FRONTEND_ORIGIN=https://p001-78zy.vercel.app`. Wildcard domains are not trusted: every origin that should reach the backend, including Vercel preview URLs, must be listed. Requests and WebSocket connections from any other origin are rejected.
+- Set `NODE_ENV=production` on the hosted backend so the auth cookie is `Secure` and localhost origins are no longer trusted.
 - Localhost values are automatically ignored when the frontend is opened from a hosted domain.

@@ -222,7 +222,7 @@ flowchart TD
     Confirm -->|Yes| Live[LiveBroker]
 ```
 
-Paper mode owns virtual capital and in-memory positions. Live mode uses Angel order APIs. A live switch requires explicit confirmation and is blocked when open positions or pending orders exist.
+Paper mode owns virtual capital and in-memory positions. Paper MARKET orders fill at the latest live price. Paper LIMIT orders stay pending until the live price crosses the limit, and they count toward risk exposure only once filled. Every account's paper broker receives live prices. Live mode uses Angel order APIs. A live switch requires explicit confirmation and is blocked when open positions or pending orders exist.
 
 The server is initially/persistently paper-oriented unless `ENABLE_TRADING=true`. Client systems should keep it false until real-order approval and external security review are complete.
 
@@ -260,15 +260,18 @@ Risk counters reset at a new IST trading day. A signal/order must pass both brok
 
 ## 13. Security controls
 
-- Dashboard password is persisted as a salted scrypt hash
-- HttpOnly auth cookie plus bearer API/WebSocket authentication
-- CORS allowlist through `FRONTEND_ORIGIN`
-- Fastify request body limit
-- Trust proxy enabled for deployment behind a reverse proxy
-- AES-256-GCM for trading-account credential storage
-- Broker tokens never written in normal application logs
+- Dashboard password is persisted as a salted scrypt hash; changing it signs out every other session
+- HttpOnly auth cookie plus bearer authentication for HTTP and WebSocket
+- CORS allowlist through `FRONTEND_ORIGIN` only (no wildcard domains); in production, localhost and `*` are not trusted
+- Mutating requests (POST/PUT/PATCH/DELETE) must come from an allowed Origin/Referer
+- WebSocket upgrades from an Origin outside the allowlist are rejected (prevents cross-site WebSocket hijacking)
+- Dashboard tokens are never accepted in URLs: the browser sends the token as the first WebSocket message `{ "type": "auth", "token": ... }`; unauthenticated sockets are closed after 5 seconds
+- Login attempts are throttled per IP (8 failures per 15 minutes)
+- `TRUST_PROXY=false` by default; enable only behind a trusted reverse proxy
+- AES-256-GCM for trading-account credential storage; the server refuses to start with the placeholder key from `.env.example`
+- The SmartAPI SDK's own `error.log` writer (which records request headers and bodies) is silenced; only the sanitized application logger is used
 - Live trading disabled by default/configuration
-- Max order quantity/value enforced by environment limits
+- Max order quantity/value enforced by environment limits; a live MARKET order is rejected when no fresh price exists to check the value limit
 - Zod validation and server-side error sanitization
 
 ## 14. Persistence
@@ -308,7 +311,9 @@ Backend tests in `backend/test/` cover:
 - Risk state machine
 - Paper trading
 - SmartAPI packet parser
-- CORS behavior
+- CORS origin allowlist
+- WebSocket origin and token authentication
+- Paper LIMIT fills and risk exposure
 - Indicator calculations
 
 Run:
@@ -318,16 +323,12 @@ npm test
 npm run build
 ```
 
-## 11. Risk fail-closed behavior
+## 17. Risk fail-closed behavior
 
 Risk halt, halt reason, consecutive stop-loss count and IST day counters persist to `.data/risk-state.json`. A halt blocks new exposure but preserves verified exits and cancels.
 
-New live exposure is blocked when SmartStream is stale, disconnected or reconnecting. Unknown or stale day-P&L triggers `UNKNOWN_PNL_SAFETY_HALT` instead of trusting a 30-second-old snapshot. Automated signals and risk exits use LIMIT orders; IOC and automated MARKET orders are prohibited.
+New live exposure is blocked when SmartStream is stale, disconnected or reconnecting. Exits (risk exits and algo square-offs) and cancels are still sent, so a stop-loss is never blocked by a feed outage. Unknown or stale day-P&L triggers `UNKNOWN_PNL_SAFETY_HALT` instead of trusting a 30-second-old snapshot. Automated live entry signals use LIMIT orders; IOC and automated MARKET entries are prohibited. Risk exits (stop-loss, max-loss, profit-lock) use MARKET orders so that a position is closed even when price moves fast.
 
-## Authentication hardening
-
-Mutating authenticated requests validate allowed Origin/Referer values. Bearer tokens are accepted only through the `Authorization` header or secure httpOnly cookie, not URL query parameters. Login attempts have server IP-based throttling. `TRUST_PROXY` is false by default and must be enabled only behind a trusted reverse proxy.
-
-## Lot conversion and instrument master source
+## 18. Lot conversion and instrument master source
 
 Order tickets accept lot count. The frontend resolves the broker lot size from the instrument master and converts `lots × lotSize` into the actual quantity sent to Angel One. Multi-account signals use the same broker lot size for the selected symbol; account quantity is stored as lot count.

@@ -224,6 +224,13 @@ export class MultiAccountManager extends EventEmitter {
         return account.snapshot;
     }
 
+    /** Feed a live price to every added account's paper broker (fills LIMIT orders, updates P&L). */
+    updatePaperLtp(symbol, ltp) {
+        for (const account of this.accounts.values()) {
+            account.paperBroker?.updateLtp?.(symbol, ltp);
+        }
+    }
+
     async executeOrder({ accountId = null, riskService = null, primaryRouter = null, bypassRisk = false, isExit = false, params = {} }) {
         if (!bypassRisk && riskService && !riskService.canTrade()) {
             return { status: 'REJECTED', error: 'Risk halt active' };
@@ -239,19 +246,26 @@ export class MultiAccountManager extends EventEmitter {
         }
         if (!router) return { status: 'REJECTED', error: 'Broker router unavailable' };
 
-        const response = await router.placeOrder(params);
+        const response = await router.placeOrder(params, { isExit: isExit === true });
         const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
         if (success && riskService && !isExit) {
-            riskService.registerEntry({
+            const registerEntry = (entryPrice) => riskService.registerEntry({
                 symbol: params.tradingsymbol,
                 side: params.transactiontype,
                 quantity: Number(params.quantity || 0),
-                entryPrice: Number(params.price || 0),
+                entryPrice: Number(entryPrice || 0),
                 exchange: params.exchange,
                 token: params.symboltoken,
                 productType: params.producttype,
                 accountId: accountId || 'PRIMARY'
             });
+            const paperBroker = router.isPaperMode?.() ? router.paperBroker : null;
+            if (response?.data?.pending === true && paperBroker?.onOrderFilled) {
+                // A paper LIMIT order is not exposure until it fills.
+                paperBroker.onOrderFilled(response.data.orderid, (_order, fillPrice) => registerEntry(fillPrice));
+            } else {
+                registerEntry(params.price);
+            }
         }
         return {
             accountId: accountId || 'PRIMARY',

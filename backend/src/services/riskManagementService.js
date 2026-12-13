@@ -254,7 +254,7 @@ export class RiskManagementService extends EventEmitter {
                 producttype: position.productType,
                 quantity: position.quantity,
                 price: Number.isFinite(exitPrice) && exitPrice > 0 ? exitPrice : 0
-            });
+            }, { isExit: true });
             const success = result && (result.status === true || result.status === 'success' || result.data?.orderid);
             if (!success) {
                 this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now() });

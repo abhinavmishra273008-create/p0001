@@ -69,8 +69,13 @@ export class BrokerRouter {
         return { ok: true, mode: this.mode };
     }
 
-    placeOrder(params) {
-        return this.getActiveBroker().placeOrder(params);
+    /**
+     * @param {object} params broker order fields (sent to Angel One as-is)
+     * @param {{ isExit?: boolean }} [options] routing hints, never sent to the broker.
+     *   isExit: the order closes an existing position (risk exit / square-off).
+     */
+    placeOrder(params, options = {}) {
+        return this.getActiveBroker().placeOrder(params, options);
     }
 
     modifyOrder(params) {

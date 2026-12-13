@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
-import { backendWsUrl } from '../lib/api';
+import { backendWsUrl, getAuthToken } from '../lib/api';
 
 function tickLtp(row) {
     return row?.tick?.ltp ?? row?.ltp;
@@ -76,6 +76,8 @@ export function useBackendSocket(enabled) {
                 if (stopped) return;
                 retry = 0;
                 setConnectionState('CONNECTED');
+                const token = getAuthToken();
+                if (token) socket.send(JSON.stringify({ type: 'auth', token }));
                 const queued = pendingRef.current.splice(0);
                 for (const payload of queued) {
                     socket.send(JSON.stringify(payload));

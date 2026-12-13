@@ -35,4 +35,27 @@ describe('live trading feed safety', () => {
         await expect(broker.placeOrder({ tradingsymbol: 'SBIN-EQ', quantity: 1 })).resolves.toMatchObject({ status: true });
         expect(sdk.placeOrder).toHaveBeenCalledTimes(1);
     });
+    it('lets exits through while the feed is stale, without sending the exit flag to the broker', async () => {
+        const sdk = { placeOrder: vi.fn(async () => ({ status: true, data: { orderid: '3' } })) };
+        const sessionManager = { getValidSession: vi.fn(async () => ({})), getSdk: () => sdk };
+        const broker = new LiveBroker(
+            sessionManager,
+            () => false,
+            () => true,
+            () => ({ state: 'RECONNECTING', isStale: true })
+        );
+        const exit = { tradingsymbol: 'SBIN-EQ', transactiontype: 'SELL', ordertype: 'MARKET', quantity: 1 };
+
+        await expect(broker.placeOrder(exit)).rejects.toThrow('MARKET_FEED_UNSAFE');
+        await expect(broker.placeOrder(exit, { isExit: true })).resolves.toMatchObject({ status: true });
+        expect(sdk.placeOrder).toHaveBeenCalledTimes(1);
+        expect(sdk.placeOrder.mock.calls[0][0]).toEqual(exit);
+    });
+
+    it('still blocks exits when live trading is disabled', async () => {
+        const sdk = { placeOrder: vi.fn() };
+        const broker = new LiveBroker({ getValidSession: vi.fn(), getSdk: () => sdk }, () => false, () => false, () => ({ state: 'STALE' }));
+        await expect(broker.placeOrder({ quantity: 1 }, { isExit: true })).rejects.toThrow('LIVE_TRADING_DISABLED');
+        expect(sdk.placeOrder).not.toHaveBeenCalled();
+    });
 });

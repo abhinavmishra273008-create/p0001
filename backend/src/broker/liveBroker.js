@@ -76,9 +76,11 @@ export class LiveBroker {
         }
     }
 
-    async placeOrder(params) {
+    async placeOrder(params, { isExit = false } = {}) {
         this.assertLiveOrderAllowed('placeOrder');
-        this.assertFeedTradingAllowed('placeOrder');
+        // A stale feed blocks new exposure only. An exit reduces risk and must
+        // still go out, e.g. a stop-loss while SmartStream is reconnecting.
+        if (!isExit) this.assertFeedTradingAllowed('placeOrder');
         this.validateOrderParams(params);
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();

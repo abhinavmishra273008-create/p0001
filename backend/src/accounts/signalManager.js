@@ -1820,7 +1820,7 @@ export class CentralSignalManager extends EventEmitter {
                     isExit: side === 'EXIT',
                     params: orderParams
                 }) : await (async () => {
-                    const response = await account.brokerRouter.placeOrder(orderParams);
+                    const response = await account.brokerRouter.placeOrder(orderParams, { isExit: side === 'EXIT' });
                     const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
                     return { status: success ? 'SUBMITTED' : 'REJECTED', orderId: response?.data?.orderid || null, error: success ? null : (response?.message || 'Broker rejected order') };
                 })();

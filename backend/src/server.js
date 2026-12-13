@@ -26,7 +26,8 @@ import { MultiAccountManager } from './accounts/multiAccountManager.js';
 import { CentralSignalManager } from './accounts/signalManager.js';
 import { DurableOrderStore } from './services/durableOrderStore.js';
 import { BrokerReconciliationService } from './services/brokerReconciliationService.js';
-import { isMutatingOriginAllowed } from './auth/requestSecurity.js';
+import { isCorsOriginAllowed, isMutatingOriginAllowed } from './auth/requestSecurity.js';
+import { authenticateWebSocket } from './auth/wsAuth.js';
 import { AlgoRuleStore } from './accounts/algoRuleStore.js';
 import { buildPaperSnapshot } from './services/paperSnapshot.js';
 import { readFile } from 'node:fs/promises';
@@ -212,6 +213,7 @@ const streamClient = new SmartStreamClient(sessionManager, {
         feedHealthManager.onTickReceived();
         const liveLtp = Number(tick?.ltp || 0);
         paperBroker.updateLtp?.(symbol.symbol, liveLtp);
+        accountManager.updatePaperLtp(symbol.symbol, liveLtp);
         if (liveLtp > 0) {
             void riskManagementService.processTick(symbol.symbol, liveLtp).catch((error) => {
                 logError('Risk tick processing failed', { symbol: key, error: error instanceof Error ? error.message : String(error) });
@@ -379,17 +381,6 @@ function parseCookieHeader(header) {
         }
     }
     return cookies;
-}
-
-function parseQueryToken(rawUrl) {
-    if (!rawUrl || typeof rawUrl !== 'string') return null;
-    try {
-        const parsed = new URL(rawUrl, 'http://localhost');
-        const token = parsed.searchParams.get('token');
-        return token && token.trim() ? token.trim() : null;
-    } catch {
-        return null;
-    }
 }
 
 function extractToken(request) {
@@ -581,13 +572,7 @@ feedHealthManager.on('reconnected', () => {
 });
 
 function isOriginAllowed(origin) {
-    if (!origin) return true;
-    const clean = origin.trim().replace(/\/+$/, '');
-    if (env.NODE_ENV !== 'production' && allowedOrigins.includes('*')) return true;
-    if (allowedOrigins.includes(clean)) return true;
-    if (env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(clean)) return true;
-    if (/^https:\/\/p001(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(clean)) return true;
-    return false;
+    return isCorsOriginAllowed(origin, allowedOrigins, env.NODE_ENV);
 }
 
 async function bootstrap() {
@@ -713,6 +698,11 @@ async function bootstrap() {
         clearDashboardSession: (id) => {
             dashboardSessions.delete(id);
         },
+        clearOtherDashboardSessions: (keepId) => {
+            for (const id of dashboardSessions.keys()) {
+                if (id !== keepId) dashboardSessions.delete(id);
+            }
+        },
         getConnectionState: () => feedHealthManager.getState().state,
         getWatchlist: () => Array.from(watchlist.values()),
         addToWatchlist: (symbolRef) => {
@@ -739,41 +729,30 @@ async function bootstrap() {
         });
     });
 
-    const wsHandler = (socket, req) => {
-        const token = extractToken(req)
-            || req.query?.token
-            || parseQueryToken(req.url)
-            || parseCookieHeader(req.headers?.cookie)?.dash_auth;
-
-        if (!token || !hasDashboardSession(token)) {
-            socket.close(1008, 'Unauthorized');
-            return;
-        }
-
-        wsClients.add(socket);
-        clientChartSubscriptions.set(socket, new Set());
-
-        socket.on('close', () => {
+    const wsHandler = (socket, req) => authenticateWebSocket(socket, req, {
+        isOriginAllowed,
+        hasSession: hasDashboardSession,
+        upgradeToken: extractToken(req) || parseCookieHeader(req.headers?.cookie)?.dash_auth,
+        onAuthed: () => {
+            wsClients.add(socket);
+            clientChartSubscriptions.set(socket, new Set());
+            socket.send(JSON.stringify({
+                type: 'bootstrap',
+                streamState: feedHealthManager.getState().state,
+                feedState: feedHealthManager.getState(),
+                watchlist: Array.from(watchlist.values()),
+                ticks: getLatestTickRecord(),
+                ...(brokerRouter.isPaperMode() ? {} : { accountSnapshot: accountService.getSnapshot() })
+            }));
+        },
+        onMessage: (text) => handleClientMessage(socket, text),
+        onClose: () => {
             clearChartRetry(socket);
             wsClients.delete(socket);
             clientChartSubscriptions.delete(socket);
             void syncBrokerSubscriptions();
-        });
-
-        socket.on('message', (raw) => {
-            handleClientMessage(socket, raw.toString());
-        });
-
-        // Initial bootstrap payload
-        socket.send(JSON.stringify({
-            type: 'bootstrap',
-            streamState: feedHealthManager.getState().state,
-            feedState: feedHealthManager.getState(),
-            watchlist: Array.from(watchlist.values()),
-            ticks: getLatestTickRecord(),
-            ...(brokerRouter.isPaperMode() ? {} : { accountSnapshot: accountService.getSnapshot() })
-        }));
-    };
+        }
+    });
 
     app.get('/ws', { websocket: true }, wsHandler);
     app.get('/wss', { websocket: true }, wsHandler);

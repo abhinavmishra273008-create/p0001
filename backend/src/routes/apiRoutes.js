@@ -133,7 +133,9 @@ export async function registerApiRoutes(app, deps) {
             return reply.status(400).send({ error: 'New password must be different from current password' });
         }
         await deps.updateDashboardPassword(body.newPassword);
-        return { ok: true, message: 'Password changed successfully. It will still work after a server restart.' };
+        // Sign out every other browser/device; keep the session that made the change.
+        deps.clearOtherDashboardSessions?.(token);
+        return { ok: true, message: 'Password changed successfully. Other signed-in sessions were logged out.' };
     });
 
     app.get('/api/instruments/search', async (request) => {
@@ -478,6 +480,19 @@ export async function registerApiRoutes(app, deps) {
             });
         }
 
+        // Without a price the value limit above evaluates 0 and passes, so a
+        // live MARKET order on a symbol with no fresh tick would skip it.
+        if (!isPaperMode && env.MAX_ORDER_VALUE > 0 && !(estPrice > 0)) {
+            recentOrderFingerprints.delete(fingerprint);
+            if (deps.streamClient?.upsertSubscription) {
+                void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
+            }
+            return reply.status(409).send({
+                ok: false,
+                error: `No live price for ${symbolRef.symbol}, so the order value limit cannot be checked. Retry in a moment or use a LIMIT price.`
+            });
+        }
+
         const orderParams = {
             variety,
             tradingsymbol: symbolRef.symbol,
@@ -547,9 +562,8 @@ export async function registerApiRoutes(app, deps) {
             } else if (deps.brokerRouter) {
                 response = await deps.brokerRouter.placeOrder(orderParams);
             } else {
-                await deps.sessionManager.getValidSession();
-                const sdk = deps.sessionManager.getSdk();
-                response = await brokerCall('orderMutations', () => sdk.placeOrder(orderParams), { retryable: false });
+                // Never call the SDK directly: that would skip every LiveBroker safety guard.
+                throw new Error('Broker router unavailable; live order not sent.');
             }
 
             auditEntry.response = response;

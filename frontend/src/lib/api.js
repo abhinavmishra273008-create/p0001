@@ -115,11 +115,7 @@ export function backendWsUrl() {
     const configuredWsIsLocal = /^wss?:\/\/((localhost)|(127\.0\.0\.1))(:\d+)?/i.test(configuredWs);
     const pageIsLocal = typeof window !== 'undefined'
         && /^https?:\/\/((localhost)|(127\.0\.0\.1))(:\d+)?/i.test(window.location.origin);
-    let base = configuredWs && (pageIsLocal || !configuredWsIsLocal) ? configuredWs : sameOriginWs;
-    const token = getAuthToken();
-    if (token) {
-        const separator = base.includes('?') ? '&' : '?';
-        return `${base}${separator}token=${encodeURIComponent(token)}`;
-    }
-    return base;
+    // The auth token is sent as the first socket message (see
+    // useBackendSocket), never in the URL, so it stays out of server logs.
+    return configuredWs && (pageIsLocal || !configuredWsIsLocal) ? configuredWs : sameOriginWs;
 }

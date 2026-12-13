@@ -14,7 +14,9 @@ const envSchema = z.object({
     ANGELONE_CLIENT_CODE: z.string().min(1),
     ANGELONE_PIN: z.string().min(1),
     ANGELONE_TOTP_SECRET: z.string().min(1),
-    ACCOUNT_ENCRYPTION_KEY: z.string().min(32).optional(),
+    ACCOUNT_ENCRYPTION_KEY: z.string().min(32)
+        .refine((key) => !key.startsWith('generate-with'), 'replace the placeholder from .env.example with a generated key')
+        .optional(),
     ENABLE_TRADING: z.string().default('false'),
     MAX_ORDER_QTY: z.coerce.number().int().nonnegative().default(0),
     MAX_ORDER_VALUE: z.coerce.number().nonnegative().default(0),

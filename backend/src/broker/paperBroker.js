@@ -11,6 +11,8 @@ export class PaperBroker {
     startingBalance = 10000;
     virtualBalance = 10000;
     realizedPnl = 0;
+    // orderid -> callback(order, fillPrice), for LIMIT orders that fill later.
+    fillCallbacks = new Map();
 
     constructor(startingBalance = 10000) {
         this.startingBalance = Number(startingBalance || 10000);
@@ -25,6 +27,7 @@ export class PaperBroker {
         this.startingBalance = startingBalance;
         this.virtualBalance = startingBalance;
         this.realizedPnl = 0;
+        this.fillCallbacks.clear();
         return this.getAccountSummary();
     }
 
@@ -71,7 +74,12 @@ export class PaperBroker {
             this.executeFill(order, price);
         }
 
-        return { status: true, data: { orderid }, message: 'Paper order accepted' };
+        return { status: true, data: { orderid, pending: !isMarket }, message: 'Paper order accepted' };
+    }
+
+    /** Run `callback(order, fillPrice)` once when a pending order fills. */
+    onOrderFilled(orderid, callback) {
+        if (typeof callback === 'function') this.fillCallbacks.set(orderid, callback);
     }
 
     executeFill(order, fillPrice) {
@@ -171,6 +179,16 @@ export class PaperBroker {
                 this.positions = this.positions.filter((p) => p !== pos);
             }
         }
+
+        const onFilled = this.fillCallbacks.get(order.orderid);
+        if (onFilled) {
+            this.fillCallbacks.delete(order.orderid);
+            try {
+                onFilled(order, fillPrice);
+            } catch {
+                // A listener failure must never undo a fill.
+            }
+        }
     }
 
     async modifyOrder(params) {
@@ -190,6 +208,7 @@ export class PaperBroker {
             return { status: false, message: 'Paper order not found' };
         }
         ord.status = 'cancelled';
+        this.fillCallbacks.delete(ord.orderid);
         return { status: true, data: { orderid: ord.orderid }, message: 'Paper order cancelled' };
     }
 
