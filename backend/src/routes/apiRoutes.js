@@ -53,14 +53,11 @@ function authTokenFromHeader(header) {
 const loginFailures = new Map();
 
 export async function registerHealthRoutes(app, deps) {
+    // Public (no login): return only liveness data, never trading settings.
     const handler = async () => ({
         ok: true,
         streamState: deps.getConnectionState(),
-        watchlistSize: deps.getWatchlist().length,
         serverTime: Date.now(),
-        tradingEnabled: env.ENABLE_TRADING,
-        maxOrderQty: env.MAX_ORDER_QTY,
-        maxOrderValue: env.MAX_ORDER_VALUE,
         marketHoursIst: computeMarketHoursIst()
     });
 

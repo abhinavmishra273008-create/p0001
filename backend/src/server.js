@@ -637,8 +637,7 @@ async function bootstrap() {
 
     // Public health endpoints registered above authorization middleware
     await registerHealthRoutes(app, {
-        getConnectionState: () => feedHealthManager.getState().state,
-        getWatchlist: () => Array.from(watchlist.values())
+        getConnectionState: () => feedHealthManager.getState().state
     });
 
     await app.register(async (authedApp) => {
