@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { env, allowedOrigins } from './config.js';
 import { hashDashboardPassword, loadDashboardAuth, saveDashboardAuth, verifyDashboardPassword } from './auth/dashboardAuthStore.js';
 import { SessionManager } from './auth/sessionManager.js';
+import { createDashboardSessionStore } from './auth/dashboardSessionStore.js';
 import { InstrumentMasterService } from './services/instrumentMasterService.js';
 import { AccountPollingService } from './services/accountPollingService.js';
 import { OptionChainService } from './services/optionChainService.js';
@@ -191,7 +192,10 @@ const signalManager = new CentralSignalManager({
     subscribeSymbol: (instrument) => subscribeInstrument(instrument)
 });
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const dashboardSessions = new Map();
+const dashboardSessions = createDashboardSessionStore({
+    ttlMs: SESSION_TTL_MS,
+    onError: (error) => logError('Dashboard session store failed', { error: error instanceof Error ? error.message : String(error) })
+});
 let streamState = 'DISCONNECTED';
 
 const streamClient = new SmartStreamClient(sessionManager, {
@@ -356,13 +360,7 @@ function publishChart(socket, symbolRef, interval, canonical, { allowBroker = tr
 }
 
 function hasDashboardSession(id) {
-    if (!id) return false;
-    const expiresAt = dashboardSessions.get(id);
-    if (!expiresAt || expiresAt <= Date.now()) {
-        dashboardSessions.delete(id);
-        return false;
-    }
-    return true;
+    return dashboardSessions.has(id);
 }
 
 function parseCookieHeader(header) {
@@ -577,6 +575,7 @@ function isOriginAllowed(origin) {
 
 async function bootstrap() {
     dashboardAuth.record = await loadDashboardAuth(env.DASHBOARD_PASSWORD);
+    await dashboardSessions.load();
     if (!env.ACCOUNT_ENCRYPTION_KEY) {
         logError('ACCOUNT_ENCRYPTION_KEY is missing. Set a dedicated 32+ character key before giving this to a client.');
     }
@@ -688,20 +687,10 @@ async function bootstrap() {
             dashboardAuth.record = hashDashboardPassword(newPassword);
             await saveDashboardAuth(dashboardAuth.record);
         },
-        createDashboardSession: () => {
-            const sessionId = crypto.randomUUID();
-            dashboardSessions.set(sessionId, Date.now() + SESSION_TTL_MS);
-            return sessionId;
-        },
+        createDashboardSession: () => dashboardSessions.create(),
         hasDashboardSession,
-        clearDashboardSession: (id) => {
-            dashboardSessions.delete(id);
-        },
-        clearOtherDashboardSessions: (keepId) => {
-            for (const id of dashboardSessions.keys()) {
-                if (id !== keepId) dashboardSessions.delete(id);
-            }
-        },
+        clearDashboardSession: (id) => dashboardSessions.delete(id),
+        clearOtherDashboardSessions: (keepId) => dashboardSessions.deleteAllExcept(keepId),
         getConnectionState: () => feedHealthManager.getState().state,
         getWatchlist: () => Array.from(watchlist.values()),
         addToWatchlist: (symbolRef) => {

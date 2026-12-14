@@ -36,7 +36,26 @@ function buildHeaders(customHeaders = {}) {
     return headers;
 }
 
+// A 401 that means "no valid dashboard session" (e.g. backend restarted or session
+// expired): drop the stale token and tell the app to show the login screen.
+// Wrong-password 401s on login / change-password carry other messages and are ignored.
+const SESSION_LOST_MESSAGES = new Set(['Unauthorized', 'Not authenticated']);
+
+function handleSessionLost(status, message) {
+    if (status !== 401 || !SESSION_LOST_MESSAGES.has(message)) return;
+    setAuthToken(null);
+    if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('dash:unauthorized'));
+    }
+}
+
 async function readError(response) {
+    const message = await readErrorText(response);
+    handleSessionLost(response.status, message);
+    return message;
+}
+
+async function readErrorText(response) {
     const text = await response.text();
     try {
         const body = JSON.parse(text);

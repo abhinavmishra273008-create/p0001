@@ -110,6 +110,13 @@ export default function App() {
         };
     }, []);
 
+    // Any API call that finds the session gone sends the user back to the login screen.
+    useEffect(() => {
+        const onUnauthorized = () => setAuthenticated(false);
+        window.addEventListener('dash:unauthorized', onUnauthorized);
+        return () => window.removeEventListener('dash:unauthorized', onUnauthorized);
+    }, []);
+
     useEffect(() => {
         writeStorage('activeNav', activeNav);
         if (navFromHash() !== activeNav) {
@@ -165,6 +172,17 @@ export default function App() {
         const timer = setInterval(loadHealth, HEALTH_POLL_MS);
         return () => clearInterval(timer);
     }, [authenticated]);
+
+    const handleLogout = async () => {
+        try {
+            await apiPost('/api/dashboard/logout', {});
+        } catch {
+            // Even if the server call fails, forget the session locally.
+        }
+        setAuthToken(null);
+        setAccountSnapshot(null);
+        setAuthenticated(false);
+    };
 
     const handleToggleMode = async (targetMode) => {
         setModeError(null);
@@ -339,6 +357,15 @@ export default function App() {
                                 label={marketHours?.open ? 'MARKET OPEN' : 'MARKET CLOSED'}
                                 muted={!marketHours?.open}
                             />
+
+                            <button
+                                type="button"
+                                onClick={handleLogout}
+                                className="rounded-lg border border-slate-700 px-3 py-1.5 font-semibold text-slate-300 transition hover:border-rose-400/60 hover:bg-rose-500/10 hover:text-rose-300"
+                                title="Sign out of the dashboard"
+                            >
+                                ⎋ Logout
+                            </button>
                         </div>
                     </div>
 
