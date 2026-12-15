@@ -169,7 +169,7 @@ function scanningText(rule) {
     switch (rule?.entryTrigger?.mode) {
         case 'IMMEDIATE': return 'Entering at next live price (re-entry delay applies after an exit)';
         case 'CANDLE_GREEN_CLOSE': return 'Waiting for a 1-minute candle to close green';
-        case 'NOWICK_GREEN_TICK': return 'Waiting for a live green candle with no lower wick (open = low)';
+        case 'NOWICK_GREEN_TICK': return 'Waiting for a live green candle with no wicks (open = low, close = high)';
         case 'INDICATOR': return 'Waiting for the entry indicator signal';
         default: return 'Waiting for a green 1-minute candle (enters on the live tick)';
     }
@@ -180,7 +180,7 @@ function holdText(rule) {
     switch (rule?.exitTrigger?.mode) {
         case 'RISK_ONLY': return `hold until risk rules or ${squareOff}`;
         case 'CANDLE_RED_CLOSE': return `exits on a red candle close, risk rules or ${squareOff}`;
-        case 'NOWICK_RED_TICK': return `exits on a live red candle with no upper wick (open = high), risk rules or ${squareOff}`;
+        case 'NOWICK_RED_TICK': return `exits on a live red candle with no wicks (open = high, close = low), risk rules or ${squareOff}`;
         case 'INDICATOR': return `exits on the indicator signal, risk rules or ${squareOff}`;
         default: return `exits on a red candle (live tick), risk rules or ${squareOff}`;
     }
@@ -1824,7 +1824,7 @@ export function AlgoAutomationPanel({
                         <select value={rule.entryTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             <option value="CANDLE_GREEN_TICK">Live Forming Green Candle (Tick)</option>
                             <option value="CANDLE_GREEN_CLOSE">Green Candle Close</option>
-                            <option value="NOWICK_GREEN_TICK">Live No-Wick Green Candle (open = low)</option>
+                            <option value="NOWICK_GREEN_TICK">Live No-Wick Green Candle (open = low, close = high)</option>
                             <option value="INDICATOR">Configured Indicator Signal</option>
                             <option value="IMMEDIATE">Buy at Start Time (no candle)</option>
                         </select>
@@ -1842,7 +1842,7 @@ export function AlgoAutomationPanel({
                     {rule.entryTrigger.mode === 'NOWICK_GREEN_TICK' && (
                         <label className="block text-[11px] text-slate-400">Wick Tolerance (points)
                             <input type="number" min="0" step="0.05" value={rule.entryTrigger.wickTolerancePoints ?? 0} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, wickTolerancePoints: Math.max(0, Number(event.target.value) || 0) } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100" />
-                            <span className="mt-0.5 block text-[10px] text-slate-500">Green candle counts as no-wick if its lower wick is at most this many points. 0 = open must equal low exactly.</span>
+                            <span className="mt-0.5 block text-[10px] text-slate-500">Green candle counts as no-wick if both its lower wick (open to low) and upper wick (close to high) are at most this many points. 0 = exact.</span>
                         </label>
                     )}
                     <p className="text-[10px] leading-snug text-slate-500">
@@ -1856,7 +1856,7 @@ export function AlgoAutomationPanel({
                         <select value={rule.exitTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             <option value="CANDLE_RED_TICK_START">Live Forming Red Candle (Tick)</option>
                             <option value="CANDLE_RED_CLOSE">Red Candle Close</option>
-                            <option value="NOWICK_RED_TICK">Live No-Wick Red Candle (open = high)</option>
+                            <option value="NOWICK_RED_TICK">Live No-Wick Red Candle (open = high, close = low)</option>
                             <option value="INDICATOR">Configured Indicator Signal</option>
                             <option value="RISK_ONLY">Risk Management / Square-Off only</option>
                         </select>
@@ -1873,7 +1873,7 @@ export function AlgoAutomationPanel({
                     {rule.exitTrigger.mode === 'NOWICK_RED_TICK' && (
                         <label className="block text-[11px] text-slate-400">Wick Tolerance (points)
                             <input type="number" min="0" step="0.05" value={rule.exitTrigger.wickTolerancePoints ?? 0} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, wickTolerancePoints: Math.max(0, Number(event.target.value) || 0) } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100" />
-                            <span className="mt-0.5 block text-[10px] text-slate-500">Red candle counts as no-wick if its upper wick is at most this many points. 0 = open must equal high exactly.</span>
+                            <span className="mt-0.5 block text-[10px] text-slate-500">Red candle counts as no-wick if both its upper wick (open to high) and lower wick (close to low) are at most this many points. 0 = exact.</span>
                         </label>
                     )}
                     <label className="block text-[11px] text-slate-400">Anti-Whipsaw Buffer (points)

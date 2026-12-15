@@ -31,33 +31,36 @@ const CLOSE = false;
 describe('no-wick candle triggers (live)', () => {
     const m = manager();
 
-    it('enters on the live tick as soon as the candle is green with open = low', () => {
-        expect(m.evaluateEntry(rule(), bar(100, 101, 100, 100.5), LIVE)).toBe(true);
+    it('enters live on a green candle with no wicks: open = low and close = high', () => {
+        expect(m.evaluateEntry(rule(), bar(100, 101, 100, 101), LIVE)).toBe(true);
     });
 
-    it('does not enter on a lower wick, a red or flat candle, or on the close event', () => {
-        expect(m.evaluateEntry(rule(), bar(100, 106, 99, 105), LIVE)).toBe(false);
-        expect(m.evaluateEntry(rule(), bar(105, 105, 99, 100), LIVE)).toBe(false);
-        expect(m.evaluateEntry(rule(), bar(100, 100, 100, 100), LIVE)).toBe(false);
-        expect(m.evaluateEntry(rule(), bar(100, 106, 100, 105), CLOSE)).toBe(false);
+    it('does not enter with either wick, on a red or flat candle, or on the close event', () => {
+        expect(m.evaluateEntry(rule(), bar(100, 106, 99, 106), LIVE)).toBe(false); // lower wick
+        expect(m.evaluateEntry(rule(), bar(100, 106, 100, 105), LIVE)).toBe(false); // upper wick (pulled back from high)
+        expect(m.evaluateEntry(rule(), bar(105, 105, 100, 100), LIVE)).toBe(false); // red
+        expect(m.evaluateEntry(rule(), bar(100, 100, 100, 100), LIVE)).toBe(false); // flat
+        expect(m.evaluateEntry(rule(), bar(100, 106, 100, 106), CLOSE)).toBe(false);
     });
 
-    it('allows a small lower wick within the tolerance', () => {
+    it('allows both wicks within the tolerance', () => {
         expect(m.evaluateEntry(rule({ wickTolerancePoints: 1 }), bar(100, 106, 99, 105), LIVE)).toBe(true);
-        expect(m.evaluateEntry(rule({ wickTolerancePoints: 0.5 }), bar(100, 106, 99, 105), LIVE)).toBe(false);
+        expect(m.evaluateEntry(rule({ wickTolerancePoints: 1 }), bar(100, 106, 99, 104), LIVE)).toBe(false);
     });
 
-    it('exits on the live tick as soon as the candle is red with open = high', () => {
-        expect(m.evaluateExit(rule(), bar(105, 105, 104, 104.5), LIVE)).toBe(true);
-        expect(m.evaluateExit(rule(), bar(105, 107, 99, 100), LIVE)).toBe(false);
-        expect(m.evaluateExit(rule(), bar(105, 105, 99, 100), CLOSE)).toBe(false);
+    it('exits live on a red candle with no wicks: open = high and close = low', () => {
+        expect(m.evaluateExit(rule(), bar(105, 105, 104, 104), LIVE)).toBe(true);
+        expect(m.evaluateExit(rule(), bar(105, 107, 99, 99), LIVE)).toBe(false); // upper wick
+        expect(m.evaluateExit(rule(), bar(105, 105, 99, 100), LIVE)).toBe(false); // lower wick (bounced off low)
+        expect(m.evaluateExit(rule(), bar(105, 105, 99, 99), CLOSE)).toBe(false);
         expect(m.evaluateExit(rule({}, { wickTolerancePoints: 2 }), bar(105, 107, 99, 100), LIVE)).toBe(true);
     });
 
     it('Spot CE/PE flip with a risk-only exit mirrors to a live no-wick red candle for PE', () => {
         const r = rule({}, { mode: 'RISK_ONLY' });
-        expect(m.evaluateBearishSignal(r, bar(105, 105, 99, 100), LIVE)).toBe(true);
-        expect(m.evaluateBearishSignal(r, bar(105, 106, 99, 100), LIVE)).toBe(false);
+        expect(m.evaluateBearishSignal(r, bar(105, 105, 100, 100), LIVE)).toBe(true);
+        expect(m.evaluateBearishSignal(r, bar(105, 106, 100, 100), LIVE)).toBe(false);
+        expect(m.evaluateBearishSignal(r, bar(105, 105, 99, 100), LIVE)).toBe(false);
     });
 
     it('counts as a candle rule, so it loads candles and is not a start-time entry', () => {

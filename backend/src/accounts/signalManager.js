@@ -1036,7 +1036,10 @@ export class CentralSignalManager extends EventEmitter {
         const bullish = direction !== 'BEARISH';
         if (!(bullish ? this.isBullishBar(chartType, activeBar, prevBar, buffer) : this.isBearishBar(chartType, activeBar, prevBar, buffer))) return false;
         if (trigger.mode === noWickMode) {
-            return bullish ? this.hasNoLowerWick(activeBar, trigger.wickTolerancePoints) : this.hasNoUpperWick(activeBar, trigger.wickTolerancePoints);
+            // No-wick (marubozu): no shadow on either side. Green: open = low and close = high;
+            // red: open = high and close = low. Live, the price must be at the candle's extreme now.
+            return this.hasNoLowerWick(activeBar, trigger.wickTolerancePoints)
+                && this.hasNoUpperWick(activeBar, trigger.wickTolerancePoints);
         }
         return true;
     }

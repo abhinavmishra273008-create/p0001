@@ -92,9 +92,9 @@ describe('Spot CE/PE flip follows the rules exactly', () => {
         const rule = spotRule({ mode: 'NOWICK_GREEN_TICK' }, { mode: 'CANDLE_RED_CLOSE' });
         await run(m, rule, bar(105, 106, 100, 101), false); // red close: exit rule shape, not an entry
         expect(entered(m, 'PE')).toBe(0);
-        await run(m, rule, bar(105, 106, 100, 101, 1), true); // live red with an upper wick
+        await run(m, rule, bar(105, 106, 100, 100, 1), true); // live red with an upper wick
         expect(entered(m, 'PE')).toBe(0);
-        await run(m, rule, bar(105, 105, 104, 104.5, 2), true); // live red, open = high
+        await run(m, rule, bar(105, 105, 104, 104, 2), true); // live red, open = high, close = low
         expect(entered(m, 'PE')).toBe(1);
         expect(entered(m, 'CE')).toBe(0);
     });
@@ -104,21 +104,21 @@ describe('Spot CE/PE flip follows the rules exactly', () => {
         const rule = spotRule({ mode: 'NOWICK_GREEN_TICK' }, { mode: 'NOWICK_RED_TICK' });
         m.ruleStates.set('s:PE', 'IN_POSITION');
         m.ruleStates.set('s:CE', 'IN_POSITION');
-        await run(m, rule, bar(100, 103, 99, 102), true); // green but has a lower wick
+        await run(m, rule, bar(100, 103, 99, 103), true); // green but has a lower wick
         expect(exited(m, 'PE')).toBe(0);
-        await run(m, rule, bar(100, 103, 100, 102, 1), true); // live green, open = low
+        await run(m, rule, bar(100, 103, 100, 103, 1), true); // live green, open = low, close = high
         expect(exited(m, 'PE')).toBe(1);
         expect(exited(m, 'CE')).toBe(0);
-        await run(m, rule, bar(100, 100, 97, 98, 2), true); // live red, open = high
+        await run(m, rule, bar(100, 100, 97, 97, 2), true); // live red, open = high, close = low
         expect(exited(m, 'CE')).toBe(1);
     });
 
     it('CE enters on the live tick, without waiting for the close', async () => {
         const m = spotManager();
         const rule = spotRule({ mode: 'NOWICK_GREEN_TICK' }, { mode: 'NOWICK_RED_TICK' });
-        await run(m, rule, bar(100, 104, 100, 103), false); // the close event is not used
+        await run(m, rule, bar(100, 104, 100, 104), false); // the close event is not used
         expect(entered(m, 'CE')).toBe(0);
-        await run(m, rule, bar(100, 104, 100, 103, 1), true);
+        await run(m, rule, bar(100, 104, 100, 104, 1), true);
         expect(entered(m, 'CE')).toBe(1);
         expect(entered(m, 'PE')).toBe(0);
     });
