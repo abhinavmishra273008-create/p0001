@@ -21,39 +21,43 @@ const rule = (entry = {}, exit = {}) => ({
     tradingsymbol: 'NIFTY',
     timeframe: 'ONE_MINUTE',
     chartType: 'candle',
-    entryTrigger: { mode: 'NOWICK_GREEN_CLOSE', tickBufferPoints: 0, ...entry },
-    exitTrigger: { mode: 'NOWICK_RED_CLOSE', tickBufferPoints: 0, ...exit }
+    entryTrigger: { mode: 'NOWICK_GREEN_TICK', tickBufferPoints: 0, ...entry },
+    exitTrigger: { mode: 'NOWICK_RED_TICK', tickBufferPoints: 0, ...exit }
 });
 
-describe('no-wick candle triggers', () => {
+const LIVE = true;
+const CLOSE = false;
+
+describe('no-wick candle triggers (live)', () => {
     const m = manager();
 
-    it('enters on a closed green candle whose open is its low', () => {
-        expect(m.evaluateEntry(rule(), bar(100, 106, 100, 105), false)).toBe(true);
+    it('enters on the live tick as soon as the candle is green with open = low', () => {
+        expect(m.evaluateEntry(rule(), bar(100, 101, 100, 100.5), LIVE)).toBe(true);
     });
 
-    it('does not enter when the green candle has a lower wick, is red, or is still live', () => {
-        expect(m.evaluateEntry(rule(), bar(100, 106, 99, 105), false)).toBe(false);
-        expect(m.evaluateEntry(rule(), bar(105, 105, 99, 100), false)).toBe(false);
-        expect(m.evaluateEntry(rule(), bar(100, 106, 100, 105), true)).toBe(false);
+    it('does not enter on a lower wick, a red or flat candle, or on the close event', () => {
+        expect(m.evaluateEntry(rule(), bar(100, 106, 99, 105), LIVE)).toBe(false);
+        expect(m.evaluateEntry(rule(), bar(105, 105, 99, 100), LIVE)).toBe(false);
+        expect(m.evaluateEntry(rule(), bar(100, 100, 100, 100), LIVE)).toBe(false);
+        expect(m.evaluateEntry(rule(), bar(100, 106, 100, 105), CLOSE)).toBe(false);
     });
 
     it('allows a small lower wick within the tolerance', () => {
-        expect(m.evaluateEntry(rule({ wickTolerancePoints: 1 }), bar(100, 106, 99, 105), false)).toBe(true);
-        expect(m.evaluateEntry(rule({ wickTolerancePoints: 0.5 }), bar(100, 106, 99, 105), false)).toBe(false);
+        expect(m.evaluateEntry(rule({ wickTolerancePoints: 1 }), bar(100, 106, 99, 105), LIVE)).toBe(true);
+        expect(m.evaluateEntry(rule({ wickTolerancePoints: 0.5 }), bar(100, 106, 99, 105), LIVE)).toBe(false);
     });
 
-    it('exits on a closed red candle whose open is its high, not on one with an upper wick', () => {
-        expect(m.evaluateExit(rule(), bar(105, 105, 99, 100), false)).toBe(true);
-        expect(m.evaluateExit(rule(), bar(105, 107, 99, 100), false)).toBe(false);
-        expect(m.evaluateExit(rule(), bar(105, 105, 99, 100), true)).toBe(false);
-        expect(m.evaluateExit(rule({}, { wickTolerancePoints: 2 }), bar(105, 107, 99, 100), false)).toBe(true);
+    it('exits on the live tick as soon as the candle is red with open = high', () => {
+        expect(m.evaluateExit(rule(), bar(105, 105, 104, 104.5), LIVE)).toBe(true);
+        expect(m.evaluateExit(rule(), bar(105, 107, 99, 100), LIVE)).toBe(false);
+        expect(m.evaluateExit(rule(), bar(105, 105, 99, 100), CLOSE)).toBe(false);
+        expect(m.evaluateExit(rule({}, { wickTolerancePoints: 2 }), bar(105, 107, 99, 100), LIVE)).toBe(true);
     });
 
-    it('Spot CE/PE flip with a risk-only exit mirrors to a no-wick red candle for PE', () => {
+    it('Spot CE/PE flip with a risk-only exit mirrors to a live no-wick red candle for PE', () => {
         const r = rule({}, { mode: 'RISK_ONLY' });
-        expect(m.evaluateBearishSignal(r, bar(105, 105, 99, 100), false)).toBe(true);
-        expect(m.evaluateBearishSignal(r, bar(105, 106, 99, 100), false)).toBe(false);
+        expect(m.evaluateBearishSignal(r, bar(105, 105, 99, 100), LIVE)).toBe(true);
+        expect(m.evaluateBearishSignal(r, bar(105, 106, 99, 100), LIVE)).toBe(false);
     });
 
     it('counts as a candle rule, so it loads candles and is not a start-time entry', () => {
@@ -62,11 +66,18 @@ describe('no-wick candle triggers', () => {
         expect(m.isImmediateEntry(rule())).toBe(false);
     });
 
+    it('rule store moves old close-based no-wick rules to live', () => {
+        const store = new AlgoRuleStore(path.join(mkdtempSync(path.join(os.tmpdir(), 'nowick-')), 'rules.json'));
+        const n = store.normalizeRule(rule({ mode: 'NOWICK_GREEN_CLOSE' }, { mode: 'NOWICK_RED_CLOSE' }));
+        expect(n.entryTrigger.mode).toBe('NOWICK_GREEN_TICK');
+        expect(n.exitTrigger.mode).toBe('NOWICK_RED_TICK');
+    });
+
     it('rule store keeps the modes and a clean tolerance', () => {
         const store = new AlgoRuleStore(path.join(mkdtempSync(path.join(os.tmpdir(), 'nowick-')), 'rules.json'));
         const n = store.normalizeRule(rule({ wickTolerancePoints: -3 }, { wickTolerancePoints: '0.5' }));
-        expect(n.entryTrigger.mode).toBe('NOWICK_GREEN_CLOSE');
-        expect(n.exitTrigger.mode).toBe('NOWICK_RED_CLOSE');
+        expect(n.entryTrigger.mode).toBe('NOWICK_GREEN_TICK');
+        expect(n.exitTrigger.mode).toBe('NOWICK_RED_TICK');
         expect(n.entryTrigger.wickTolerancePoints).toBe(0);
         expect(n.exitTrigger.wickTolerancePoints).toBe(0.5);
     });

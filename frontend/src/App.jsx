@@ -511,7 +511,7 @@ export default function App() {
 
                 <footer className="flex items-center justify-between border-t border-slate-800/70 pt-3 text-[11px] text-slate-600">
                     <span>{brokerMode === 'PAPER' ? 'Paper trading · virtual funds' : 'Real trading · Angel One'}</span>
-                    <span>v9.0.0</span>
+                    <span>v10.0.0</span>
                 </footer>
             </main>
 

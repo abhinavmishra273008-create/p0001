@@ -8,8 +8,8 @@ import { sanitizeChartParams } from '../../../shared/indicators/chartTypes.js';
 // and RISK_ONLY exit (hold until SL / CTC / profit lock / square-off) stay as options.
 const STORE_VERSION = 4;
 
-export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_CLOSE', 'INDICATOR', 'IMMEDIATE'];
-export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_CLOSE', 'INDICATOR', 'RISK_ONLY'];
+export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR', 'IMMEDIATE'];
+export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR', 'RISK_ONLY'];
 
 export const DEFAULT_ALGO_RULE = {
     id: 'default',
@@ -101,6 +101,9 @@ export class AlgoRuleStore {
         normalized.symboltoken = String(normalized.symboltoken || '').trim();
         normalized.exchange = String(normalized.exchange || 'NSE').toUpperCase();
         normalized.tradingsymbol = String(normalized.tradingsymbol || '').trim().toUpperCase();
+        // No-wick rules act live now; older saved close versions move over.
+        if (normalized.entryTrigger.mode === 'NOWICK_GREEN_CLOSE') normalized.entryTrigger.mode = 'NOWICK_GREEN_TICK';
+        if (normalized.exitTrigger.mode === 'NOWICK_RED_CLOSE') normalized.exitTrigger.mode = 'NOWICK_RED_TICK';
         if (!ENTRY_MODES.includes(normalized.entryTrigger.mode)) normalized.entryTrigger.mode = DEFAULT_ALGO_RULE.entryTrigger.mode;
         if (!EXIT_MODES.includes(normalized.exitTrigger.mode)) normalized.exitTrigger.mode = DEFAULT_ALGO_RULE.exitTrigger.mode;
         // Spot-candle CE/PE flipping needs a candle entry; a start-time entry trades the contracts.

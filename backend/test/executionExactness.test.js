@@ -87,36 +87,38 @@ const entered = (m, leg) => m.dispatchAlgoEntry.mock.calls.filter((c) => c[2].le
 const exited = (m, leg) => m.dispatchAlgoExit.mock.calls.filter((c) => c[4].legKey === `s:${leg}`).length;
 
 describe('Spot CE/PE flip follows the rules exactly', () => {
-    it('PE enters by the mirrored ENTRY rule (no-wick red close), not by the exit rule', async () => {
+    it('PE enters by the mirrored ENTRY rule (live no-wick red), not by the exit rule', async () => {
         const m = spotManager();
-        const rule = spotRule({ mode: 'NOWICK_GREEN_CLOSE' }, { mode: 'CANDLE_RED_TICK_START' });
-        await run(m, rule, bar(105, 106, 100, 101), true); // live red tick: exit rule shape, not an entry
+        const rule = spotRule({ mode: 'NOWICK_GREEN_TICK' }, { mode: 'CANDLE_RED_CLOSE' });
+        await run(m, rule, bar(105, 106, 100, 101), false); // red close: exit rule shape, not an entry
         expect(entered(m, 'PE')).toBe(0);
-        await run(m, rule, bar(105, 106, 100, 101), false); // red close with an upper wick
+        await run(m, rule, bar(105, 106, 100, 101, 1), true); // live red with an upper wick
         expect(entered(m, 'PE')).toBe(0);
-        await run(m, rule, bar(105, 105, 100, 101, 1), false); // red close, open = high
+        await run(m, rule, bar(105, 105, 104, 104.5, 2), true); // live red, open = high
         expect(entered(m, 'PE')).toBe(1);
         expect(entered(m, 'CE')).toBe(0);
     });
 
-    it('PE exits by the mirrored EXIT rule (live green tick), CE by the exit rule (live red tick)', async () => {
+    it('PE exits by the mirrored EXIT rule, CE by the exit rule (both live no-wick)', async () => {
         const m = spotManager();
-        const rule = spotRule({ mode: 'NOWICK_GREEN_CLOSE' }, { mode: 'CANDLE_RED_TICK_START' });
+        const rule = spotRule({ mode: 'NOWICK_GREEN_TICK' }, { mode: 'NOWICK_RED_TICK' });
         m.ruleStates.set('s:PE', 'IN_POSITION');
         m.ruleStates.set('s:CE', 'IN_POSITION');
-        await run(m, rule, bar(100, 103, 100, 102), true);
+        await run(m, rule, bar(100, 103, 99, 102), true); // green but has a lower wick
+        expect(exited(m, 'PE')).toBe(0);
+        await run(m, rule, bar(100, 103, 100, 102, 1), true); // live green, open = low
         expect(exited(m, 'PE')).toBe(1);
         expect(exited(m, 'CE')).toBe(0);
-        await run(m, rule, bar(100, 101, 97, 98, 1), true);
+        await run(m, rule, bar(100, 100, 97, 98, 2), true); // live red, open = high
         expect(exited(m, 'CE')).toBe(1);
     });
 
-    it('CE enters only on its entry rule', async () => {
+    it('CE enters on the live tick, without waiting for the close', async () => {
         const m = spotManager();
-        const rule = spotRule({ mode: 'NOWICK_GREEN_CLOSE' }, { mode: 'NOWICK_RED_CLOSE' });
-        await run(m, rule, bar(100, 104, 100, 103), true); // live: close modes wait for the close
+        const rule = spotRule({ mode: 'NOWICK_GREEN_TICK' }, { mode: 'NOWICK_RED_TICK' });
+        await run(m, rule, bar(100, 104, 100, 103), false); // the close event is not used
         expect(entered(m, 'CE')).toBe(0);
-        await run(m, rule, bar(100, 104, 100, 103), false);
+        await run(m, rule, bar(100, 104, 100, 103, 1), true);
         expect(entered(m, 'CE')).toBe(1);
         expect(entered(m, 'PE')).toBe(0);
     });

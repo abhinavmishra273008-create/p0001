@@ -18,11 +18,11 @@ const POSITION_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING']);
 // States a risk halt replaces: the ones that could still lead to a new entry.
 const LOCKABLE_STATES = new Set(['WAITING_FOR_START_TIME', 'SCANNING_GREEN_ENTRY', 'NO_NEW_ENTRIES']);
 
-const CANDLE_ENTRY_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_CLOSE', 'INDICATOR']);
-const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_CLOSE', 'INDICATOR']);
+const CANDLE_ENTRY_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR']);
+const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR']);
 // Modes that act only once the candle has closed (a wick can still form while it is live).
-const CLOSE_ENTRY_MODES = new Set(['CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_CLOSE']);
-const CLOSE_EXIT_MODES = new Set(['CANDLE_RED_CLOSE', 'NOWICK_RED_CLOSE']);
+const CLOSE_ENTRY_MODES = new Set(['CANDLE_GREEN_CLOSE']);
+const CLOSE_EXIT_MODES = new Set(['CANDLE_RED_CLOSE']);
 
 // Bullish <-> bearish twin of every indicator condition, used to mirror a rule for the PE side.
 const CONDITION_PAIRS = [
@@ -1058,7 +1058,7 @@ export class CentralSignalManager extends EventEmitter {
                 : trigger.indicatorCondition;
             return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode, symbolOverride, condition);
         }
-        return this.candleTriggerFires(rule, trigger, CLOSE_ENTRY_MODES, 'NOWICK_GREEN_CLOSE', candle, tickMode, symbolOverride, direction);
+        return this.candleTriggerFires(rule, trigger, CLOSE_ENTRY_MODES, 'NOWICK_GREEN_TICK', candle, tickMode, symbolOverride, direction);
     }
 
     /**
@@ -1076,7 +1076,7 @@ export class CentralSignalManager extends EventEmitter {
             return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride, condition);
         }
         const barDirection = positionDirection === 'BEARISH' ? 'BULLISH' : 'BEARISH';
-        return this.candleTriggerFires(rule, trigger, CLOSE_EXIT_MODES, 'NOWICK_RED_CLOSE', candle, tickMode, symbolOverride, barDirection);
+        return this.candleTriggerFires(rule, trigger, CLOSE_EXIT_MODES, 'NOWICK_RED_TICK', candle, tickMode, symbolOverride, barDirection);
     }
 
     /** PE entry signal on spot candles: the entry rule mirrored. */
