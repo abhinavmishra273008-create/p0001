@@ -112,6 +112,22 @@ describe('Risk management state machine', () => {
         expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
     });
 
+    it('fires the SL exit on the hitting tick without waiting for the broker P&L call', async () => {
+        const { service, brokerRouter } = createRisk({ sl_enabled: true, sl_points: 10, ue_enabled: true });
+        let releaseSummary;
+        brokerRouter.getAccountSummary.mockImplementation(() => new Promise((resolve) => {
+            releaseSummary = () => resolve({ data: { dayPnl: 0 } });
+        }));
+        service.registerEntry({ symbol: 'FAST', side: 'BUY', quantity: 1, entryPrice: 100 });
+        const tick = service.processTick('FAST', 89);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        // The broker P&L call is still pending, yet the stop-loss exit is already out.
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
+        expect(service.positions.has('FAST')).toBe(false);
+        releaseSummary();
+        await tick;
+    });
+
     it('universal exit has highest priority and blocks further trading', async () => {
         const { service, brokerRouter } = createRisk({ ue_enabled: true, ue_max_loss: 500, ue_max_profit: 0 });
         brokerRouter.getAccountSummary.mockResolvedValue({ data: { dayPnl: -600 } });

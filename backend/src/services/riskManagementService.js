@@ -195,6 +195,7 @@ export class RiskManagementService extends EventEmitter {
                 token: String(token),
                 productType,
                 accountId: accountId || 'PRIMARY',
+                registeredAt: Date.now(),
                 ctcArmed: false,
                 profitLockArmed: false
             });
@@ -295,9 +296,25 @@ export class RiskManagementService extends EventEmitter {
 
     async processTick(symbol, ltp) {
         this.resetDayIfNeeded();
-        if (!this.halted) await this.checkUniversalExit();
+        // The universal (day P&L) check needs a broker API call. Run it alongside the
+        // per-position stops so a slow broker response never delays an SL / CTC /
+        // profit-lock exit: those fire on the very tick that hits them.
+        const universal = this.halted ? null : this.startUniversalCheck();
+        await this.checkPositionStops(symbol, ltp);
+        if (universal) await universal;
         await this.retryPendingExits();
+    }
 
+    startUniversalCheck() {
+        if (!this.universalCheckInFlight) {
+            this.universalCheckInFlight = this.checkUniversalExit()
+                .catch((error) => logWarn('RISK universal check failed', { error: error?.message }))
+                .finally(() => { this.universalCheckInFlight = null; });
+        }
+        return this.universalCheckInFlight;
+    }
+
+    async checkPositionStops(symbol, ltp) {
         const key = String(symbol).toUpperCase();
         const position = this.positions.get(key);
         // A halt blocks new entries; positions still open keep their SL / CTC / profit lock.

@@ -1,3 +1,5 @@
+const RECENT_ENTRY_GRACE_MS = 60 * 1000;
+
 export class BrokerReconciliationService {
     constructor({ brokerRouter, orderStore = null, riskService = null }) {
         this.brokerRouter = brokerRouter;
@@ -42,6 +44,10 @@ export class BrokerReconciliationService {
             const defaultStopLoss = settings.sl_enabled && slPoints > 0 && entryPrice > 0
                 ? Number((side === 'BUY' ? entryPrice - slPoints : entryPrice + slPoints).toFixed(2))
                 : undefined;
+            // A stop derived from an old (estimated) entry price moves with the broker's real
+            // average; a cost-to-cost stop that is already armed stays where it is.
+            const keepExistingStop = existing?.stopLoss !== undefined && existing?.stopLoss !== null
+                && (existing.ctcArmed || Number(existing.entryPrice) === entryPrice);
             const liveLtp = Number(position.ltp || 0);
             this.riskService.positions.set(symbol, {
                 symbol,
@@ -51,7 +57,8 @@ export class BrokerReconciliationService {
                 exchange: position.exchange || existing?.exchange || 'NSE',
                 token: String(position.symboltoken || existing?.token || ''),
                 productType: position.producttype || existing?.productType || 'INTRADAY',
-                stopLoss: existing?.stopLoss !== undefined ? existing.stopLoss : defaultStopLoss,
+                stopLoss: keepExistingStop ? existing.stopLoss : defaultStopLoss,
+                registeredAt: existing?.registeredAt,
                 lastLtp: existing?.lastLtp !== undefined ? existing.lastLtp : (liveLtp > 0 ? liveLtp : undefined),
                 profitLockTick: existing?.profitLockTick,
                 ctcArmed: existing?.ctcArmed || false,
@@ -61,8 +68,16 @@ export class BrokerReconciliationService {
                     : {})
             });
         }
-        for (const symbol of Array.from(this.riskService.positions.keys())) {
-            if (!seen.has(symbol)) this.riskService.removePosition(symbol, 'BROKER_RECONCILIATION');
+        // Stop tracking a position only when the primary broker says it is closed. Never drop
+        // positions of other trading accounts (they are not in this list) or ones registered
+        // moments ago (the broker's position book can lag the fill): dropping them would leave
+        // an open trade with no stop-loss.
+        const now = Date.now();
+        for (const [symbol, tracked] of Array.from(this.riskService.positions.entries())) {
+            if (seen.has(symbol)) continue;
+            if (tracked?.accountId && tracked.accountId !== 'PRIMARY') continue;
+            if (Number(tracked?.registeredAt) > 0 && now - Number(tracked.registeredAt) < RECENT_ENTRY_GRACE_MS) continue;
+            this.riskService.removePosition(symbol, 'BROKER_RECONCILIATION');
         }
     }
 
@@ -78,7 +93,8 @@ export class BrokerReconciliationService {
                 await this.orderStore.reconcileAll(() => this.brokerRouter.getOrderBook()).catch(() => null);
             }
 
-            this.reconcileRiskPositions(positions.data);
+            // A failed positions request says nothing about what is open: keep risk tracking as is.
+            if (!positions.error) this.reconcileRiskPositions(positions.data);
             this.lastSnapshot = {
                 orders: orders.data,
                 trades: trades.data,

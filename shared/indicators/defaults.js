@@ -8,7 +8,9 @@ export const INDICATOR_BOUNDS = {
     stdDevMult: { min: 0.1, max: 10, integer: false },
     overbought: { min: 50, max: 99, integer: false },
     oversold: { min: 1, max: 50, integer: false },
-    displacement: { min: 1, max: 100, integer: true }
+    displacement: { min: 1, max: 100, integer: true },
+    smoothing: { min: 1, max: 50, integer: true },
+    sarStep: { min: 0.001, max: 1, integer: false }
 };
 
 export const DEFAULT_INDICATOR_SETTINGS = {
@@ -19,7 +21,8 @@ export const DEFAULT_INDICATOR_SETTINGS = {
         timeframe: 'SAME',
         source: 'close',
         color: '#10b981',
-        lineStyle: 'solid'
+        lineStyle: 'solid',
+        avgPeriod: 20
     },
     sma: {
         enabled: false,
@@ -121,14 +124,55 @@ export const DEFAULT_INDICATOR_SETTINGS = {
         source: 'close',
         color: '#94a3b8',
         lineStyle: 'solid',
-        period: 14
+        period: 14,
+        minValue: 0
     },
     obv: {
         enabled: false,
         timeframe: 'SAME',
         source: 'close',
         color: '#a3e635',
-        lineStyle: 'solid'
+        lineStyle: 'solid',
+        signalPeriod: 20
+    },
+    hma: {
+        enabled: false,
+        timeframe: 'SAME',
+        source: 'close',
+        color: '#f472b6',
+        lineStyle: 'solid',
+        period: 9
+    },
+    tema: {
+        enabled: false,
+        timeframe: 'SAME',
+        source: 'close',
+        color: '#2dd4bf',
+        lineStyle: 'solid',
+        period: 9
+    },
+    psar: {
+        enabled: false,
+        timeframe: 'SAME',
+        source: 'close',
+        color: '#facc15',
+        lineStyle: 'solid',
+        start: 0.02,
+        increment: 0.02,
+        maximum: 0.2
+    },
+    stochRsi: {
+        enabled: false,
+        timeframe: 'SAME',
+        source: 'close',
+        color: '#c084fc',
+        lineStyle: 'solid',
+        rsiPeriod: 14,
+        stochPeriod: 14,
+        kSmoothing: 3,
+        dSmoothing: 3,
+        overbought: 80,
+        oversold: 20
     },
     risk: {
         ctc_enabled: false,
@@ -190,8 +234,53 @@ export function sanitizeIndicatorSettings(input) {
         activePreset: typeof input.activePreset === 'string' && input.activePreset.trim() ? input.activePreset.trim() : defaults.activePreset
     };
 
-    out.volume = validateCommon(input.volume, defaults.volume, warnings, 'volume');
-    out.obv = validateCommon(input.obv, defaults.obv, warnings, 'obv');
+    out.volume = {
+        ...validateCommon(input.volume, defaults.volume, warnings, 'volume'),
+        avgPeriod: clampNum(input.volume?.avgPeriod ?? defaults.volume.avgPeriod, INDICATOR_BOUNDS.period, defaults.volume.avgPeriod, warnings, 'volume.avgPeriod')
+    };
+    out.obv = {
+        ...validateCommon(input.obv, defaults.obv, warnings, 'obv'),
+        signalPeriod: clampNum(input.obv?.signalPeriod ?? defaults.obv.signalPeriod, INDICATOR_BOUNDS.period, defaults.obv.signalPeriod, warnings, 'obv.signalPeriod')
+    };
+
+    // Hull MA and Triple EMA
+    for (const key of ['hma', 'tema']) {
+        const def = defaults[key];
+        const raw = input[key] || {};
+        out[key] = {
+            ...validateCommon(raw, def, warnings, key),
+            period: clampNum(raw.period ?? def.period, INDICATOR_BOUNDS.period, def.period, warnings, `${key}.period`)
+        };
+    }
+
+    // Parabolic SAR
+    {
+        const def = defaults.psar;
+        const raw = input.psar || {};
+        const start = clampNum(raw.start ?? def.start, INDICATOR_BOUNDS.sarStep, def.start, warnings, 'psar.start');
+        const increment = clampNum(raw.increment ?? def.increment, INDICATOR_BOUNDS.sarStep, def.increment, warnings, 'psar.increment');
+        let maximum = clampNum(raw.maximum ?? def.maximum, INDICATOR_BOUNDS.sarStep, def.maximum, warnings, 'psar.maximum');
+        if (maximum < start) {
+            warnings.push('psar.maximum below start; raised to start');
+            maximum = start;
+        }
+        out.psar = { ...validateCommon(raw, def, warnings, 'psar'), start, increment, maximum };
+    }
+
+    // Stochastic RSI
+    {
+        const def = defaults.stochRsi;
+        const raw = input.stochRsi || {};
+        out.stochRsi = {
+            ...validateCommon(raw, def, warnings, 'stochRsi'),
+            rsiPeriod: clampNum(raw.rsiPeriod ?? def.rsiPeriod, INDICATOR_BOUNDS.period, def.rsiPeriod, warnings, 'stochRsi.rsiPeriod'),
+            stochPeriod: clampNum(raw.stochPeriod ?? def.stochPeriod, INDICATOR_BOUNDS.period, def.stochPeriod, warnings, 'stochRsi.stochPeriod'),
+            kSmoothing: clampNum(raw.kSmoothing ?? def.kSmoothing, INDICATOR_BOUNDS.smoothing, def.kSmoothing, warnings, 'stochRsi.kSmoothing'),
+            dSmoothing: clampNum(raw.dSmoothing ?? def.dSmoothing, INDICATOR_BOUNDS.smoothing, def.dSmoothing, warnings, 'stochRsi.dSmoothing'),
+            overbought: clampNum(raw.overbought ?? def.overbought, INDICATOR_BOUNDS.overbought, def.overbought, warnings, 'stochRsi.overbought'),
+            oversold: clampNum(raw.oversold ?? def.oversold, INDICATOR_BOUNDS.oversold, def.oversold, warnings, 'stochRsi.oversold')
+        };
+    }
 
     // Multi-line SMA & EMA
     for (const maKey of ['sma', 'ema']) {
@@ -305,7 +394,8 @@ export function sanitizeIndicatorSettings(input) {
         const raw = input.atr || {};
         out.atr = {
             ...validateCommon(raw, def, warnings, 'atr'),
-            period: clampNum(raw.period, INDICATOR_BOUNDS.period, def.period, warnings, 'atr.period')
+            period: clampNum(raw.period, INDICATOR_BOUNDS.period, def.period, warnings, 'atr.period'),
+            minValue: clampNum(raw.minValue ?? def.minValue, { min: 0, max: 1000000, integer: false }, def.minValue, warnings, 'atr.minValue')
         };
     }
 

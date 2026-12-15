@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { env } from '../config.js';
 import { EventEmitter } from 'node:events';
-import { evaluateIndicatorCondition } from './indicatorEvaluator.js';
+import { evaluateIndicatorCondition, evaluateIndicatorState } from './indicatorEvaluator.js';
 import {
     resolveOptionContract,
     resolveOptionContractByDelta,
@@ -62,6 +62,7 @@ export class CentralSignalManager extends EventEmitter {
         this.ruleStates = new Map();
         this.inFlightRules = new Set();
         this.lastExitedCandleTime = new Map();
+        this.lastFilterBlock = new Map();
         this.lastExitAt = new Map();
         this.entriesToday = new Map();
         // Today's automated entries/exits, used to mark trades on the automation chart.
@@ -922,6 +923,32 @@ export class CentralSignalManager extends EventEmitter {
         });
     }
 
+    /**
+     * Entry filters: every enabled filter on the rule must agree with the trade direction
+     * (BULLISH for a normal / CE entry, BEARISH for the PE side of a Spot flip) on the same
+     * symbol, timeframe and chart type the rule trades on. Otherwise the entry is skipped
+     * and the rule keeps scanning.
+     */
+    passesEntryFilters(rule, candle, legKey, symbolOverride = null, direction = 'BULLISH') {
+        const filters = (Array.isArray(rule?.entryFilters) ? rule.entryFilters : []).filter((f) => f?.indicator && f.enabled !== false);
+        if (!filters.length) return true;
+        const indicator = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
+        const { series } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
+        const blocked = filters.filter((f) => !evaluateIndicatorState({
+            indicator: f.indicator,
+            candles: series,
+            indicatorSettings: indicator,
+            direction
+        })).map((f) => f.indicator);
+        const reason = blocked.length ? `${blocked.join(', ')} not ${direction.toLowerCase()}` : null;
+        // Tell the UI once per change, not on every tick.
+        if (this.lastFilterBlock.get(legKey) !== reason) {
+            this.lastFilterBlock.set(legKey, reason);
+            if (reason) this.emitStatus({ type: 'FILTER_BLOCKED', ruleId: rule.id, legKey, symbol: symbolOverride || rule.tradingsymbol }, `Entry skipped: ${reason}`);
+        }
+        return blocked.length === 0;
+    }
+
     isBullishBar(chartType, activeBar, prevBar, buffer) {
         const close = Number(activeBar.close);
         const isLineCurve = ['line', 'area', 'baseline', 'histogram', 'mountain', 'step'].includes(chartType);
@@ -1530,7 +1557,8 @@ export class CentralSignalManager extends EventEmitter {
         }
 
         if (state === 'SCANNING_GREEN_ENTRY' && this.canEnterNow(rule, legKey)) {
-            if (this.evaluateEntry(rule, candle, tickMode, legKey, signalSymbolOverride)) {
+            if (this.evaluateEntry(rule, candle, tickMode, legKey, signalSymbolOverride)
+                && this.passesEntryFilters(rule, candle, legKey, signalSymbolOverride, 'BULLISH')) {
                 await this.dispatchAlgoEntry(rule, candle, {
                     legKey,
                     optionTypeOverride: optionType,
@@ -1591,8 +1619,12 @@ export class CentralSignalManager extends EventEmitter {
             && Boolean(pair[optType]);
 
         if (this.isImmediateEntry(rule)) {
-            if (canScan(ceKey, 'CE')) await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
-            if (canScan(peKey, 'PE')) await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
+            if (canScan(ceKey, 'CE') && this.passesEntryFilters(rule, candle, ceKey, spotInst?.symbol, 'BULLISH')) {
+                await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
+            }
+            if (canScan(peKey, 'PE') && this.passesEntryFilters(rule, candle, peKey, spotInst?.symbol, 'BEARISH')) {
+                await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
+            }
             this.syncAggregateRuleState(rule);
             return;
         }
@@ -1606,7 +1638,7 @@ export class CentralSignalManager extends EventEmitter {
             if (flipExits && this.ruleStates.get(peKey) === 'IN_POSITION') {
                 await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: peKey });
             }
-            if (canScan(ceKey, 'CE')) {
+            if (canScan(ceKey, 'CE') && this.passesEntryFilters(rule, candle, ceKey, spotInst?.symbol, 'BULLISH')) {
                 await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
             }
         } else if (spotRed) {
@@ -1614,7 +1646,7 @@ export class CentralSignalManager extends EventEmitter {
             if (flipExits && this.ruleStates.get(ceKey) === 'IN_POSITION') {
                 await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: ceKey });
             }
-            if (canScan(peKey, 'PE')) {
+            if (canScan(peKey, 'PE') && this.passesEntryFilters(rule, candle, peKey, spotInst?.symbol, 'BEARISH')) {
                 await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
             }
         }

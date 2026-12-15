@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { FILTER_INDICATORS } from './indicatorEvaluator.js';
 
 // v4: candle entry/exit modes are back. `timeframe` is fixed to ONE_MINUTE so it
 // never changes how a rule trades; the chart has its own view switch. IMMEDIATE entry (buy at start time)
@@ -99,6 +100,12 @@ export class AlgoRuleStore {
         // Spot-candle CE/PE flipping needs a candle entry; a start-time entry trades the contracts.
         if (normalized.entryTrigger.mode === 'IMMEDIATE') normalized.signalSource = 'CONTRACT';
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
+        // Entry filters: every enabled one must agree before a trade is taken.
+        const seenFilters = new Set();
+        normalized.entryFilters = (Array.isArray(rule.entryFilters) ? rule.entryFilters : [])
+            .map((f) => ({ indicator: String(f?.indicator || ''), enabled: f?.enabled !== false }))
+            .filter((f) => FILTER_INDICATORS.includes(f.indicator) && !seenFilters.has(f.indicator) && seenFilters.add(f.indicator))
+            .slice(0, FILTER_INDICATORS.length);
         normalized.exitTrigger.tickBufferPoints = Math.max(0, Number(normalized.exitTrigger.tickBufferPoints) || 0);
 
         const sel = normalized.strikeSelection;
