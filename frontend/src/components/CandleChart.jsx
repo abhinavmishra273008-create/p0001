@@ -11,11 +11,16 @@ import {
     lastValue,
     macd,
     mergeLiveCandle,
+    hma,
     obv,
+    obvSignal,
+    psar,
     rsi,
     sma,
     stochastic,
+    stochRsi,
     supertrend,
+    tema,
     volumeBars,
     vwap
 } from '../lib/indicators';
@@ -56,7 +61,11 @@ const INDICATORS = [
     { id: 'macd', label: 'MACD' },
     { id: 'stoch', label: 'Stochastic' },
     { id: 'atr', label: 'ATR' },
-    { id: 'obv', label: 'OBV' }
+    { id: 'obv', label: 'OBV' },
+    { id: 'hma', label: 'Hull MA' },
+    { id: 'tema', label: 'Triple EMA' },
+    { id: 'psar', label: 'Parabolic SAR' },
+    { id: 'stochRsi', label: 'Stoch RSI' }
 ];
 
 const PREF_KEY = 'angel-chart-studio-v1';
@@ -73,7 +82,11 @@ const DEFAULT_ENABLED = {
     macd: false,
     stoch: false,
     atr: false,
-    obv: false
+    obv: false,
+    hma: false,
+    tema: false,
+    psar: false,
+    stochRsi: false
 };
 
 const DEFAULT_PARAMS = {
@@ -89,25 +102,74 @@ const DEFAULT_PARAMS = {
     stochD: 3,
     atr: 14,
     stPeriod: 10,
-    stMult: 3
+    stMult: 3,
+    rsiOverbought: 70,
+    rsiOversold: 30,
+    obvSignal: 20,
+    hma: 9,
+    tema: 9,
+    psarStart: 0.02,
+    psarIncrement: 0.02,
+    psarMax: 0.2,
+    srsiRsi: 14,
+    srsiStoch: 14,
+    srsiK: 3,
+    srsiD: 3,
+    srsiOverbought: 80,
+    srsiOversold: 20,
+    stochOverbought: 80,
+    stochOversold: 20,
+    ichTenkan: 9,
+    ichKijun: 26,
+    ichSenkou: 52,
+    ichDisplacement: 26
 };
 
 const INDICATOR_PARAM_FIELDS = {
     sma: [{ key: 'sma', label: 'SMA Period', min: 2 }],
     ema: [{ key: 'ema', label: 'EMA Period', min: 2 }],
     bb: [{ key: 'bbPeriod', label: 'Period', min: 2 }, { key: 'bbMult', label: 'Standard Deviation', min: 0.1, step: 0.1 }],
-    rsi: [{ key: 'rsi', label: 'RSI Period', min: 2 }],
+    rsi: [{ key: 'rsi', label: 'RSI Period', min: 2 }, { key: 'rsiOverbought', label: 'Overbought', min: 50 }, { key: 'rsiOversold', label: 'Oversold', min: 1 }],
     macd: [{ key: 'macdFast', label: 'Fast Period', min: 2 }, { key: 'macdSlow', label: 'Slow Period', min: 3 }, { key: 'macdSignal', label: 'Signal Period', min: 2 }],
-    stoch: [{ key: 'stochK', label: 'K Period', min: 2 }, { key: 'stochD', label: 'D Period', min: 2 }],
+    stoch: [
+        { key: 'stochK', label: 'K Period', min: 2 },
+        { key: 'stochD', label: 'D Period', min: 2 },
+        { key: 'stochOverbought', label: 'Overbought', min: 50 },
+        { key: 'stochOversold', label: 'Oversold', min: 1 }
+    ],
+    ichimoku: [
+        { key: 'ichTenkan', label: 'Conversion (Tenkan)', min: 2 },
+        { key: 'ichKijun', label: 'Base (Kijun)', min: 2 },
+        { key: 'ichSenkou', label: 'Leading Span B', min: 2 },
+        { key: 'ichDisplacement', label: 'Displacement', min: 1 }
+    ],
     atr: [{ key: 'atr', label: 'ATR Period', min: 2 }],
-    supertrend: [{ key: 'stPeriod', label: 'ATR Period', min: 2 }, { key: 'stMult', label: 'Multiplier', min: 0.1, step: 0.1 }]
+    supertrend: [{ key: 'stPeriod', label: 'ATR Period', min: 2 }, { key: 'stMult', label: 'Multiplier', min: 0.1, step: 0.1 }],
+    obv: [{ key: 'obvSignal', label: 'Signal EMA Period', min: 2 }],
+    hma: [{ key: 'hma', label: 'Length', min: 2 }],
+    tema: [{ key: 'tema', label: 'Length', min: 2 }],
+    psar: [
+        { key: 'psarStart', label: 'Start', min: 0.001, step: 0.001 },
+        { key: 'psarIncrement', label: 'Increment', min: 0.001, step: 0.001 },
+        { key: 'psarMax', label: 'Maximum', min: 0.001, step: 0.01 }
+    ],
+    stochRsi: [
+        { key: 'srsiK', label: 'K Smoothing', min: 1 },
+        { key: 'srsiD', label: 'D Smoothing', min: 1 },
+        { key: 'srsiRsi', label: 'RSI Length', min: 2 },
+        { key: 'srsiStoch', label: 'Stochastic Length', min: 2 },
+        { key: 'srsiOverbought', label: 'Overbought', min: 50 },
+        { key: 'srsiOversold', label: 'Oversold', min: 1 }
+    ]
 };
 
 const DEFAULT_INDICATOR_STYLES = {
     sma: '#38bdf8', ema: '#f59e0b', bb: '#a78bfa', vwap: '#e879f9',
     supertrendUp: '#22c55e', supertrendDown: '#f43f5e', rsi: '#fbbf24',
     macd: '#22d3ee', macdSignal: '#fb7185', stoch: '#67e8f9',
-    atr: '#94a3b8', obv: '#a3e635', volume: '#38bdf8', ichimoku: '#fb7185'
+    atr: '#94a3b8', obv: '#a3e635', volume: '#38bdf8', ichimoku: '#fb7185',
+    obvSignal: '#f97316', hma: '#f472b6', tema: '#2dd4bf', psarUp: '#22c55e', psarDown: '#f43f5e',
+    stochRsiK: '#c084fc', stochRsiD: '#fb923c'
 };
 
 const INDICATOR_STYLE_FIELDS = {
@@ -122,7 +184,11 @@ const INDICATOR_STYLE_FIELDS = {
     macd: [{ key: 'macd', label: 'MACD Line' }, { key: 'macdSignal', label: 'Signal Line' }],
     stoch: [{ key: 'stoch', label: 'Stochastic K' }],
     atr: [{ key: 'atr', label: 'ATR Color' }],
-    obv: [{ key: 'obv', label: 'OBV Color' }]
+    obv: [{ key: 'obv', label: 'OBV Color' }, { key: 'obvSignal', label: 'Signal Line' }],
+    hma: [{ key: 'hma', label: 'Hull MA Color' }],
+    tema: [{ key: 'tema', label: 'TEMA Color' }],
+    psar: [{ key: 'psarUp', label: 'Below Price (Up)' }, { key: 'psarDown', label: 'Above Price (Down)' }],
+    stochRsi: [{ key: 'stochRsiK', label: '%K Line' }, { key: 'stochRsiD', label: '%D Line' }]
 };
 
 function loadPrefs() {
@@ -155,7 +221,10 @@ function CandleChartView({
     // Optional horizontal lines: [{ price, color, title }]
     priceLines = null,
     // When set (e.g. by an automation rule), switches the chart type to this value.
-    chartTypeOverride = null
+    chartTypeOverride = null,
+    // When set (by an automation rule): { enabled: { supertrend: true, ... }, params: { stPeriod: 10, ... } }
+    // forces those indicators on with the automation's own settings.
+    indicatorOverride = null
 }) {
     const hostRef = useRef(null);
     const chartRef = useRef(null);
@@ -169,8 +238,17 @@ function CandleChartView({
     const saved = useRef(loadPrefs()).current;
 
     const [chartType, setChartType] = useState(saved?.chartType || 'candle');
-    const [enabled, setEnabled] = useState(saved?.enabled || DEFAULT_ENABLED);
-    const [params, setParams] = useState(saved?.params || DEFAULT_PARAMS);
+    const [enabledPref, setEnabled] = useState(saved?.enabled || DEFAULT_ENABLED);
+    const [paramsPref, setParams] = useState(saved?.params || DEFAULT_PARAMS);
+    const overrideKey = JSON.stringify(indicatorOverride || null);
+    const enabled = useMemo(
+        () => (indicatorOverride?.enabled ? { ...enabledPref, ...indicatorOverride.enabled } : enabledPref),
+        [enabledPref, overrideKey] // eslint-disable-line react-hooks/exhaustive-deps
+    );
+    const params = useMemo(
+        () => (indicatorOverride?.params ? { ...paramsPref, ...indicatorOverride.params } : paramsPref),
+        [paramsPref, overrideKey] // eslint-disable-line react-hooks/exhaustive-deps
+    );
     const [indicatorStyles, setIndicatorStyles] = useState(saved?.styles || DEFAULT_INDICATOR_STYLES);
     const [chartReady, setChartReady] = useState(0);
     const [hover, setHover] = useState(null);
@@ -184,24 +262,37 @@ function CandleChartView({
     );
     const volumeAvailable = useMemo(() => hasVolume(data), [data]);
 
-    const studies = useMemo(() => ({
-        sma: enabled.sma ? sma(data, params.sma) : [],
-        ema: enabled.ema ? ema(data, params.ema) : [],
-        bb: enabled.bb ? bollinger(data, params.bbPeriod, params.bbMult) : null,
-        vwap: enabled.vwap && volumeAvailable ? vwap(data) : [],
-        supertrend: enabled.supertrend ? supertrend(data, params.stPeriod, params.stMult) : null,
-        ichimoku: enabled.ichimoku ? ichimoku(data) : null,
-        rsi: enabled.rsi ? rsi(data, params.rsi) : [],
-        macd: enabled.macd ? macd(data, params.macdFast, params.macdSlow, params.macdSignal) : null,
-        stoch: enabled.stoch ? stochastic(data, params.stochK, params.stochD) : null,
-        atr: enabled.atr ? atr(data, params.atr) : [],
-        obv: enabled.obv ? obv(data) : [],
+    // On a Heikin Ashi chart the indicators read Heikin Ashi candles, exactly like the automation.
+    const studies = useMemo(() => {
+        const src = chartType === 'heikin' ? heikinAshi(data) : data;
+        return ({
+        sma: enabled.sma ? sma(src, params.sma) : [],
+        ema: enabled.ema ? ema(src, params.ema) : [],
+        bb: enabled.bb ? bollinger(src, params.bbPeriod, params.bbMult) : null,
+        vwap: enabled.vwap && volumeAvailable ? vwap(src) : [],
+        supertrend: enabled.supertrend ? supertrend(src, params.stPeriod, params.stMult) : null,
+        ichimoku: enabled.ichimoku ? ichimoku(src, params.ichTenkan, params.ichKijun, params.ichSenkou, params.ichDisplacement) : null,
+        rsi: enabled.rsi ? rsi(src, params.rsi) : [],
+        macd: enabled.macd ? macd(src, params.macdFast, params.macdSlow, params.macdSignal) : null,
+        stoch: enabled.stoch ? stochastic(src, params.stochK, params.stochD) : null,
+        atr: enabled.atr ? atr(src, params.atr) : [],
+        obv: enabled.obv ? obv(src) : [],
+        obvSignal: enabled.obv ? obvSignal(src, params.obvSignal) : [],
+        hma: enabled.hma ? hma(src, params.hma) : [],
+        tema: enabled.tema ? tema(src, params.tema) : [],
+        psar: enabled.psar ? psar(src, params.psarStart, params.psarIncrement, params.psarMax) : [],
+        stochRsi: enabled.stochRsi
+            ? stochRsi(src, { rsiPeriod: params.srsiRsi, stochPeriod: params.srsiStoch, kSmoothing: params.srsiK, dSmoothing: params.srsiD })
+            : null,
         volume: enabled.volume ? volumeBars(data) : []
-    }), [data, enabled, params, volumeAvailable]);
+        });
+    }, [data, enabled, params, volumeAvailable, chartType]);
 
     useEffect(() => {
-        localStorage.setItem(PREF_KEY, JSON.stringify({ chartType, enabled, params, styles: indicatorStyles }));
-    }, [chartType, enabled, params, indicatorStyles]);
+        // Only the user's own choices are remembered, never an automation override.
+        if (indicatorOverride) return;
+        localStorage.setItem(PREF_KEY, JSON.stringify({ chartType, enabled: enabledPref, params: paramsPref, styles: indicatorStyles }));
+    }, [chartType, enabledPref, paramsPref, indicatorStyles]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
         if (!hostRef.current) return undefined;
@@ -338,6 +429,28 @@ function CandleChartView({
             ));
             wanted.set('supertrend', lineSpec(indicatorStyles.supertrendUp, stPoints));
         }
+        if (enabled.hma) wanted.set('hma', lineSpec(indicatorStyles.hma, studies.hma));
+        if (enabled.tema) wanted.set('tema', lineSpec(indicatorStyles.tema, studies.tema));
+        if (enabled.psar) {
+            // Dots only (no connecting line), coloured by side of price.
+            wanted.set('psar', {
+                type: 'line',
+                options: {
+                    color: indicatorStyles.psarUp,
+                    lineVisible: false,
+                    pointMarkersVisible: true,
+                    pointMarkersRadius: 2,
+                    priceLineVisible: false,
+                    lastValueVisible: false,
+                    crosshairMarkerVisible: false
+                },
+                data: studies.psar.map((pt) => ({
+                    time: pt.time,
+                    value: pt.value,
+                    color: pt.trend === 1 ? indicatorStyles.psarUp : indicatorStyles.psarDown
+                }))
+            });
+        }
         if (enabled.ichimoku && studies.ichimoku) {
             wanted.set('tenkan', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.tenkan, LineStyle.Solid, 1));
             wanted.set('kijun', lineSpec(indicatorStyles.ichimoku, studies.ichimoku.kijun, LineStyle.Solid, 1));
@@ -354,6 +467,7 @@ function CandleChartView({
         if (enabled.stoch) panes.push('stoch');
         if (enabled.atr) panes.push('atr');
         if (enabled.obv) panes.push('obv');
+        if (enabled.stochRsi) panes.push('stochRsi');
 
         if (showVolume) {
             wanted.set('volume', {
@@ -367,7 +481,7 @@ function CandleChartView({
                 type: 'line',
                 options: { color: indicatorStyles.rsi, lineWidth: 2, priceScaleId: 'rsi', priceLineVisible: false },
                 data: studies.rsi,
-                guides: [30, 70]
+                guides: [params.rsiOversold, params.rsiOverbought]
             });
         }
         if (enabled.macd && studies.macd) {
@@ -376,7 +490,7 @@ function CandleChartView({
             wanted.set('macdSig', { type: 'line', options: { color: indicatorStyles.macdSignal, lineWidth: 1, priceScaleId: 'macd', priceLineVisible: false, lastValueVisible: false }, data: studies.macd.signal });
         }
         if (enabled.stoch && studies.stoch) {
-            wanted.set('stochK', { type: 'line', options: { color: indicatorStyles.stoch, lineWidth: 2, priceScaleId: 'stoch', priceLineVisible: false, lastValueVisible: false }, data: studies.stoch.k });
+            wanted.set('stochK', { type: 'line', options: { color: indicatorStyles.stoch, lineWidth: 2, priceScaleId: 'stoch', priceLineVisible: false, lastValueVisible: false }, data: studies.stoch.k, guides: [params.stochOversold, params.stochOverbought] });
             wanted.set('stochD', { type: 'line', options: { color: '#f9a8d4', lineWidth: 1, priceScaleId: 'stoch', priceLineVisible: false, lastValueVisible: false }, data: studies.stoch.d });
         }
         if (enabled.atr) {
@@ -391,6 +505,24 @@ function CandleChartView({
                 type: 'line',
                 options: { color: indicatorStyles.obv, lineWidth: 2, priceScaleId: 'obv', priceLineVisible: false },
                 data: studies.obv
+            });
+            wanted.set('obvSignal', {
+                type: 'line',
+                options: { color: indicatorStyles.obvSignal, lineWidth: 1, priceScaleId: 'obv', priceLineVisible: false, lastValueVisible: false },
+                data: studies.obvSignal
+            });
+        }
+        if (enabled.stochRsi && studies.stochRsi) {
+            wanted.set('stochRsiK', {
+                type: 'line',
+                options: { color: indicatorStyles.stochRsiK, lineWidth: 2, priceScaleId: 'stochRsi', priceLineVisible: false },
+                data: studies.stochRsi.k,
+                guides: [params.srsiOversold, params.srsiOverbought]
+            });
+            wanted.set('stochRsiD', {
+                type: 'line',
+                options: { color: indicatorStyles.stochRsiD, lineWidth: 1, priceScaleId: 'stochRsi', priceLineVisible: false, lastValueVisible: false },
+                data: studies.stochRsi.d
             });
         }
 
@@ -567,6 +699,10 @@ function CandleChartView({
         enabled.stoch ? `Stoch ${fmt(lastValue(studies.stoch?.k))}` : null,
         enabled.atr ? `ATR ${fmt(lastValue(studies.atr))}` : null,
         enabled.obv ? `OBV ${fmt(lastValue(studies.obv))}` : null,
+        enabled.hma ? `HMA ${fmt(lastValue(studies.hma))}` : null,
+        enabled.tema ? `TEMA ${fmt(lastValue(studies.tema))}` : null,
+        enabled.psar ? `SAR ${fmt(lastValue(studies.psar))}` : null,
+        enabled.stochRsi ? `StochRSI ${fmt(lastValue(studies.stochRsi?.k))}` : null,
         enabled.ichimoku ? `Tenkan ${fmt(lastValue(studies.ichimoku?.tenkan))}` : null
     ].filter(Boolean);
 

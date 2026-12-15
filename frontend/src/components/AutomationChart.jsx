@@ -137,6 +137,7 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
     candleInterval,
     onIntervalChange,
     chartType,
+    indicatorOverride,
     trades,
     risk,
     schedule,
@@ -366,6 +367,7 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
                 markers={markers}
                 priceLines={priceLines}
                 chartTypeOverride={chartType}
+                indicatorOverride={indicatorOverride}
             />
 
             {/* Round-trip Initial -> Final History Table */}
@@ -427,6 +429,7 @@ export function AutomationChart({
     instruments = [],
     defaultInterval = 'ONE_MINUTE',
     chartType = null,
+    indicatorOverride = null,
     trades = [],
     risk = null,
     schedule = null,
@@ -532,6 +535,7 @@ export function AutomationChart({
                         candleInterval={candleInterval}
                         onIntervalChange={setCandleInterval}
                         chartType={chartType}
+                        indicatorOverride={indicatorOverride}
                         trades={trades}
                         risk={risk}
                         schedule={schedule}

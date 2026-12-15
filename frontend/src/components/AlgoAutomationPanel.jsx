@@ -3,6 +3,7 @@ import { apiDelete, apiGet, apiPost } from '../lib/api';
 import { AutomationChart } from './AutomationChart';
 import { UNDERLYING_KEY } from './OptionChain';
 import { sameSymbol } from '../lib/symbols';
+import { chartOverrideFromSettings, FILTER_OPTIONS, IndicatorSettingsEditor, indicatorKeyForCondition } from './IndicatorSettingsEditor';
 
 const DEFAULT_RULE = {
     id: 'default',
@@ -28,7 +29,9 @@ const DEFAULT_RULE = {
     },
     schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
     entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
-    exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' }
+    exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' },
+    // Every enabled filter must agree before the rule enters, e.g. Supertrend red -> no CE entry.
+    entryFilters: []
 };
 
 
@@ -96,7 +99,21 @@ const ENTRY_INDICATOR_CONDITIONS = [
     { value: 'EMA_CROSS_UP', label: 'EMA Cross Up' },
     { value: 'SUPERTREND_BUY', label: 'Supertrend Flip Bullish' },
     { value: 'RSI_OVERSOLD_CROSS_UP', label: 'RSI Crosses Above Oversold' },
-    { value: 'MACD_CROSS_UP', label: 'MACD Cross Above Signal' }
+    { value: 'MACD_CROSS_UP', label: 'MACD Cross Above Signal' },
+    { value: 'HMA_CROSS_UP', label: 'Price Crosses Above Hull MA' },
+    { value: 'TEMA_CROSS_UP', label: 'Price Crosses Above Triple EMA' },
+    { value: 'OBV_CROSS_UP', label: 'OBV Crosses Above Its Signal (needs volume)' },
+    { value: 'STOCHRSI_K_CROSS_UP', label: 'Stoch RSI %K Crosses Above %D' },
+    { value: 'STOCHRSI_OVERSOLD_CROSS_UP', label: 'Stoch RSI %K Crosses Above Oversold' },
+    { value: 'PSAR_BUY', label: 'Parabolic SAR Flips Below Price' },
+    { value: 'BB_LOWER_CROSS_UP', label: 'Bollinger: Price Crosses Back Above Lower Band' },
+    { value: 'BB_MIDDLE_CROSS_UP', label: 'Bollinger: Price Crosses Above Middle Band' },
+    { value: 'BB_UPPER_BREAKOUT', label: 'Bollinger: Price Breaks Above Upper Band' },
+    { value: 'VWAP_CROSS_UP', label: 'Price Crosses Above VWAP (needs volume)' },
+    { value: 'ICHIMOKU_TK_CROSS_UP', label: 'Ichimoku: Tenkan Crosses Above Kijun' },
+    { value: 'ICHIMOKU_CLOUD_BREAKOUT', label: 'Ichimoku: Price Breaks Above the Cloud' },
+    { value: 'STOCH_K_CROSS_UP', label: 'Stochastic %K Crosses Above %D' },
+    { value: 'STOCH_OVERSOLD_CROSS_UP', label: 'Stochastic %K Crosses Above Oversold' }
 ];
 
 const EXIT_INDICATOR_CONDITIONS = [
@@ -104,7 +121,21 @@ const EXIT_INDICATOR_CONDITIONS = [
     { value: 'EMA_CROSS_DOWN', label: 'EMA Cross Down' },
     { value: 'SUPERTREND_SELL', label: 'Supertrend Flip Bearish' },
     { value: 'RSI_OVERBOUGHT_CROSS_DOWN', label: 'RSI Crosses Below Overbought' },
-    { value: 'MACD_CROSS_DOWN', label: 'MACD Cross Below Signal' }
+    { value: 'MACD_CROSS_DOWN', label: 'MACD Cross Below Signal' },
+    { value: 'HMA_CROSS_DOWN', label: 'Price Crosses Below Hull MA' },
+    { value: 'TEMA_CROSS_DOWN', label: 'Price Crosses Below Triple EMA' },
+    { value: 'OBV_CROSS_DOWN', label: 'OBV Crosses Below Its Signal (needs volume)' },
+    { value: 'STOCHRSI_K_CROSS_DOWN', label: 'Stoch RSI %K Crosses Below %D' },
+    { value: 'STOCHRSI_OVERBOUGHT_CROSS_DOWN', label: 'Stoch RSI %K Crosses Below Overbought' },
+    { value: 'PSAR_SELL', label: 'Parabolic SAR Flips Above Price' },
+    { value: 'BB_UPPER_CROSS_DOWN', label: 'Bollinger: Price Crosses Back Below Upper Band' },
+    { value: 'BB_MIDDLE_CROSS_DOWN', label: 'Bollinger: Price Crosses Below Middle Band' },
+    { value: 'BB_LOWER_BREAKDOWN', label: 'Bollinger: Price Breaks Below Lower Band' },
+    { value: 'VWAP_CROSS_DOWN', label: 'Price Crosses Below VWAP (needs volume)' },
+    { value: 'ICHIMOKU_TK_CROSS_DOWN', label: 'Ichimoku: Tenkan Crosses Below Kijun' },
+    { value: 'ICHIMOKU_CLOUD_BREAKDOWN', label: 'Ichimoku: Price Breaks Below the Cloud' },
+    { value: 'STOCH_K_CROSS_DOWN', label: 'Stochastic %K Crosses Below %D' },
+    { value: 'STOCH_OVERBOUGHT_CROSS_DOWN', label: 'Stochastic %K Crosses Below Overbought' }
 ];
 
 const ENTRY_MODE_TEXT = {
@@ -267,6 +298,7 @@ export function AlgoAutomationPanel({
     const [statusLoaded, setStatusLoaded] = useState(false);
     const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
     const [riskForm, setRiskForm] = useState(DEFAULT_RISK);
+    const [automationIndicatorSettings, setAutomationIndicatorSettings] = useState(null);
     const [underlyings, setUnderlyings] = useState(FALLBACK_UNDERLYINGS);
     const [underlyingQuery, setUnderlyingQuery] = useState('');
     const [expiries, setExpiries] = useState([]);
@@ -546,6 +578,30 @@ export function AlgoAutomationPanel({
     const savedRule = (Array.isArray(status.rules) ? status.rules : []).find((item) => item.id === rule.id) || null;
     const currentState = status.ruleStates?.[rule.id] || (savedRule?.enabled && masterOn ? 'WAITING_FOR_START_TIME' : 'DISABLED');
     const ruleIsActive = Boolean(savedRule?.enabled) && masterOn && !status.stopAll;
+
+    // The automation's indicator settings (what the rule actually trades on), for the chart.
+    useEffect(() => {
+        let active = true;
+        apiGet('/api/indicators/settings')
+            .then((res) => { if (active) setAutomationIndicatorSettings(res?.data || {}); })
+            .catch(() => {});
+        return () => { active = false; };
+    }, []);
+
+    const activeFilterKeys = useMemo(
+        () => (rule.entryFilters || []).filter((f) => f.enabled !== false).map((f) => f.indicator),
+        [rule.entryFilters]
+    );
+
+    // Like the chart type, the automation chart shows the indicators this rule uses:
+    // its entry filters and its indicator entry/exit conditions.
+    const chartIndicatorOverride = useMemo(() => {
+        const keys = new Set(activeFilterKeys);
+        if (rule.entryTrigger?.mode === 'INDICATOR') keys.add(indicatorKeyForCondition(rule.entryTrigger.indicatorCondition));
+        if (rule.exitTrigger?.mode === 'INDICATOR') keys.add(indicatorKeyForCondition(rule.exitTrigger.indicatorCondition));
+        keys.delete(null);
+        return chartOverrideFromSettings([...keys], automationIndicatorSettings || {});
+    }, [activeFilterKeys, rule.entryTrigger, rule.exitTrigger, automationIndicatorSettings]);
 
     const ruleTrades = useMemo(() => {
         const all = Array.isArray(status.tradeLog) ? status.tradeLog : [];
@@ -1069,6 +1125,7 @@ export function AlgoAutomationPanel({
                 instruments={chartInstruments}
                 defaultInterval={rule.timeframe || 'ONE_MINUTE'}
                 chartType={rule.chartType || 'candle'}
+                indicatorOverride={chartIndicatorOverride}
                 trades={ruleTrades}
                 risk={status.risk}
                 schedule={rule.schedule}
@@ -1761,6 +1818,46 @@ export function AlgoAutomationPanel({
                     </p>
                 </div>
             </div>
+
+            <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+                <h3 className="text-xs font-bold text-slate-300">Trade Only When (Entry Filters)</h3>
+                <p className="text-[10px] leading-snug text-slate-500">
+                    The entry rule still decides when to trade, but every ticked indicator must also agree, or the trade is skipped
+                    and the rule keeps scanning. A bullish entry (normal / CE) needs the bullish side; the PE side of a Spot CE/PE flip
+                    needs the bearish side. Checked on this rule's own candles and chart type. Exits and Risk Management are not affected.
+                </p>
+                <div className="grid gap-1.5 sm:grid-cols-2">
+                    {FILTER_OPTIONS.map((opt) => {
+                        const checked = (rule.entryFilters || []).some((f) => f.indicator === opt.value && f.enabled !== false);
+                        return (
+                            <label key={opt.value} className={`flex items-start gap-2 rounded border px-2 py-1.5 text-[11px] ${checked ? 'border-cyan-500/40 bg-cyan-500/5 text-slate-200' : 'border-slate-800 text-slate-400'}`}>
+                                <input
+                                    type="checkbox"
+                                    className="mt-0.5"
+                                    checked={checked}
+                                    onChange={(event) => updateRuleField((current) => {
+                                        const rest = (current.entryFilters || []).filter((f) => f.indicator !== opt.value);
+                                        return { ...current, entryFilters: event.target.checked ? [...rest, { indicator: opt.value, enabled: true }] : rest };
+                                    })}
+                                />
+                                <span>
+                                    <span className="font-semibold">{opt.label}</span>
+                                    <span className="block text-[10px] text-slate-500">Buy / CE: {opt.bull} · PE: {opt.bear}</span>
+                                </span>
+                            </label>
+                        );
+                    })}
+                </div>
+            </div>
+
+            <IndicatorSettingsEditor
+                conditions={[
+                    rule.entryTrigger.mode === 'INDICATOR' ? rule.entryTrigger.indicatorCondition : null,
+                    rule.exitTrigger.mode === 'INDICATOR' ? rule.exitTrigger.indicatorCondition : null
+                ].filter(Boolean)}
+                indicators={activeFilterKeys}
+                onSaved={setAutomationIndicatorSettings}
+            />
 
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2">

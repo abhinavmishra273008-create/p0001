@@ -1,5 +1,7 @@
 /** Pure OHLCV chart transforms. Times are unix seconds, strictly ascending. */
 
+import { hmaValues, obvValues, psarValues, stochRsiValues, temaValues } from '../../../shared/indicators/studies.js';
+
 export const INTERVAL_SECONDS = {
     ONE_MINUTE: 60,
     TWO_MINUTE: 120,
@@ -413,6 +415,33 @@ export function lastValue(points) {
         if (Number.isFinite(points[i].value)) return points[i].value;
     }
     return null;
+}
+
+// Hull MA, Triple EMA, Parabolic SAR, Stochastic RSI and the OBV signal use the same
+// math as the automation (shared/indicators/studies.js).
+export function hma(candles, period) {
+    return pointsFromArray(candles, hmaValues(candles, period));
+}
+
+export function tema(candles, period) {
+    return pointsFromArray(candles, temaValues(candles, period));
+}
+
+export function psar(candles, start = 0.02, increment = 0.02, maximum = 0.2) {
+    const out = [];
+    psarValues(candles, start, increment, maximum).forEach((pt, index) => {
+        if (pt && Number.isFinite(pt.value)) out.push({ time: candles[index].time, value: pt.value, trend: pt.trend });
+    });
+    return out;
+}
+
+export function stochRsi(candles, options = {}) {
+    const { k, d } = stochRsiValues(candles, options);
+    return { k: pointsFromArray(candles, k), d: pointsFromArray(candles, d) };
+}
+
+export function obvSignal(candles, period = 20) {
+    return pointsFromArray(candles, obvValues(candles, period).signal);
 }
 
 export function obv(candles) {
