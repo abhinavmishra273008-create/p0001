@@ -3,7 +3,7 @@ export const INDICATOR_TIMEFRAMES = ['SAME', 'ONE_MINUTE', 'TWO_MINUTE', 'THREE_
 export const LINE_STYLES = ['solid', 'dashed', 'dotted'];
 
 export const INDICATOR_BOUNDS = {
-    period: { min: 2, max: 400, integer: true },
+    period: { min: 1, max: 400, integer: true },
     multiplier: { min: 0.1, max: 20, integer: false },
     stdDevMult: { min: 0.1, max: 10, integer: false },
     overbought: { min: 50, max: 99, integer: false },

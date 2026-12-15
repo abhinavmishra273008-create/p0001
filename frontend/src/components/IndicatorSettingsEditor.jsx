@@ -8,30 +8,30 @@ const FIELDS = {
     sma: {
         title: 'SMA',
         fields: [
-            { label: 'Fast period', path: ['lines', 0, 'period'], min: 2 },
-            { label: 'Slow period', path: ['lines', 1, 'period'], min: 2 },
+            { label: 'Fast period', path: ['lines', 0, 'period'], min: 1 },
+            { label: 'Slow period', path: ['lines', 1, 'period'], min: 1 },
             { label: 'Use slow line (else price vs fast)', path: ['lines', 1, 'enabled'], type: 'checkbox' }
         ]
     },
     ema: {
         title: 'EMA',
         fields: [
-            { label: 'Fast period', path: ['lines', 0, 'period'], min: 2 },
-            { label: 'Slow period', path: ['lines', 1, 'period'], min: 2 },
+            { label: 'Fast period', path: ['lines', 0, 'period'], min: 1 },
+            { label: 'Slow period', path: ['lines', 1, 'period'], min: 1 },
             { label: 'Use slow line (else price vs fast)', path: ['lines', 1, 'enabled'], type: 'checkbox' }
         ]
     },
     supertrend: {
         title: 'Supertrend',
         fields: [
-            { label: 'ATR period', path: ['atrPeriod'], min: 2 },
+            { label: 'ATR period', path: ['atrPeriod'], min: 1 },
             { label: 'Multiplier', path: ['multiplier'], min: 0.1, step: 0.1 }
         ]
     },
     rsi: {
         title: 'Relative Strength Index (RSI)',
         fields: [
-            { label: 'Length', path: ['period'], min: 2 },
+            { label: 'Length', path: ['period'], min: 1 },
             { label: 'Overbought', path: ['overbought'], min: 50, max: 99 },
             { label: 'Oversold', path: ['oversold'], min: 1, max: 50 }
         ]
@@ -39,31 +39,31 @@ const FIELDS = {
     macd: {
         title: 'MACD',
         fields: [
-            { label: 'Fast length', path: ['fastPeriod'], min: 2 },
-            { label: 'Slow length', path: ['slowPeriod'], min: 2 },
-            { label: 'Signal length', path: ['signalPeriod'], min: 2 }
+            { label: 'Fast length', path: ['fastPeriod'], min: 1 },
+            { label: 'Slow length', path: ['slowPeriod'], min: 1 },
+            { label: 'Signal length', path: ['signalPeriod'], min: 1 }
         ]
     },
     hma: {
         title: 'Hull Moving Average',
-        fields: [{ label: 'Length', path: ['period'], min: 2 }]
+        fields: [{ label: 'Length', path: ['period'], min: 1 }]
     },
     tema: {
         title: 'Triple EMA (TEMA)',
-        fields: [{ label: 'Length', path: ['period'], min: 2 }]
+        fields: [{ label: 'Length', path: ['period'], min: 1 }]
     },
     obv: {
         title: 'On Balance Volume',
         note: 'Needs traded volume: works on option/futures/stock candles, not on index spot candles.',
-        fields: [{ label: 'Signal EMA length', path: ['signalPeriod'], min: 2 }]
+        fields: [{ label: 'Signal EMA length', path: ['signalPeriod'], min: 1 }]
     },
     stochRsi: {
         title: 'Stochastic RSI',
         fields: [
             { label: 'K smoothing', path: ['kSmoothing'], min: 1, max: 50 },
             { label: 'D smoothing', path: ['dSmoothing'], min: 1, max: 50 },
-            { label: 'RSI length', path: ['rsiPeriod'], min: 2 },
-            { label: 'Stochastic length', path: ['stochPeriod'], min: 2 },
+            { label: 'RSI length', path: ['rsiPeriod'], min: 1 },
+            { label: 'Stochastic length', path: ['stochPeriod'], min: 1 },
             { label: 'Overbought', path: ['overbought'], min: 50, max: 99 },
             { label: 'Oversold', path: ['oversold'], min: 1, max: 50 }
         ]
@@ -71,7 +71,7 @@ const FIELDS = {
     bb: {
         title: 'Bollinger Bands',
         fields: [
-            { label: 'Length', path: ['period'], min: 2 },
+            { label: 'Length', path: ['period'], min: 1 },
             { label: 'Std deviation', path: ['stdDevMult'], min: 0.1, max: 10, step: 0.1 }
         ]
     },
@@ -83,17 +83,17 @@ const FIELDS = {
     ichimoku: {
         title: 'Ichimoku Cloud',
         fields: [
-            { label: 'Conversion (Tenkan)', path: ['tenkanPeriod'], min: 2 },
-            { label: 'Base (Kijun)', path: ['kijunPeriod'], min: 2 },
-            { label: 'Leading Span B', path: ['senkouPeriod'], min: 2 },
+            { label: 'Conversion (Tenkan)', path: ['tenkanPeriod'], min: 1 },
+            { label: 'Base (Kijun)', path: ['kijunPeriod'], min: 1 },
+            { label: 'Leading Span B', path: ['senkouPeriod'], min: 1 },
             { label: 'Displacement', path: ['displacement'], min: 1, max: 100 }
         ]
     },
     stoch: {
         title: 'Stochastic',
         fields: [
-            { label: '%K length', path: ['kPeriod'], min: 2 },
-            { label: '%D smoothing', path: ['dPeriod'], min: 2 },
+            { label: '%K length', path: ['kPeriod'], min: 1 },
+            { label: '%D smoothing', path: ['dPeriod'], min: 1 },
             { label: 'Overbought', path: ['overbought'], min: 50, max: 99 },
             { label: 'Oversold', path: ['oversold'], min: 1, max: 50 }
         ]
@@ -102,14 +102,14 @@ const FIELDS = {
         title: 'ATR (Average True Range)',
         note: 'Filter only: trades only when ATR is at least the minimum (in price points). 0 = any.',
         fields: [
-            { label: 'Length', path: ['period'], min: 2 },
+            { label: 'Length', path: ['period'], min: 1 },
             { label: 'Minimum ATR (points)', path: ['minValue'], min: 0, step: 0.05 }
         ]
     },
     volume: {
         title: 'Volume',
         note: 'Filter only: the last completed candle\'s volume must be above its average. Needs traded volume.',
-        fields: [{ label: 'Average length', path: ['avgPeriod'], min: 2 }]
+        fields: [{ label: 'Average length', path: ['avgPeriod'], min: 1 }]
     },
     psar: {
         title: 'Parabolic SAR',

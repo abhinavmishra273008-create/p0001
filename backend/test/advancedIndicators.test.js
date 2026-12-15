@@ -95,10 +95,42 @@ describe('Bollinger / VWAP / Ichimoku / Stochastic signals', () => {
     });
 });
 
+describe('length 1 is allowed everywhere', () => {
+    it('accepts 1 for every length setting and every indicator still computes', async () => {
+        const ones = {
+            sma: { lines: [{ period: 1, enabled: true }, { period: 1, enabled: true }] },
+            ema: { lines: [{ period: 1, enabled: true }, { period: 1, enabled: true }] },
+            bb: { period: 1 }, supertrend: { atrPeriod: 1, multiplier: 3 }, ichimoku: { tenkanPeriod: 1, kijunPeriod: 1, senkouPeriod: 1, displacement: 1 },
+            rsi: { period: 1 }, macd: { fastPeriod: 1, slowPeriod: 1, signalPeriod: 1 }, stoch: { kPeriod: 1, dPeriod: 1 },
+            atr: { period: 1 }, obv: { signalPeriod: 1 }, hma: { period: 1 }, tema: { period: 1 },
+            stochRsi: { rsiPeriod: 1, stochPeriod: 1, kSmoothing: 1, dSmoothing: 1 }, volume: { avgPeriod: 1 }
+        };
+        const { settings, warnings } = sanitizeIndicatorSettings(ones);
+        expect(warnings.filter((w) => /period|Period|Smoothing/.test(w))).toEqual([]);
+        expect([settings.hma.period, settings.rsi.period, settings.stoch.kPeriod, settings.stochRsi.rsiPeriod, settings.ichimoku.tenkanPeriod, settings.volume.avgPeriod, settings.macd.signalPeriod]).toEqual([1, 1, 1, 1, 1, 1, 1]);
+
+        const { FILTER_INDICATORS, evaluateIndicatorState } = await import('../src/accounts/indicatorEvaluator.js');
+        const candles = Array.from({ length: 60 }, (_, i) => bar(100 + Math.sin(i / 3) * 5, i));
+        for (const indicator of FILTER_INDICATORS) {
+            for (const direction of ['BULLISH', 'BEARISH']) {
+                expect(typeof evaluateIndicatorState({ indicator, candles, indicatorSettings: settings, direction })).toBe('boolean');
+            }
+        }
+        const conditions = ['SMA_CROSS_UP', 'EMA_CROSS_DOWN', 'SUPERTREND_BUY', 'RSI_OVERSOLD_CROSS_UP', 'MACD_CROSS_UP', 'HMA_CROSS_UP', 'TEMA_CROSS_DOWN',
+            'OBV_CROSS_UP', 'STOCHRSI_K_CROSS_UP', 'PSAR_SELL', 'BB_UPPER_BREAKOUT', 'VWAP_CROSS_UP', 'ICHIMOKU_CLOUD_BREAKOUT', 'STOCH_K_CROSS_DOWN'];
+        for (const condition of conditions) {
+            expect(typeof evaluateIndicatorCondition({ condition, candles, indicatorSettings: settings })).toBe('boolean');
+        }
+        expect(hmaValues(candles, 1)[59]).toBeCloseTo(candles[59].close, 9);
+        expect(temaValues(candles, 1)[59]).toBeCloseTo(candles[59].close, 9);
+        expect(rsiValues(candles, 1)[59]).toBeGreaterThanOrEqual(0);
+    });
+});
+
 describe('settings', () => {
     it('fills defaults for the new indicators and rejects bad values', () => {
         const { settings, warnings } = sanitizeIndicatorSettings({
-            hma: { period: 1 },
+            hma: { period: 0 },
             psar: { start: 0.02, increment: 0.02, maximum: 0.01 },
             stochRsi: { kSmoothing: 0, overbought: 85 }
         });

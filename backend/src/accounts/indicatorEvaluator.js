@@ -15,7 +15,7 @@ import {
 function clampPeriod(period, fallback = 14) {
     const value = Math.round(Number(period));
     if (!Number.isFinite(value)) return fallback;
-    return Math.min(400, Math.max(2, value));
+    return Math.min(400, Math.max(1, value));
 }
 
 function getSourceValue(candle, source = 'close') {

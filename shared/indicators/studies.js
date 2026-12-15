@@ -97,7 +97,7 @@ export function wmaOfValues(values, period) {
 
 /** Hull Moving Average: WMA(2 * WMA(n/2) - WMA(n), sqrt(n)). */
 export function hmaValues(candles, period = 9, source = 'close') {
-    const length = toLength(period, 9, 2);
+    const length = toLength(period, 9, 1);
     const src = candles.map((c) => sourceValue(c, source));
     const half = wmaOfValues(src, Math.max(1, Math.floor(length / 2)));
     const full = wmaOfValues(src, length);
@@ -107,7 +107,7 @@ export function hmaValues(candles, period = 9, source = 'close') {
 
 /** Triple EMA: 3*EMA1 - 3*EMA2 + EMA3 (less lag than a plain EMA). */
 export function temaValues(candles, period = 9, source = 'close') {
-    const length = toLength(period, 9, 2);
+    const length = toLength(period, 9, 1);
     const src = candles.map((c) => sourceValue(c, source));
     const e1 = emaOfValues(src, length);
     const e2 = emaOfValues(e1, length);
@@ -129,12 +129,12 @@ export function obvValues(candles, signalPeriod = 20) {
         }
         obv[i] = value;
     }
-    return { obv, signal: emaOfValues(obv, toLength(signalPeriod, 20, 2)) };
+    return { obv, signal: emaOfValues(obv, toLength(signalPeriod, 20, 1)) };
 }
 
 /** Wilder RSI on any source. */
 export function rsiValues(candles, period = 14, source = 'close') {
-    const length = toLength(period, 14, 2);
+    const length = toLength(period, 14, 1);
     const out = new Array(candles.length).fill(null);
     if (candles.length <= length) return out;
     const src = candles.map((c) => sourceValue(c, source));
@@ -166,7 +166,7 @@ export function stochRsiValues(candles, {
     source = 'close'
 } = {}) {
     const rsi = rsiValues(candles, rsiPeriod, source);
-    const window = toLength(stochPeriod, 14, 2);
+    const window = toLength(stochPeriod, 14, 1);
     const raw = new Array(candles.length).fill(null);
     for (let i = 0; i < rsi.length; i += 1) {
         if (i < window - 1) continue;
@@ -241,7 +241,7 @@ export function psarValues(candles, start = 0.02, increment = 0.02, maximum = 0.
 
 /** Bollinger Bands on close: SMA middle, population standard deviation (matches the chart). */
 export function bollingerValues(candles, period = 20, multiplier = 2) {
-    const length = toLength(period, 20, 2);
+    const length = toLength(period, 20, 1);
     const mult = toNumber(multiplier, 2);
     const upper = new Array(candles.length).fill(null);
     const middle = new Array(candles.length).fill(null);
@@ -287,7 +287,7 @@ export function vwapValues(candles) {
 }
 
 function midpointAt(candles, index, period) {
-    const length = toLength(period, 9, 2);
+    const length = toLength(period, 9, 1);
     if (index < length - 1) return null;
     let highest = -Infinity;
     let lowest = Infinity;
@@ -319,7 +319,7 @@ export function ichimokuValues(candles, tenkanPeriod = 9, kijunPeriod = 26, senk
 
 /** Stochastic oscillator: %K over kPeriod (flat range = 50), %D = SMA(%K, dPeriod). */
 export function stochasticValues(candles, kPeriod = 14, dPeriod = 3) {
-    const length = toLength(kPeriod, 14, 2);
+    const length = toLength(kPeriod, 14, 1);
     const k = new Array(candles.length).fill(null);
     for (let i = length - 1; i < candles.length; i += 1) {
         let highest = -Infinity;
@@ -331,12 +331,12 @@ export function stochasticValues(candles, kPeriod = 14, dPeriod = 3) {
         const range = highest - lowest;
         k[i] = range === 0 ? 50 : ((candles[i].close - lowest) / range) * 100;
     }
-    return { k, d: smaOfValues(k, toLength(dPeriod, 3, 2)) };
+    return { k, d: smaOfValues(k, toLength(dPeriod, 3, 1)) };
 }
 
 /** Wilder ATR. */
 export function atrValues(candles, period = 14) {
-    const length = toLength(period, 14, 2);
+    const length = toLength(period, 14, 1);
     const out = new Array(candles.length).fill(null);
     if (candles.length < length) return out;
     const trs = candles.map((candle, index) => {

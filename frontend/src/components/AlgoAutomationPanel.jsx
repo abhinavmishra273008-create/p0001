@@ -31,7 +31,9 @@ const DEFAULT_RULE = {
     entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
     exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' },
     // Every enabled filter must agree before the rule enters, e.g. Supertrend red -> no CE entry.
-    entryFilters: []
+    entryFilters: [],
+    // Renko / Line Break / Point & Figure settings (box size 0 = automatic)
+    chartParams: { renkoBoxSize: 0, lineBreakLines: 3, pnfBoxSize: 0, pnfReversal: 3 }
 };
 
 
@@ -86,6 +88,9 @@ const CHART_TYPE_OPTIONS = [
     { value: 'candle', label: 'Candle (Candlestick)' },
     { value: 'bar', label: 'OHLC Bars' },
     { value: 'heikin', label: 'Heikin Ashi' },
+    { value: 'renko', label: 'Renko' },
+    { value: 'linebreak', label: 'Line Break' },
+    { value: 'pnf', label: 'Point & Figure' },
     { value: 'line', label: 'Line' },
     { value: 'area', label: 'Area' },
     { value: 'baseline', label: 'Baseline' },
@@ -600,8 +605,14 @@ export function AlgoAutomationPanel({
         if (rule.entryTrigger?.mode === 'INDICATOR') keys.add(indicatorKeyForCondition(rule.entryTrigger.indicatorCondition));
         if (rule.exitTrigger?.mode === 'INDICATOR') keys.add(indicatorKeyForCondition(rule.exitTrigger.indicatorCondition));
         keys.delete(null);
-        return chartOverrideFromSettings([...keys], automationIndicatorSettings || {});
-    }, [activeFilterKeys, rule.entryTrigger, rule.exitTrigger, automationIndicatorSettings]);
+        const base = chartOverrideFromSettings([...keys], automationIndicatorSettings || {}) || { enabled: {}, params: {} };
+        // Renko / Line Break / P&F on the automation chart use this rule's own settings.
+        const cp = { ...DEFAULT_RULE.chartParams, ...(rule.chartParams || {}) };
+        return {
+            enabled: base.enabled,
+            params: { ...base.params, renkoBox: cp.renkoBoxSize, lbLines: cp.lineBreakLines, pnfBox: cp.pnfBoxSize, pnfReversal: cp.pnfReversal }
+        };
+    }, [activeFilterKeys, rule.entryTrigger, rule.exitTrigger, rule.chartParams, automationIndicatorSettings]);
 
     const ruleTrades = useMemo(() => {
         const all = Array.isArray(status.tradeLog) ? status.tradeLog : [];
@@ -1769,6 +1780,42 @@ export function AlgoAutomationPanel({
                             ))}
                         </select>
                     </label>
+                    {['renko', 'linebreak', 'pnf'].includes(rule.chartType) && (
+                        <div className="grid grid-cols-2 gap-2">
+                            {(rule.chartType === 'renko'
+                                ? [{ key: 'renkoBoxSize', label: 'Renko box size (0 = auto)', min: 0, step: 0.05 }]
+                                : rule.chartType === 'linebreak'
+                                    ? [{ key: 'lineBreakLines', label: 'Lines to break', min: 1, max: 10, step: 1 }]
+                                    : [
+                                        { key: 'pnfBoxSize', label: 'P&F box size (0 = auto)', min: 0, step: 0.05 },
+                                        { key: 'pnfReversal', label: 'Reversal (boxes)', min: 1, max: 10, step: 1 }
+                                    ]
+                            ).map((field) => (
+                                <label key={field.key} className="block text-[11px] text-slate-400">{field.label}
+                                    <input
+                                        type="number"
+                                        min={field.min}
+                                        max={field.max}
+                                        step={field.step}
+                                        value={rule.chartParams?.[field.key] ?? DEFAULT_RULE.chartParams[field.key]}
+                                        onChange={(event) => {
+                                            const next = Number(event.target.value);
+                                            if (event.target.value === '' || !Number.isFinite(next) || next < field.min) return;
+                                            updateRuleField((current) => ({
+                                                ...current,
+                                                chartParams: { ...DEFAULT_RULE.chartParams, ...(current.chartParams || {}), [field.key]: next }
+                                            }));
+                                        }}
+                                        className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                                    />
+                                </label>
+                            ))}
+                            <p className="col-span-2 text-[10px] leading-snug text-slate-500">
+                                A green {rule.chartType === 'renko' ? 'brick' : rule.chartType === 'linebreak' ? 'line' : 'X column'} counts as a green candle and a red one as a red candle.
+                                Bars only form when price moves enough, so entries and exits follow price, not the clock.
+                            </p>
+                        </div>
+                    )}
                     <label className="block text-[11px] text-slate-400">Entry Candle Rule
                         <select value={rule.entryTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             <option value="CANDLE_GREEN_TICK">Live Forming Green Candle (Tick)</option>

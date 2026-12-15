@@ -4,6 +4,7 @@ import path from 'node:path';
 import { env } from '../config.js';
 import { EventEmitter } from 'node:events';
 import { evaluateIndicatorCondition, evaluateIndicatorState } from './indicatorEvaluator.js';
+import { priceChartBars } from '../../../shared/indicators/chartTypes.js';
 import {
     resolveOptionContract,
     resolveOptionContractByDelta,
@@ -534,10 +535,14 @@ export class CentralSignalManager extends EventEmitter {
             if (tradeInst && tradeInst.symbol !== signalInst?.symbol) instruments.push(tradeInst);
         }
 
-        const needsHistory = this.usesCandles(rule);
+        // Entry filters and brick charts (Renko / Line Break / P&F) need past candles even when
+        // the rule itself enters at the start time, or the first checks would have no values.
+        const hasFilters = (Array.isArray(rule.entryFilters) ? rule.entryFilters : []).some((f) => f?.indicator && f.enabled !== false);
+        const needsHistory = this.usesCandles(rule) || hasFilters;
         const needsMultiBarHistory = rule.entryTrigger?.mode === 'INDICATOR'
             || rule.exitTrigger?.mode === 'INDICATOR'
-            || rule.chartType === 'heikin';
+            || hasFilters
+            || ['heikin', 'renko', 'linebreak', 'pnf'].includes(rule.chartType);
         const seen = new Set();
         for (const instrument of instruments) {
             if (!instrument?.symbol || seen.has(instrument.symbol)) continue;
@@ -893,6 +898,17 @@ export class CentralSignalManager extends EventEmitter {
         const symbol = symbolOverride || signalInst?.symbol || rule.tradingsymbol || candle?.symbol;
         const rawSeries = this.buildIndicatorSeries(symbol, rule.timeframe, candle);
         const chartType = String(rule.chartType || 'candle').toLowerCase();
+        // Renko / Line Break / Point & Figure: the rule reads bricks, lines or columns
+        // (green = up, red = down) built from the same candles the chart uses.
+        const priceBars = rawSeries.length > 0 ? priceChartBars(rawSeries, chartType, rule.chartParams) : null;
+        if (priceBars) {
+            return {
+                chartType,
+                series: priceBars,
+                activeBar: priceBars[priceBars.length - 1] || null,
+                prevBar: priceBars.length >= 2 ? priceBars[priceBars.length - 2] : null
+            };
+        }
         if (chartType === 'heikin' && rawSeries.length > 0) {
             const haSeries = this.toHeikinAshiSeries(rawSeries);
             return {
@@ -950,6 +966,8 @@ export class CentralSignalManager extends EventEmitter {
     }
 
     isBullishBar(chartType, activeBar, prevBar, buffer) {
+        // No bar yet (e.g. price has not moved one Renko box): nothing to act on.
+        if (!activeBar) return false;
         const close = Number(activeBar.close);
         const isLineCurve = ['line', 'area', 'baseline', 'histogram', 'mountain', 'step'].includes(chartType);
         const ref = isLineCurve && prevBar ? Number(prevBar.close) : Number(activeBar.open);
@@ -957,6 +975,7 @@ export class CentralSignalManager extends EventEmitter {
     }
 
     isBearishBar(chartType, activeBar, prevBar, buffer) {
+        if (!activeBar) return false;
         const close = Number(activeBar.close);
         const isLineCurve = ['line', 'area', 'baseline', 'histogram', 'mountain', 'step'].includes(chartType);
         const ref = isLineCurve && prevBar ? Number(prevBar.close) : Number(activeBar.open);

@@ -489,7 +489,7 @@ export function ichimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouPeri
 function clampPeriod(period) {
     const value = Math.round(Number(period));
     if (!Number.isFinite(value)) return 14;
-    return Math.min(400, Math.max(2, value));
+    return Math.min(400, Math.max(1, value));
 }
 
 function emaArray(candles, period) {

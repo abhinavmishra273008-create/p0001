@@ -24,6 +24,7 @@ import {
     volumeBars,
     vwap
 } from '../lib/indicators';
+import { autoBoxSize, PRICE_CHART_TYPES, priceChartBars } from '../../../shared/indicators/chartTypes.js';
 
 const INTERVALS = [
     { label: '1m', value: 'ONE_MINUTE' },
@@ -41,6 +42,9 @@ const CHART_TYPES = [
     { id: 'candle', label: 'Candle' },
     { id: 'bar', label: 'OHLC' },
     { id: 'heikin', label: 'Heikin' },
+    { id: 'renko', label: 'Renko' },
+    { id: 'linebreak', label: 'Line Break' },
+    { id: 'pnf', label: 'Point & Figure' },
     { id: 'line', label: 'Line' },
     { id: 'area', label: 'Area' },
     { id: 'baseline', label: 'Baseline' },
@@ -122,32 +126,37 @@ const DEFAULT_PARAMS = {
     ichTenkan: 9,
     ichKijun: 26,
     ichSenkou: 52,
-    ichDisplacement: 26
+    ichDisplacement: 26,
+    // Renko / Line Break / Point & Figure (box size 0 = automatic)
+    renkoBox: 0,
+    lbLines: 3,
+    pnfBox: 0,
+    pnfReversal: 3
 };
 
 const INDICATOR_PARAM_FIELDS = {
-    sma: [{ key: 'sma', label: 'SMA Period', min: 2 }],
-    ema: [{ key: 'ema', label: 'EMA Period', min: 2 }],
-    bb: [{ key: 'bbPeriod', label: 'Period', min: 2 }, { key: 'bbMult', label: 'Standard Deviation', min: 0.1, step: 0.1 }],
-    rsi: [{ key: 'rsi', label: 'RSI Period', min: 2 }, { key: 'rsiOverbought', label: 'Overbought', min: 50 }, { key: 'rsiOversold', label: 'Oversold', min: 1 }],
-    macd: [{ key: 'macdFast', label: 'Fast Period', min: 2 }, { key: 'macdSlow', label: 'Slow Period', min: 3 }, { key: 'macdSignal', label: 'Signal Period', min: 2 }],
+    sma: [{ key: 'sma', label: 'SMA Period', min: 1 }],
+    ema: [{ key: 'ema', label: 'EMA Period', min: 1 }],
+    bb: [{ key: 'bbPeriod', label: 'Period', min: 1 }, { key: 'bbMult', label: 'Standard Deviation', min: 0.1, step: 0.1 }],
+    rsi: [{ key: 'rsi', label: 'RSI Period', min: 1 }, { key: 'rsiOverbought', label: 'Overbought', min: 50 }, { key: 'rsiOversold', label: 'Oversold', min: 1 }],
+    macd: [{ key: 'macdFast', label: 'Fast Period', min: 1 }, { key: 'macdSlow', label: 'Slow Period', min: 1 }, { key: 'macdSignal', label: 'Signal Period', min: 1 }],
     stoch: [
-        { key: 'stochK', label: 'K Period', min: 2 },
-        { key: 'stochD', label: 'D Period', min: 2 },
+        { key: 'stochK', label: 'K Period', min: 1 },
+        { key: 'stochD', label: 'D Period', min: 1 },
         { key: 'stochOverbought', label: 'Overbought', min: 50 },
         { key: 'stochOversold', label: 'Oversold', min: 1 }
     ],
     ichimoku: [
-        { key: 'ichTenkan', label: 'Conversion (Tenkan)', min: 2 },
-        { key: 'ichKijun', label: 'Base (Kijun)', min: 2 },
-        { key: 'ichSenkou', label: 'Leading Span B', min: 2 },
+        { key: 'ichTenkan', label: 'Conversion (Tenkan)', min: 1 },
+        { key: 'ichKijun', label: 'Base (Kijun)', min: 1 },
+        { key: 'ichSenkou', label: 'Leading Span B', min: 1 },
         { key: 'ichDisplacement', label: 'Displacement', min: 1 }
     ],
-    atr: [{ key: 'atr', label: 'ATR Period', min: 2 }],
-    supertrend: [{ key: 'stPeriod', label: 'ATR Period', min: 2 }, { key: 'stMult', label: 'Multiplier', min: 0.1, step: 0.1 }],
-    obv: [{ key: 'obvSignal', label: 'Signal EMA Period', min: 2 }],
-    hma: [{ key: 'hma', label: 'Length', min: 2 }],
-    tema: [{ key: 'tema', label: 'Length', min: 2 }],
+    atr: [{ key: 'atr', label: 'ATR Period', min: 1 }],
+    supertrend: [{ key: 'stPeriod', label: 'ATR Period', min: 1 }, { key: 'stMult', label: 'Multiplier', min: 0.1, step: 0.1 }],
+    obv: [{ key: 'obvSignal', label: 'Signal EMA Period', min: 1 }],
+    hma: [{ key: 'hma', label: 'Length', min: 1 }],
+    tema: [{ key: 'tema', label: 'Length', min: 1 }],
     psar: [
         { key: 'psarStart', label: 'Start', min: 0.001, step: 0.001 },
         { key: 'psarIncrement', label: 'Increment', min: 0.001, step: 0.001 },
@@ -156,8 +165,8 @@ const INDICATOR_PARAM_FIELDS = {
     stochRsi: [
         { key: 'srsiK', label: 'K Smoothing', min: 1 },
         { key: 'srsiD', label: 'D Smoothing', min: 1 },
-        { key: 'srsiRsi', label: 'RSI Length', min: 2 },
-        { key: 'srsiStoch', label: 'Stochastic Length', min: 2 },
+        { key: 'srsiRsi', label: 'RSI Length', min: 1 },
+        { key: 'srsiStoch', label: 'Stochastic Length', min: 1 },
         { key: 'srsiOverbought', label: 'Overbought', min: 50 },
         { key: 'srsiOversold', label: 'Oversold', min: 1 }
     ]
@@ -261,10 +270,22 @@ function CandleChartView({
         [candles, liveCandle, interval]
     );
     const volumeAvailable = useMemo(() => hasVolume(data), [data]);
+    const isPriceChart = PRICE_CHART_TYPES.includes(chartType);
+    // The bars actually drawn: Heikin Ashi, Renko bricks, Line Break lines, P&F columns or the candles.
+    const display = useMemo(() => {
+        if (chartType === 'heikin') return heikinAshi(data);
+        return priceChartBars(data, chartType, {
+            renkoBoxSize: params.renkoBox,
+            lineBreakLines: params.lbLines,
+            pnfBoxSize: params.pnfBox,
+            pnfReversal: params.pnfReversal
+        }) || data;
+    }, [data, chartType, params.renkoBox, params.lbLines, params.pnfBox, params.pnfReversal]);
 
     // On a Heikin Ashi chart the indicators read Heikin Ashi candles, exactly like the automation.
     const studies = useMemo(() => {
-        const src = chartType === 'heikin' ? heikinAshi(data) : data;
+        // Indicators read the bars on screen (Heikin Ashi, Renko, ...), exactly like the automation.
+        const src = display;
         return ({
         sma: enabled.sma ? sma(src, params.sma) : [],
         ema: enabled.ema ? ema(src, params.ema) : [],
@@ -284,9 +305,9 @@ function CandleChartView({
         stochRsi: enabled.stochRsi
             ? stochRsi(src, { rsiPeriod: params.srsiRsi, stochPeriod: params.srsiStoch, kSmoothing: params.srsiK, dSmoothing: params.srsiD })
             : null,
-        volume: enabled.volume ? volumeBars(data) : []
+        volume: enabled.volume ? volumeBars(isPriceChart ? src : data) : []
         });
-    }, [data, enabled, params, volumeAvailable, chartType]);
+    }, [data, display, isPriceChart, enabled, params, volumeAvailable, chartType]);
 
     useEffect(() => {
         // Only the user's own choices are remembered, never an automation override.
@@ -377,8 +398,7 @@ function CandleChartView({
         if (!chart || !chartReady) return;
 
         const bag = bagRef.current;
-        const kind = chartType === 'heikin' || chartType === 'candle' ? 'candle' : chartType;
-        const display = chartType === 'heikin' ? heikinAshi(data) : data;
+        const kind = chartType === 'heikin' || chartType === 'candle' || isPriceChart ? 'candle' : chartType;
         const pricePoints = kind === 'candle' || kind === 'bar'
             ? display.map((item) => ({
                 time: item.time,
@@ -395,13 +415,14 @@ function CandleChartView({
             bag.priceKind = kind;
         }
         const structureKey = `${symbol}|${interval}|${chartType}|${data[0]?.time || 0}|${studyKey(enabled, params)}`;
-        const lastTime = data[data.length - 1]?.time || 0;
+        // Patch only the last bar when at most one bar was added (Renko can add several at once).
+        const lastTime = display[display.length - 1]?.time || 0;
         const canLivePatch = syncRef.current.key === structureKey
             && bag.priceKind === kind
-            && data.length > 0
+            && display.length > 0
             && syncRef.current.length > 0
-            && data.length >= syncRef.current.length
-            && data.length - syncRef.current.length <= 1
+            && display.length >= syncRef.current.length
+            && display.length - syncRef.current.length <= 1
             && lastTime >= syncRef.current.lastTime;
         if (kind === 'baseline' && data[0] && !canLivePatch) {
             bag.price.applyOptions({ baseValue: { type: 'price', price: data[0].close } });
@@ -581,14 +602,15 @@ function CandleChartView({
             layoutRef.current = layoutKey;
         }
 
-        syncRef.current = { key: structureKey, length: data.length, lastTime };
-        const fitKey = `${symbol}|${interval}|${data[0]?.time || 0}`;
-        if (data.length && fitKeyRef.current !== fitKey) {
+        syncRef.current = { key: structureKey, length: display.length, lastTime };
+        // Re-zoom on a new symbol / timeframe, or when switching to or from a brick chart (bar count changes).
+        const fitKey = `${symbol}|${interval}|${isPriceChart ? chartType : 'time'}|${data[0]?.time || 0}`;
+        if (display.length && fitKeyRef.current !== fitKey) {
             chart.timeScale().applyOptions({ tickMarkFormatter: tickFormatterFor(interval) });
-            showLatestBars(chart, data.length, interval);
+            showLatestBars(chart, display.length, interval);
             fitKeyRef.current = fitKey;
         }
-    }, [chartReady, chartType, data, enabled, studies, symbol, interval, indicatorStyles]);
+    }, [chartReady, chartType, data, display, isPriceChart, enabled, studies, symbol, interval, indicatorStyles]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
         if (chartTypeOverride && CHART_TYPES.some((item) => item.id === chartTypeOverride)) {
@@ -599,24 +621,24 @@ function CandleChartView({
     // Trade markers (Initial entry / Final exit arrows). Snapped onto actual bar timestamps
     // and re-applied whenever the price series or bar range updates.
     const markersKey = JSON.stringify(markers || []);
-    const firstBarTime = data[0]?.time || 0;
-    const lastBarTime = data[data.length - 1]?.time || 0;
+    const firstBarTime = display[0]?.time || 0;
+    const lastBarTime = display[display.length - 1]?.time || 0;
     useEffect(() => {
         const series = bagRef.current.price;
         if (!series || typeof series.setMarkers !== 'function') return;
         const snapTime = (rawTime) => {
-            if (!data.length) return rawTime;
-            if (rawTime <= data[0].time) return data[0].time;
-            if (rawTime >= data[data.length - 1].time) return data[data.length - 1].time;
+            if (!display.length) return rawTime;
+            if (rawTime <= display[0].time) return display[0].time;
+            if (rawTime >= display[display.length - 1].time) return display[display.length - 1].time;
             let lo = 0;
-            let hi = data.length - 1;
+            let hi = display.length - 1;
             while (lo <= hi) {
                 const mid = (lo + hi) >> 1;
-                if (data[mid].time === rawTime) return data[mid].time;
-                if (data[mid].time < rawTime) lo = mid + 1;
+                if (display[mid].time === rawTime) return display[mid].time;
+                if (display[mid].time < rawTime) lo = mid + 1;
                 else hi = mid - 1;
             }
-            return data[Math.max(0, hi)].time;
+            return display[Math.max(0, hi)].time;
         };
         const list = (markers || [])
             .filter((m) => Number.isFinite(m?.time))
@@ -631,7 +653,7 @@ function CandleChartView({
         } catch (error) {
             console.error('Chart markers update failed', error);
         }
-    }, [markersKey, chartReady, chartType, firstBarTime, lastBarTime, data.length, symbol, interval]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [markersKey, chartReady, chartType, firstBarTime, lastBarTime, display.length, symbol, interval]); // eslint-disable-line react-hooks/exhaustive-deps
 
     // Horizontal price lines (e.g. Initial entry, Final exit, SL, CTC, Profit Lock).
     const priceLinesKey = JSON.stringify(priceLines || []);
@@ -709,7 +731,7 @@ function CandleChartView({
     const chartNotice = notice || '';
     // Loading / timeframe switch / broker retry: something is still on its way.
     const isLoadingNotice = /^(loading|updating)|retrying|fetching|refreshing/i.test(chartNotice);
-    const latestBar = data[data.length - 1] || null;
+    const latestBar = display[display.length - 1] || null;
     const activeReadoutText = hover
         ? formatHover(hover, chartType)
         : (latestBar ? formatHover({ time: latestBar.time, bar: latestBar }, chartType) : '');
@@ -731,7 +753,7 @@ function CandleChartView({
 
     const handleFitChart = () => {
         const chart = chartRef.current;
-        if (chart && data.length > 0) showLatestBars(chart, data.length, interval);
+        if (chart && display.length > 0) showLatestBars(chart, display.length, interval);
     };
 
     return (
@@ -783,6 +805,39 @@ function CandleChartView({
                         </button>
                     ))}
                 </div>
+                {isPriceChart && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                        {(chartType === 'renko'
+                            ? [{ key: 'renkoBox', label: 'Box size', step: 0.05, min: 0, auto: true }]
+                            : chartType === 'linebreak'
+                                ? [{ key: 'lbLines', label: 'Lines', step: 1, min: 1, max: 10 }]
+                                : [{ key: 'pnfBox', label: 'Box size', step: 0.05, min: 0, auto: true }, { key: 'pnfReversal', label: 'Reversal (boxes)', step: 1, min: 1, max: 10 }]
+                        ).map((field) => {
+                            const locked = indicatorOverride?.params && field.key in indicatorOverride.params;
+                            return (
+                                <label key={field.key} className="flex items-center gap-1" title={locked ? 'Set in the automation rule' : undefined}>
+                                    {field.label}
+                                    <input
+                                        type="number"
+                                        min={field.min}
+                                        max={field.max}
+                                        step={field.step}
+                                        value={params[field.key]}
+                                        disabled={locked}
+                                        onChange={(event) => {
+                                            const next = Number(event.target.value);
+                                            if (event.target.value !== '' && Number.isFinite(next) && next >= field.min) setParams((current) => ({ ...current, [field.key]: next }));
+                                        }}
+                                        className="w-20 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right text-slate-100 disabled:opacity-60"
+                                    />
+                                    {field.auto && Number(params[field.key]) === 0 && data.length > 0 && (
+                                        <span className="text-slate-500">auto ≈ {autoBoxSize(data)}</span>
+                                    )}
+                                </label>
+                            );
+                        })}
+                    </div>
+                )}
                 <div className="flex flex-wrap items-center gap-1">
                     <button
                         type="button"
@@ -1107,7 +1162,7 @@ function formatHover(hover, chartType) {
     });
     const bar = hover.bar;
     if (Number.isFinite(bar.open)) {
-        const tag = chartType === 'heikin' ? 'HA' : 'OHLC';
+        const tag = { heikin: 'HA', renko: 'Renko', linebreak: 'Line Break', pnf: 'P&F' }[chartType] || 'OHLC';
         return `${when}  ${tag} ${fmt(bar.open)} / ${fmt(bar.high)} / ${fmt(bar.low)} / ${fmt(bar.close)}`;
     }
     return `${when}  ${fmt(bar.value ?? bar.close)}`;

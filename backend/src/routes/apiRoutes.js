@@ -958,7 +958,13 @@ export async function registerApiRoutes(app, deps) {
             maxEntriesPerDay: z.number().int().min(0).optional(),
             reentryDelaySec: z.number().int().min(0).max(3600).optional(),
             signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
-            chartType: z.enum(['candle', 'bar', 'heikin', 'line', 'area', 'baseline', 'histogram', 'mountain', 'step']).optional(),
+            chartType: z.enum(['candle', 'bar', 'heikin', 'renko', 'linebreak', 'pnf', 'line', 'area', 'baseline', 'histogram', 'mountain', 'step']).optional(),
+            chartParams: z.object({
+                renkoBoxSize: z.number().optional(),
+                lineBreakLines: z.number().optional(),
+                pnfBoxSize: z.number().optional(),
+                pnfReversal: z.number().optional()
+            }).optional(),
             symboltoken: z.string().optional(), exchange: z.string().optional(), tradingsymbol: z.string().optional(),
             timeframe: z.enum(['ONE_MINUTE', 'TWO_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'THIRTY_MINUTE', 'ONE_HOUR']).optional(),
             strikeSelection: z.object({

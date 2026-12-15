@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { FILTER_INDICATORS } from './indicatorEvaluator.js';
+import { sanitizeChartParams } from '../../../shared/indicators/chartTypes.js';
 
 // v4: candle entry/exit modes are back. `timeframe` is fixed to ONE_MINUTE so it
 // never changes how a rule trades; the chart has its own view switch. IMMEDIATE entry (buy at start time)
@@ -53,6 +54,9 @@ const ALLOWED_CHART_TYPES = [
     'candle',
     'bar',
     'heikin',
+    'renko',
+    'linebreak',
+    'pnf',
     'line',
     'area',
     'baseline',
@@ -91,6 +95,8 @@ export class AlgoRuleStore {
         normalized.chartType = ALLOWED_CHART_TYPES.includes(String(normalized.chartType || '').toLowerCase())
             ? String(normalized.chartType).toLowerCase()
             : 'candle';
+        // Box size / line count / reversal for the Renko, Line Break and Point & Figure chart types.
+        normalized.chartParams = sanitizeChartParams(rule.chartParams || {});
         normalized.accountId = normalized.accountId ? String(normalized.accountId).trim() : null;
         normalized.symboltoken = String(normalized.symboltoken || '').trim();
         normalized.exchange = String(normalized.exchange || 'NSE').toUpperCase();
