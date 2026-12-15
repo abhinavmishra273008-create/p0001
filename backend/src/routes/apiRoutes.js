@@ -979,8 +979,8 @@ export async function registerApiRoutes(app, deps) {
             }).optional(),
             schedule: z.object({ startTime: z.string().optional(), noNewEntryAfter: z.string().optional(), squareOffTime: z.string().optional() }).optional(),
             // Unknown modes fall back to the default candle modes in the rule store.
-            entryTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional(),
-            exitTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), indicatorCondition: z.string().optional() }).optional(),
+            entryTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
+            exitTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
             entryFilters: z.array(z.object({ indicator: z.string(), enabled: z.boolean().optional() })).max(20).optional()
         }).parse(request.body);
         try {

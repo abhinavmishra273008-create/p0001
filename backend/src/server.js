@@ -583,11 +583,13 @@ async function bootstrap() {
         logInfo('Live trading is disabled. Paper mode only until ENABLE_TRADING=true.');
     }
     await candleAggregator.init();
+    // Close candles on the clock so candle-close rules fire at the exact close.
+    candleAggregator.startCloseClock();
     await riskManagementService.init();
     await signalManager.init();
     // Move every enabled rule (both CE and PE legs) through start / no-entry /
     // square-off times on the clock, even before a leg's first candle.
-    signalManager.startScheduleClock(5_000);
+    signalManager.startScheduleClock(1_000);
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
@@ -829,6 +831,7 @@ async function bootstrap() {
         accountManager.stopPolling();
         clearInterval(reconciliationTimer);
         signalManager.stopScheduleClock();
+        candleAggregator.stopCloseClock();
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();

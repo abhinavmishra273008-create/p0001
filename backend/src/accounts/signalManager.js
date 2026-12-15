@@ -18,8 +18,28 @@ const POSITION_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING']);
 // States a risk halt replaces: the ones that could still lead to a new entry.
 const LOCKABLE_STATES = new Set(['WAITING_FOR_START_TIME', 'SCANNING_GREEN_ENTRY', 'NO_NEW_ENTRIES']);
 
-const CANDLE_ENTRY_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'INDICATOR']);
-const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'INDICATOR']);
+const CANDLE_ENTRY_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_CLOSE', 'INDICATOR']);
+const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_CLOSE', 'INDICATOR']);
+// Modes that act only once the candle has closed (a wick can still form while it is live).
+const CLOSE_ENTRY_MODES = new Set(['CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_CLOSE']);
+const CLOSE_EXIT_MODES = new Set(['CANDLE_RED_CLOSE', 'NOWICK_RED_CLOSE']);
+
+// Bullish <-> bearish twin of every indicator condition, used to mirror a rule for the PE side.
+const CONDITION_PAIRS = [
+    ['SMA_CROSS_UP', 'SMA_CROSS_DOWN'], ['EMA_CROSS_UP', 'EMA_CROSS_DOWN'], ['SUPERTREND_BUY', 'SUPERTREND_SELL'],
+    ['RSI_OVERSOLD_CROSS_UP', 'RSI_OVERBOUGHT_CROSS_DOWN'], ['MACD_CROSS_UP', 'MACD_CROSS_DOWN'],
+    ['HMA_CROSS_UP', 'HMA_CROSS_DOWN'], ['TEMA_CROSS_UP', 'TEMA_CROSS_DOWN'], ['OBV_CROSS_UP', 'OBV_CROSS_DOWN'],
+    ['STOCHRSI_K_CROSS_UP', 'STOCHRSI_K_CROSS_DOWN'], ['STOCHRSI_OVERSOLD_CROSS_UP', 'STOCHRSI_OVERBOUGHT_CROSS_DOWN'],
+    ['PSAR_BUY', 'PSAR_SELL'], ['BB_LOWER_CROSS_UP', 'BB_UPPER_CROSS_DOWN'], ['BB_MIDDLE_CROSS_UP', 'BB_MIDDLE_CROSS_DOWN'],
+    ['BB_UPPER_BREAKOUT', 'BB_LOWER_BREAKDOWN'], ['VWAP_CROSS_UP', 'VWAP_CROSS_DOWN'],
+    ['ICHIMOKU_TK_CROSS_UP', 'ICHIMOKU_TK_CROSS_DOWN'], ['ICHIMOKU_CLOUD_BREAKOUT', 'ICHIMOKU_CLOUD_BREAKDOWN'],
+    ['STOCH_K_CROSS_UP', 'STOCH_K_CROSS_DOWN'], ['STOCH_OVERSOLD_CROSS_UP', 'STOCH_OVERBOUGHT_CROSS_DOWN']
+];
+const CONDITION_MIRROR = new Map(CONDITION_PAIRS.flatMap(([up, down]) => [[up, down], [down, up]]));
+export function mirrorIndicatorCondition(condition) {
+    const key = String(condition || '').toUpperCase();
+    return CONDITION_MIRROR.get(key) || key;
+}
 // Rules that ignore candles still need one event stream to react to price
 // changes; the one-minute stream fires on every price change.
 const TICK_CARRIER_INTERVAL = 'ONE_MINUTE';
@@ -62,6 +82,8 @@ export class CentralSignalManager extends EventEmitter {
         this.executions = new Map();
         this.ruleStates = new Map();
         this.inFlightRules = new Set();
+        // Candle-close checks that arrived while that leg had an order in flight; run on release.
+        this.deferredCloseChecks = new Map();
         this.lastExitedCandleTime = new Map();
         this.lastFilterBlock = new Map();
         this.lastExitAt = new Map();
@@ -669,7 +691,8 @@ export class CentralSignalManager extends EventEmitter {
 
     async deleteRule(id) {
         if (this.ruleStore) await this.ruleStore.deleteRule(id);
-        for (const key of [id, `${id}:CE`, `${id}:PE`]) {
+        for (const key of [id, `${id}:CE`, `${id}:PE`, `${id}:SPOT`]) {
+            this.deferredCloseChecks.delete(key);
             this.ruleStates.delete(key);
             this.activeEntries.delete(key);
             this.lastExitedCandleTime.delete(key);
@@ -926,13 +949,13 @@ export class CentralSignalManager extends EventEmitter {
         };
     }
 
-    evaluateIndicator(rule, candle, mode, isClose = true, symbolOverride = null) {
+    evaluateIndicator(rule, candle, mode, isClose = true, symbolOverride = null, conditionOverride = undefined) {
         const indicator = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
         if (!indicator.useLiveCandle && !isClose) return false;
         const trigger = mode === 'ENTRY' ? rule.entryTrigger : rule.exitTrigger;
         const { series } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
         return evaluateIndicatorCondition({
-            condition: trigger?.indicatorCondition,
+            condition: conditionOverride ?? trigger?.indicatorCondition,
             candles: series,
             indicatorSettings: indicator,
             mode
@@ -982,58 +1005,89 @@ export class CentralSignalManager extends EventEmitter {
         return buffer > 0 ? close <= ref - buffer : close < ref;
     }
 
+    /** Lower wick (body bottom - low) is within the tolerance: e.g. a green candle with open = low. */
+    hasNoLowerWick(bar, tolerance = 0) {
+        if (!bar) return false;
+        const bodyLow = Math.min(Number(bar.open), Number(bar.close));
+        const low = Number.isFinite(Number(bar.low)) ? Number(bar.low) : bodyLow;
+        return bodyLow - low <= Math.max(0, Number(tolerance) || 0) + 1e-9;
+    }
+
+    /** Upper wick (high - body top) is within the tolerance: e.g. a red candle with open = high. */
+    hasNoUpperWick(bar, tolerance = 0) {
+        if (!bar) return false;
+        const bodyHigh = Math.max(Number(bar.open), Number(bar.close));
+        const high = Number.isFinite(Number(bar.high)) ? Number(bar.high) : bodyHigh;
+        return high - bodyHigh <= Math.max(0, Number(tolerance) || 0) + 1e-9;
+    }
+
     isValidCandle(candle) {
         return Boolean(candle) && Number.isFinite(Number(candle.open)) && Number.isFinite(Number(candle.close));
     }
 
-    evaluateEntry(rule, candle, tickMode, legKey = rule.id, symbolOverride = null) {
-        const trigger = rule.entryTrigger || {};
-        if (this.isImmediateEntry(rule)) return true;
-        if (!this.isValidCandle(candle)) return false;
-        if (candle.time != null && this.lastExitedCandleTime.get(legKey) === candle.time) {
-            return false;
-        }
+    /**
+     * A candle trigger fires on a bar of the given direction: BULLISH = green (no-wick: open = low),
+     * BEARISH = red (no-wick: open = high). Close modes act only on the closed bar, the rest on ticks.
+     */
+    candleTriggerFires(rule, trigger, closeModes, noWickMode, candle, tickMode, symbolOverride, direction) {
+        if (closeModes.has(trigger.mode) !== !tickMode) return false;
         const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
-        if (trigger.mode === 'INDICATOR') {
-            return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode, symbolOverride);
-        }
-        if (trigger.mode === 'CANDLE_GREEN_CLOSE' && tickMode) return false;
-        if (trigger.mode !== 'CANDLE_GREEN_CLOSE' && !tickMode) return false;
         const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
-        return this.isBullishBar(chartType, activeBar, prevBar, buffer);
-    }
-
-    evaluateExit(rule, candle, tickMode, symbolOverride = null) {
-        if (!this.usesCandleExit(rule)) return false;
-        if (!this.isValidCandle(candle)) return false;
-        const trigger = rule.exitTrigger || {};
-        const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
-        if (trigger.mode === 'INDICATOR') {
-            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride);
+        const bullish = direction !== 'BEARISH';
+        if (!(bullish ? this.isBullishBar(chartType, activeBar, prevBar, buffer) : this.isBearishBar(chartType, activeBar, prevBar, buffer))) return false;
+        if (trigger.mode === noWickMode) {
+            return bullish ? this.hasNoLowerWick(activeBar, trigger.wickTolerancePoints) : this.hasNoUpperWick(activeBar, trigger.wickTolerancePoints);
         }
-        if (trigger.mode === 'CANDLE_RED_CLOSE' && tickMode) return false;
-        if (trigger.mode !== 'CANDLE_RED_CLOSE' && !tickMode) return false;
-        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
-        return this.isBearishBar(chartType, activeBar, prevBar, buffer);
+        return true;
     }
 
     /**
-     * Bearish signal for the Spot CE/PE flip. With a candle exit it is the exit
-     * rule; with a risk-only exit it mirrors the entry rule so PE entries still
-     * fire on a red spot bar.
+     * Entry signal. direction BULLISH is the rule as written (CE / stock buy on a green bar);
+     * BEARISH is its mirror for a PE bought on spot candles (red bar, open = high, cross down...).
      */
-    evaluateBearishSignal(rule, candle, tickMode, symbolOverride = null) {
-        if (this.usesCandleExit(rule)) return this.evaluateExit(rule, candle, tickMode, symbolOverride);
-        if (!this.isValidCandle(candle)) return false;
+    evaluateEntry(rule, candle, tickMode, legKey = rule.id, symbolOverride = null, direction = 'BULLISH') {
         const trigger = rule.entryTrigger || {};
-        if (trigger.mode === 'INDICATOR') {
-            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride);
+        if (this.isImmediateEntry(rule)) return true;
+        if (!this.isValidCandle(candle)) return false;
+        if (candle.time != null && this.lastExitedCandleTime.get(legKey ?? rule.id) === candle.time) {
+            return false;
         }
-        if (trigger.mode === 'CANDLE_GREEN_CLOSE' && tickMode) return false;
-        if (trigger.mode !== 'CANDLE_GREEN_CLOSE' && !tickMode) return false;
-        const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
-        const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
-        return this.isBearishBar(chartType, activeBar, prevBar, buffer);
+        if (trigger.mode === 'INDICATOR') {
+            const condition = direction === 'BEARISH'
+                ? mirrorIndicatorCondition(trigger.indicatorCondition || 'SMA_CROSS_UP')
+                : trigger.indicatorCondition;
+            return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode, symbolOverride, condition);
+        }
+        return this.candleTriggerFires(rule, trigger, CLOSE_ENTRY_MODES, 'NOWICK_GREEN_CLOSE', candle, tickMode, symbolOverride, direction);
+    }
+
+    /**
+     * Exit signal for a position taken in `positionDirection`: a BULLISH position (CE / stock)
+     * exits on the rule as written (red bar...), a BEARISH one (PE on spot) on its mirror.
+     */
+    evaluateExit(rule, candle, tickMode, symbolOverride = null, positionDirection = 'BULLISH') {
+        if (!this.usesCandleExit(rule)) return false;
+        if (!this.isValidCandle(candle)) return false;
+        const trigger = rule.exitTrigger || {};
+        if (trigger.mode === 'INDICATOR') {
+            const condition = positionDirection === 'BEARISH'
+                ? mirrorIndicatorCondition(trigger.indicatorCondition || 'SMA_CROSS_DOWN')
+                : trigger.indicatorCondition;
+            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride, condition);
+        }
+        const barDirection = positionDirection === 'BEARISH' ? 'BULLISH' : 'BEARISH';
+        return this.candleTriggerFires(rule, trigger, CLOSE_EXIT_MODES, 'NOWICK_RED_CLOSE', candle, tickMode, symbolOverride, barDirection);
+    }
+
+    /** PE entry signal on spot candles: the entry rule mirrored. */
+    evaluateBearishSignal(rule, candle, tickMode, symbolOverride = null) {
+        return this.evaluateEntry(rule, candle, tickMode, rule.id, symbolOverride, 'BEARISH');
+    }
+
+    /** Direction a leg trades the signal candles in: a PE read from spot candles is bearish. */
+    legDirection(rule, optionType) {
+        const spotSource = rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT';
+        return spotSource && String(optionType || '').toUpperCase() === 'PE' ? 'BEARISH' : 'BULLISH';
     }
 
     // ---------------------------------------------------------------- order dispatch
@@ -1235,7 +1289,22 @@ export class CentralSignalManager extends EventEmitter {
             });
             return executed;
         } finally {
-            this.inFlightRules.delete(legKey);
+            this.releaseLeg(legKey);
+        }
+    }
+
+    /** Free a leg after its order and run any candle-close check that waited for it. */
+    releaseLeg(legKey) {
+        if (!legKey) return;
+        this.inFlightRules.delete(legKey);
+        const spotKey = `${String(legKey).split(':')[0]}:SPOT`;
+        for (const key of [legKey, spotKey]) {
+            const run = this.deferredCloseChecks.get(key);
+            if (!run) continue;
+            this.deferredCloseChecks.delete(key);
+            setImmediate(() => {
+                void Promise.resolve().then(run).catch(() => {});
+            });
         }
     }
 
@@ -1362,7 +1431,7 @@ export class CentralSignalManager extends EventEmitter {
             return executed;
         } finally {
             this.riskService?.releaseExit?.(symbolKey);
-            if (effectiveLegKey) this.inFlightRules.delete(effectiveLegKey);
+            if (effectiveLegKey) this.releaseLeg(effectiveLegKey);
         }
     }
 
@@ -1501,7 +1570,7 @@ export class CentralSignalManager extends EventEmitter {
         }
     }
 
-    startScheduleClock(intervalMs = 5_000) {
+    startScheduleClock(intervalMs = 1_000) {
         if (this.scheduleClock) return;
         this.scheduleClock = setInterval(() => {
             void this.refreshScheduleStates().catch(() => {});
@@ -1517,17 +1586,22 @@ export class CentralSignalManager extends EventEmitter {
 
     // ---------------------------------------------------------------- candle / tick events
 
-    async processSingleLegScheduleAndSignal({
-        rule,
-        legKey,
-        optionType = null,
-        preResolvedContract = null,
-        signalSymbolOverride = null,
-        candle,
-        nowMinutes,
-        tickMode
-    }) {
-        if (this.inFlightRules.has(legKey)) return;
+    async processSingleLegScheduleAndSignal(args) {
+        const {
+            rule,
+            legKey,
+            optionType = null,
+            preResolvedContract = null,
+            signalSymbolOverride = null,
+            candle,
+            nowMinutes,
+            tickMode
+        } = args;
+        if (this.inFlightRules.has(legKey)) {
+            // A closed candle happens once: check it as soon as the order finishes, never skip it.
+            if (!tickMode) this.deferredCloseChecks.set(legKey, () => this.processSingleLegScheduleAndSignal(args));
+            return;
+        }
         let state = this.ruleStates.get(legKey) || 'WAITING_FOR_START_TIME';
         const { start, noEntry, squareOff } = this.getScheduleMinutes(rule);
 
@@ -1539,10 +1613,11 @@ export class CentralSignalManager extends EventEmitter {
 
         // An open position is managed even while risk is halted: it still
         // exits at the time limit (and on a configured candle exit).
+        const direction = this.legDirection(rule, optionType);
         if (state === 'IN_POSITION') {
             if (nowMinutes >= squareOff) {
                 await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey });
-            } else if (this.evaluateExit(rule, candle, tickMode, signalSymbolOverride)) {
+            } else if (this.evaluateExit(rule, candle, tickMode, signalSymbolOverride, direction)) {
                 await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey });
             }
             this.syncAggregateRuleState(rule);
@@ -1576,8 +1651,8 @@ export class CentralSignalManager extends EventEmitter {
         }
 
         if (state === 'SCANNING_GREEN_ENTRY' && this.canEnterNow(rule, legKey)) {
-            if (this.evaluateEntry(rule, candle, tickMode, legKey, signalSymbolOverride)
-                && this.passesEntryFilters(rule, candle, legKey, signalSymbolOverride, 'BULLISH')) {
+            if (this.evaluateEntry(rule, candle, tickMode, legKey, signalSymbolOverride, direction)
+                && this.passesEntryFilters(rule, candle, legKey, signalSymbolOverride, direction)) {
                 await this.dispatchAlgoEntry(rule, candle, {
                     legKey,
                     optionTypeOverride: optionType,
@@ -1590,7 +1665,8 @@ export class CentralSignalManager extends EventEmitter {
         this.syncAggregateRuleState(rule);
     }
 
-    async processSpotDualLeg({ rule, pair, candle, nowMinutes, tickMode, eventSymbol, eventToken }) {
+    async processSpotDualLeg(args) {
+        const { rule, pair, candle, nowMinutes, tickMode, eventSymbol, eventToken } = args;
         const spotInst = this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
         const spotSym = String(spotInst?.symbol || '').trim().toUpperCase();
         const spotTok = String(spotInst?.token || '').trim();
@@ -1599,6 +1675,11 @@ export class CentralSignalManager extends EventEmitter {
 
         const ceKey = `${rule.id}:CE`;
         const peKey = `${rule.id}:PE`;
+        if (!tickMode && (this.inFlightRules.has(ceKey) || this.inFlightRules.has(peKey))) {
+            // Same as single legs: a candle close is checked once the order in flight is done.
+            this.deferredCloseChecks.set(`${rule.id}:SPOT`, () => this.processSpotDualLeg(args));
+            return;
+        }
         const { start, noEntry, squareOff } = this.getScheduleMinutes(rule);
 
         for (const k of [ceKey, peKey]) {
@@ -1648,26 +1729,27 @@ export class CentralSignalManager extends EventEmitter {
             return;
         }
 
-        const spotGreen = this.evaluateEntry(rule, candle, tickMode, ceKey, spotInst?.symbol);
-        const spotRed = !spotGreen && this.evaluateBearishSignal(rule, candle, tickMode, spotInst?.symbol);
-        const flipExits = this.usesCandleExit(rule);
-
-        if (spotGreen) {
-            // Spot Green -> exit PE (candle exit only), enter CE
-            if (flipExits && this.ruleStates.get(peKey) === 'IN_POSITION') {
-                await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: peKey });
-            }
-            if (canScan(ceKey, 'CE') && this.passesEntryFilters(rule, candle, ceKey, spotInst?.symbol, 'BULLISH')) {
-                await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
-            }
-        } else if (spotRed) {
-            // Spot Red -> exit CE (candle exit only), enter PE
-            if (flipExits && this.ruleStates.get(ceKey) === 'IN_POSITION') {
+        // Each leg follows the rule exactly: CE exits on the exit rule and enters on the entry
+        // rule; PE uses both rules mirrored (red for green, open = high for open = low,
+        // cross down for cross up). Exits are checked first so a flip frees the other side.
+        const spotSymbol = spotInst?.symbol;
+        if (this.usesCandleExit(rule)) {
+            if (this.ruleStates.get(ceKey) === 'IN_POSITION' && this.evaluateExit(rule, candle, tickMode, spotSymbol, 'BULLISH')) {
                 await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: ceKey });
             }
-            if (canScan(peKey, 'PE') && this.passesEntryFilters(rule, candle, peKey, spotInst?.symbol, 'BEARISH')) {
-                await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
+            if (this.ruleStates.get(peKey) === 'IN_POSITION' && this.evaluateExit(rule, candle, tickMode, spotSymbol, 'BEARISH')) {
+                await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: peKey });
             }
+        }
+        if (canScan(ceKey, 'CE')
+            && this.evaluateEntry(rule, candle, tickMode, ceKey, spotSymbol, 'BULLISH')
+            && this.passesEntryFilters(rule, candle, ceKey, spotSymbol, 'BULLISH')) {
+            await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
+        }
+        if (canScan(peKey, 'PE')
+            && this.evaluateEntry(rule, candle, tickMode, peKey, spotSymbol, 'BEARISH')
+            && this.passesEntryFilters(rule, candle, peKey, spotSymbol, 'BEARISH')) {
+            await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
         }
         this.syncAggregateRuleState(rule);
     }

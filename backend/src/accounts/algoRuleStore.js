@@ -8,8 +8,8 @@ import { sanitizeChartParams } from '../../../shared/indicators/chartTypes.js';
 // and RISK_ONLY exit (hold until SL / CTC / profit lock / square-off) stay as options.
 const STORE_VERSION = 4;
 
-export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'INDICATOR', 'IMMEDIATE'];
-export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'INDICATOR', 'RISK_ONLY'];
+export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_CLOSE', 'INDICATOR', 'IMMEDIATE'];
+export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_CLOSE', 'INDICATOR', 'RISK_ONLY'];
 
 export const DEFAULT_ALGO_RULE = {
     id: 'default',
@@ -106,6 +106,8 @@ export class AlgoRuleStore {
         // Spot-candle CE/PE flipping needs a candle entry; a start-time entry trades the contracts.
         if (normalized.entryTrigger.mode === 'IMMEDIATE') normalized.signalSource = 'CONTRACT';
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
+        normalized.entryTrigger.wickTolerancePoints = Math.max(0, Number(normalized.entryTrigger.wickTolerancePoints) || 0);
+        normalized.exitTrigger.wickTolerancePoints = Math.max(0, Number(normalized.exitTrigger.wickTolerancePoints) || 0);
         // Entry filters: every enabled one must agree before a trade is taken.
         const seenFilters = new Set();
         normalized.entryFilters = (Array.isArray(rule.entryFilters) ? rule.entryFilters : [])

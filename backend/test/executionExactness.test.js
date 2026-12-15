@@ -1,0 +1,157 @@
+import { describe, expect, it, vi } from 'vitest';
+import { CandleAggregator } from '../src/stream/candleAggregator.js';
+import { CentralSignalManager, mirrorIndicatorCondition } from '../src/accounts/signalManager.js';
+
+const T0 = Date.UTC(2026, 11, 15, 4, 0, 0); // 09:30:00 IST, a minute boundary
+
+describe('candles close on the clock', () => {
+    it('closes the 1-minute candle at the minute, without waiting for the next tick', () => {
+        const agg = new CandleAggregator('unused');
+        agg.persistLiveCandle = async () => {};
+        const finals = [];
+        agg.on('candle:final', (e) => { if (e.interval === 'ONE_MINUTE') finals.push(e.candle); });
+        const now = vi.spyOn(Date, 'now');
+        try {
+            now.mockReturnValue(T0 + 10_000);
+            agg.processTick({ symbol: 'NIFTY' }, { ltp: 100, exchangeTimestamp: T0 + 10_000 });
+            now.mockReturnValue(T0 + 50_000);
+            agg.processTick({ symbol: 'NIFTY' }, { ltp: 104, exchangeTimestamp: T0 + 50_000 });
+            agg.flushDueCandles(T0 + 59_900);
+            expect(finals).toHaveLength(0);
+            agg.flushDueCandles(T0 + 60_300);
+            expect(finals).toHaveLength(1);
+            expect(finals[0]).toMatchObject({ time: T0 / 1000, open: 100, close: 104 });
+
+            // A late tick for the closed minute is folded into history and never re-signals.
+            now.mockReturnValue(T0 + 60_400);
+            agg.processTick({ symbol: 'NIFTY' }, { ltp: 99, exchangeTimestamp: T0 + 59_950 });
+            agg.flushDueCandles(T0 + 70_000);
+            expect(finals).toHaveLength(1);
+            // The late packet (0.45s delay) did not push the close clock back.
+            expect(agg.clockOffsetMs).toBeLessThan(100);
+            expect(agg.getHistory('NIFTY', 'ONE_MINUTE').at(-1)).toMatchObject({ low: 99 });
+            expect(agg.getActiveCandle('NIFTY', 'ONE_MINUTE')).toBeNull();
+        } finally {
+            now.mockRestore();
+        }
+    });
+
+    it('follows exchange time when the local clock is ahead', () => {
+        const agg = new CandleAggregator('unused');
+        agg.persistLiveCandle = async () => {};
+        const finals = [];
+        agg.on('candle:final', (e) => { if (e.interval === 'ONE_MINUTE') finals.push(e.candle); });
+        const now = vi.spyOn(Date, 'now');
+        try {
+            now.mockReturnValue(T0 + 52_000); // local clock 2s ahead of the exchange
+            agg.processTick({ symbol: 'NIFTY' }, { ltp: 100, exchangeTimestamp: T0 + 50_000 });
+            agg.flushDueCandles(T0 + 61_000); // exchange is only at :59
+            expect(finals).toHaveLength(0);
+            agg.flushDueCandles(T0 + 62_300);
+            expect(finals).toHaveLength(1);
+        } finally {
+            now.mockRestore();
+        }
+    });
+});
+
+function spotManager() {
+    const manager = new CentralSignalManager({
+        accountManager: { accounts: new Map() },
+        instrumentService: { getBySymbol: () => null },
+        getLatestTicks: () => ({}),
+        indicatorStore: { getSettings: () => ({ settings: {} }) }
+    });
+    manager.getSpotInstrumentForUnderlying = () => ({ symbol: 'NIFTY', token: '99926000' });
+    manager.legPositionVanished = () => false;
+    manager.dispatchAlgoEntry = vi.fn(async (rule, candle, { legKey }) => { manager.ruleStates.set(legKey, 'IN_POSITION'); });
+    manager.dispatchAlgoExit = vi.fn(async (rule, reason, acc, candle, { legKey }) => { manager.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY'); });
+    return manager;
+}
+
+const spotRule = (entry, exit) => ({
+    id: 's',
+    enabled: true,
+    timeframe: 'ONE_MINUTE',
+    chartType: 'candle',
+    signalSource: 'SPOT',
+    strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'BOTH' },
+    schedule: { startTime: '09:15', noNewEntryAfter: '15:00', squareOffTime: '15:15' },
+    entryTrigger: { tickBufferPoints: 0, ...entry },
+    exitTrigger: { tickBufferPoints: 0, ...exit }
+});
+const pair = { CE: { symbol: 'CE1', token: '1' }, PE: { symbol: 'PE1', token: '2' } };
+const run = (m, rule, candle, tickMode) => m.processSpotDualLeg({ rule, pair, candle, nowMinutes: 600, tickMode, eventSymbol: 'NIFTY', eventToken: '99926000' });
+const bar = (open, high, low, close, i = 0) => ({ time: 1700000000 + i * 60, open, high, low, close });
+const entered = (m, leg) => m.dispatchAlgoEntry.mock.calls.filter((c) => c[2].legKey === `s:${leg}`).length;
+const exited = (m, leg) => m.dispatchAlgoExit.mock.calls.filter((c) => c[4].legKey === `s:${leg}`).length;
+
+describe('Spot CE/PE flip follows the rules exactly', () => {
+    it('PE enters by the mirrored ENTRY rule (no-wick red close), not by the exit rule', async () => {
+        const m = spotManager();
+        const rule = spotRule({ mode: 'NOWICK_GREEN_CLOSE' }, { mode: 'CANDLE_RED_TICK_START' });
+        await run(m, rule, bar(105, 106, 100, 101), true); // live red tick: exit rule shape, not an entry
+        expect(entered(m, 'PE')).toBe(0);
+        await run(m, rule, bar(105, 106, 100, 101), false); // red close with an upper wick
+        expect(entered(m, 'PE')).toBe(0);
+        await run(m, rule, bar(105, 105, 100, 101, 1), false); // red close, open = high
+        expect(entered(m, 'PE')).toBe(1);
+        expect(entered(m, 'CE')).toBe(0);
+    });
+
+    it('PE exits by the mirrored EXIT rule (live green tick), CE by the exit rule (live red tick)', async () => {
+        const m = spotManager();
+        const rule = spotRule({ mode: 'NOWICK_GREEN_CLOSE' }, { mode: 'CANDLE_RED_TICK_START' });
+        m.ruleStates.set('s:PE', 'IN_POSITION');
+        m.ruleStates.set('s:CE', 'IN_POSITION');
+        await run(m, rule, bar(100, 103, 100, 102), true);
+        expect(exited(m, 'PE')).toBe(1);
+        expect(exited(m, 'CE')).toBe(0);
+        await run(m, rule, bar(100, 101, 97, 98, 1), true);
+        expect(exited(m, 'CE')).toBe(1);
+    });
+
+    it('CE enters only on its entry rule', async () => {
+        const m = spotManager();
+        const rule = spotRule({ mode: 'NOWICK_GREEN_CLOSE' }, { mode: 'NOWICK_RED_CLOSE' });
+        await run(m, rule, bar(100, 104, 100, 103), true); // live: close modes wait for the close
+        expect(entered(m, 'CE')).toBe(0);
+        await run(m, rule, bar(100, 104, 100, 103), false);
+        expect(entered(m, 'CE')).toBe(1);
+        expect(entered(m, 'PE')).toBe(0);
+    });
+
+    it('a closed candle that lands while an order is in flight is checked right after, not skipped', async () => {
+        const m = spotManager();
+        const rule = spotRule({ mode: 'CANDLE_GREEN_TICK' }, { mode: 'CANDLE_RED_CLOSE' });
+        m.ruleStates.set('s:CE', 'IN_POSITION');
+        m.inFlightRules.add('s:CE');
+        await run(m, rule, bar(103, 104, 99, 100), false);
+        expect(exited(m, 'CE')).toBe(0);
+        m.releaseLeg('s:CE');
+        await new Promise((r) => setTimeout(r, 5));
+        expect(exited(m, 'CE')).toBe(1);
+    });
+});
+
+describe('single PE on spot candles', () => {
+    it('buys PE on a red spot candle and exits it on a green one', () => {
+        const m = spotManager();
+        const rule = { ...spotRule({ mode: 'CANDLE_GREEN_CLOSE' }, { mode: 'CANDLE_RED_CLOSE' }), strikeSelection: { enabled: true, underlying: 'NIFTY', optionType: 'PE' } };
+        const dir = m.legDirection(rule, 'PE');
+        expect(dir).toBe('BEARISH');
+        expect(m.evaluateEntry(rule, bar(105, 106, 99, 100), false, 's', null, dir)).toBe(true);
+        expect(m.evaluateEntry(rule, bar(100, 106, 99, 105), false, 's', null, dir)).toBe(false);
+        expect(m.evaluateExit(rule, bar(100, 106, 99, 105), false, null, dir)).toBe(true);
+        expect(m.legDirection({ ...rule, signalSource: 'CONTRACT' }, 'PE')).toBe('BULLISH');
+    });
+});
+
+describe('indicator mirror', () => {
+    it('maps every condition to its opposite', () => {
+        expect(mirrorIndicatorCondition('SMA_CROSS_UP')).toBe('SMA_CROSS_DOWN');
+        expect(mirrorIndicatorCondition('RSI_OVERBOUGHT_CROSS_DOWN')).toBe('RSI_OVERSOLD_CROSS_UP');
+        expect(mirrorIndicatorCondition('BB_UPPER_BREAKOUT')).toBe('BB_LOWER_BREAKDOWN');
+        expect(mirrorIndicatorCondition('PSAR_SELL')).toBe('PSAR_BUY');
+    });
+});

@@ -75,6 +75,14 @@ export class CandleAggregator extends EventEmitter {
     // Map of symbol -> last seen sequenceNumber or exchangeTimestamp for duplicate protection
     lastTickSignatures = new Map();
 
+    // Map of `${symbol}:${interval}` -> start time (sec) of the last candle closed by the clock
+    lastFinalizedTime = new Map();
+
+    // Local clock minus exchange tick time (ms), so the close clock follows exchange time.
+    clockOffsetMs = 0;
+    clockOffsetSeen = false;
+    closeClock = null;
+
     storageDir;
     persistTimer = null;
     persistQueue = Promise.resolve();
@@ -133,6 +141,19 @@ export class CandleAggregator extends EventEmitter {
             this.lastCumulativeVolume.set(symbol, tick.volume);
         }
 
+        // Track local-minus-exchange time from the exchange stamp only (the last-trade time
+        // of a quiet contract can be old). Smaller offsets are taken at once (less network
+        // delay), larger ones only drift in, so one late packet cannot hold candles open.
+        const exchangeMs = toEpochMs(tick.exchangeTimestamp);
+        if (exchangeMs) {
+            const offset = Date.now() - exchangeMs;
+            if (Math.abs(offset) < 3_600_000) {
+                if (!this.clockOffsetSeen || offset < this.clockOffsetMs) this.clockOffsetMs = offset;
+                else this.clockOffsetMs += (offset - this.clockOffsetMs) * 0.1;
+                this.clockOffsetSeen = true;
+            }
+        }
+
         // Aggregate for each supported interval
         for (const interval of SUPPORTED_INTERVALS) {
             this.aggregateInterval(symbol, interval, ltp, incrementalVolume, tickTime);
@@ -143,6 +164,19 @@ export class CandleAggregator extends EventEmitter {
         const bucketTime = getBucketTimestamp(tickTime, interval);
         const key = `${symbol}:${interval}`;
         const active = this.activeCandles.get(key);
+
+        if (!active && bucketTime <= (this.lastFinalizedTime.get(key) ?? -Infinity)) {
+            // A late tick for a candle the clock already closed: fold it into history
+            // without re-signalling, so the closed bar stays the one rules acted on.
+            const bar = this.candleHistory.get(key)?.find((c) => c.time === bucketTime);
+            if (bar) {
+                bar.high = Math.max(bar.high, price);
+                bar.low = Math.min(bar.low, price);
+                bar.close = price;
+                bar.volume += incrementalVolume;
+            }
+            return;
+        }
 
         if (!active) {
             // Start a new provisional candle
@@ -204,6 +238,43 @@ export class CandleAggregator extends EventEmitter {
             this.emit('candle:update', { symbol, interval, candle: nextCandle });
         }
         // If bucketTime < active.time (out of order older tick), ignore to preserve strictly forward monotonic series
+    }
+
+    /** Bucket end (ms) of an intraday candle; daily bars are closed by the next session's tick. */
+    bucketEndMs(candle, interval) {
+        if (interval === 'ONE_DAY') return Infinity;
+        return (Number(candle.time) + (INTERVAL_SECONDS[interval] || 60)) * 1000;
+    }
+
+    /**
+     * Close every candle whose time is up, on the clock, instead of waiting for the
+     * next candle's first tick (which can come seconds or minutes later on a quiet
+     * contract). Candle-close rules then act at the exact close.
+     */
+    flushDueCandles(nowMs = Date.now(), graceMs = 250) {
+        const exchangeNow = nowMs - this.clockOffsetMs;
+        for (const [key, active] of this.activeCandles) {
+            const split = key.lastIndexOf(':');
+            const symbol = key.slice(0, split);
+            const interval = key.slice(split + 1);
+            if (exchangeNow < this.bucketEndMs(active, interval) + graceMs) continue;
+            this.activeCandles.delete(key);
+            active.status = 'finalized';
+            this.lastFinalizedTime.set(key, active.time);
+            this.commitFinalizedCandle(symbol, interval, { ...active });
+            this.emit('candle:final', { symbol, interval, candle: { ...active } });
+        }
+    }
+
+    startCloseClock(intervalMs = 100) {
+        if (this.closeClock) return;
+        this.closeClock = setInterval(() => this.flushDueCandles(), intervalMs);
+        this.closeClock.unref?.();
+    }
+
+    stopCloseClock() {
+        if (this.closeClock) clearInterval(this.closeClock);
+        this.closeClock = null;
     }
 
     commitFinalizedCandle(symbol, interval, candle) {
