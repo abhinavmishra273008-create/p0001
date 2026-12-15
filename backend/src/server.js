@@ -3,6 +3,7 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import cookie from '@fastify/cookie';
 import crypto from 'node:crypto';
+import net from 'node:net';
 import { env, allowedOrigins } from './config.js';
 import { hashDashboardPassword, loadDashboardAuth, saveDashboardAuth, verifyDashboardPassword } from './auth/dashboardAuthStore.js';
 import { SessionManager } from './auth/sessionManager.js';
@@ -573,7 +574,24 @@ function isOriginAllowed(origin) {
     return isCorsOriginAllowed(origin, allowedOrigins, env.NODE_ENV);
 }
 
+/** True when nothing is listening on the port yet (checked on the same address the app binds). */
+function isPortFree(port, host = '0.0.0.0') {
+    return new Promise((resolve) => {
+        const probe = net.createServer();
+        probe.once('error', () => resolve(false));
+        probe.once('listening', () => probe.close(() => resolve(true)));
+        probe.listen(port, host);
+    });
+}
+
 async function bootstrap() {
+    // Check the port before any broker login or feed connection. A second copy of the
+    // backend would otherwise log in and open AngelOne streams, then crash on the port,
+    // and repeated restarts get the feed blocked with HTTP 429.
+    if (!(await isPortFree(env.PORT))) {
+        logError(`Port ${env.PORT} is already in use: another backend is running. Not connecting to AngelOne. Stop the other one first.`);
+        process.exit(1);
+    }
     dashboardAuth.record = await loadDashboardAuth(env.DASHBOARD_PASSWORD);
     await dashboardSessions.load();
     if (!env.ACCOUNT_ENCRYPTION_KEY) {

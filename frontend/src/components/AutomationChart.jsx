@@ -171,44 +171,21 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
     const roundTrips = useMemo(() => pairRoundTrips(symbolTrades), [symbolTrades]);
     const latestTrip = roundTrips.length > 0 ? roundTrips[roundTrips.length - 1] : null;
 
+    // Arrows only (no text): green up arrow at the entry bar, red down arrow at the exit bar.
     const markers = useMemo(() => {
         const out = [];
-        const multi = roundTrips.length > 1;
-        roundTrips.forEach((trip, index) => {
-            const tag = multi ? ` #${index + 1}` : '';
+        roundTrips.forEach((trip) => {
             if (trip.entry) {
-                const entryPrice = Number(trip.entry.price || 0);
-                out.push({
-                    time: tradeBarTimestamp(trip.entry, candleInterval),
-                    position: 'belowBar',
-                    color: '#10b981',
-                    shape: 'arrowUp',
-                    text: `INITIAL${tag} ₹${entryPrice.toFixed(2)}`
-                });
+                out.push({ time: tradeBarTimestamp(trip.entry, candleInterval), position: 'belowBar', color: '#10b981', shape: 'arrowUp' });
             }
             if (trip.exit) {
-                const exitPrice = Number(trip.exit.price || 0);
-                const diff = trip.entry ? exitPrice - Number(trip.entry.price || 0) : null;
-                const diffStr = diff != null ? `${diff >= 0 ? '+' : ''}${diff.toFixed(2)} · ` : '';
-                out.push({
-                    time: tradeBarTimestamp(trip.exit, candleInterval),
-                    position: 'aboveBar',
-                    color: '#f43f5e',
-                    shape: 'arrowDown',
-                    text: `FINAL${tag} ₹${exitPrice.toFixed(2)} (${diffStr}${exitReasonText(trip.exit.reason)})`
-                });
+                out.push({ time: tradeBarTimestamp(trip.exit, candleInterval), position: 'aboveBar', color: '#f43f5e', shape: 'arrowDown' });
             }
         });
 
-        // If position is open without a tradeLog entry (e.g. restored open position), mark INITIAL on entry timestamp
+        // If position is open without a tradeLog entry (e.g. restored open position), mark the entry bar
         if (out.length === 0 && position && Number(position.entryPrice) > 0) {
-            out.push({
-                time: bucketTime(position.enteredAt || Date.now(), candleInterval),
-                position: 'belowBar',
-                color: '#10b981',
-                shape: 'arrowUp',
-                text: `INITIAL ₹${Number(position.entryPrice).toFixed(2)}`
-            });
+            out.push({ time: bucketTime(position.enteredAt || Date.now(), candleInterval), position: 'belowBar', color: '#10b981', shape: 'arrowUp' });
         }
         return out;
     }, [roundTrips, position, candleInterval]);

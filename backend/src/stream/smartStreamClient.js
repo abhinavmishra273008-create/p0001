@@ -3,6 +3,8 @@ import { env } from '../config.js';
 import { logInfo } from '../logger.js';
 import { parseMarketDataPacket } from './parser.js';
 const STREAM_URL = 'wss://smartapisocket.angelone.in/smart-stream';
+// After AngelOne answers 429 (too many connects), wait at least this long before trying again.
+const RATE_LIMIT_WAIT_MS = 60_000;
 const MAX_CONNECTIONS_PER_CLIENT = 3;
 const MAX_SUBSCRIPTIONS = 1000;
 const PING_MS = 30_000;
@@ -14,6 +16,7 @@ export class SmartStreamClient {
     pingTimer = null;
     reconnectTimer = null;
     reconnectAttempt = 0;
+    rateLimitedUntil = 0;
     state = 'DISCONNECTED';
     subscriptions = new Map();
     running = false;
@@ -140,6 +143,8 @@ export class SmartStreamClient {
                 }
             });
             this.ws.on('error', (error) => {
+                // 429 = AngelOne is rate-limiting connects; retrying fast only extends the block.
+                if (/\b429\b/.test(String(error?.message))) this.rateLimitedUntil = Date.now() + RATE_LIMIT_WAIT_MS;
                 this.callbacks.onError(`Stream error: ${error.message}`);
             });
         }
@@ -155,7 +160,8 @@ export class SmartStreamClient {
         this.updateState('RECONNECTING');
         const base = Math.min(30_000, 1_000 * 2 ** this.reconnectAttempt);
         const jitter = Math.floor(Math.random() * 500);
-        const wait = base + jitter;
+        const rateLimitWait = Math.max(0, (this.rateLimitedUntil || 0) - Date.now());
+        const wait = Math.max(base, rateLimitWait) + jitter;
         this.reconnectAttempt += 1;
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = null;
