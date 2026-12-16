@@ -24,6 +24,19 @@ const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 
 const CLOSE_ENTRY_MODES = new Set(['CANDLE_GREEN_CLOSE']);
 const CLOSE_EXIT_MODES = new Set(['CANDLE_RED_CLOSE']);
 
+// Live automated orders must be LIMIT. A limit at exactly the last price can sit unfilled
+// when price moves (the moment an exit matters most), so it is priced through the market by
+// this much: the exchange still fills at the best available price, never worse than this.
+export const LIVE_LIMIT_PROTECTION = 0.01;
+export function marketableLimitPrice(price, side, tick = 0.05) {
+    const p = Number(price);
+    if (!(p > 0)) return p;
+    const buy = String(side).toUpperCase() === 'BUY';
+    const raw = buy ? p * (1 + LIVE_LIMIT_PROTECTION) : p * (1 - LIVE_LIMIT_PROTECTION);
+    const steps = buy ? Math.ceil(raw / tick - 1e-9) : Math.floor(raw / tick + 1e-9);
+    return Number(Math.max(tick, steps * tick).toFixed(2));
+}
+
 // Bullish <-> bearish twin of every indicator condition, used to mirror a rule for the PE side.
 const CONDITION_PAIRS = [
     ['SMA_CROSS_UP', 'SMA_CROSS_DOWN'], ['EMA_CROSS_UP', 'EMA_CROSS_DOWN'], ['SUPERTREND_BUY', 'SUPERTREND_SELL'],
@@ -1214,7 +1227,7 @@ export class CentralSignalManager extends EventEmitter {
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: String(entryPrice),
+                price: String(isPaper ? entryPrice : marketableLimitPrice(entryPrice, 'BUY')),
                 squareoff: '0',
                 stoploss: sizing.stopLoss ? String(sizing.stopLoss) : '0',
                 quantity: String(sizing.units),
@@ -1379,7 +1392,7 @@ export class CentralSignalManager extends EventEmitter {
                 automated: true,
                 producttype: position?.productType || 'INTRADAY',
                 duration: 'DAY',
-                price: exitPrice > 0 ? String(exitPrice) : '0',
+                price: exitPrice > 0 ? String(isPaper ? exitPrice : marketableLimitPrice(exitPrice, exitSide)) : '0',
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(quantity),

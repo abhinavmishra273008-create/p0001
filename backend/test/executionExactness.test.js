@@ -55,6 +55,51 @@ describe('candles close on the clock', () => {
     });
 });
 
+describe('broker history never overwrites the forming candle', () => {
+    it('keeps the live high/low when a stale broker snapshot of the current minute arrives', () => {
+        const agg = new CandleAggregator('unused');
+        agg.persistLiveCandle = async () => {};
+        const updates = [];
+        agg.on('candle:update', (e) => { if (e.interval === 'ONE_MINUTE') updates.push({ ...e.candle }); });
+        const now = vi.spyOn(Date, 'now');
+        try {
+            const minute = T0 / 1000;
+            now.mockReturnValue(T0 + 1_000);
+            agg.processTick({ symbol: 'NIFTY' }, { ltp: 25968.2, exchangeTimestamp: T0 + 1_000 });
+            now.mockReturnValue(T0 + 2_000);
+            agg.processTick({ symbol: 'NIFTY' }, { ltp: 25968.7, exchangeTimestamp: T0 + 2_000 }); // no-wick green
+            // Chart loads history: broker's current minute is a first-second snapshot.
+            const stale = [{ time: minute - 60, open: 1, high: 2, low: 1, close: 2 }, { time: minute, open: 25968.2, high: 25968.2, low: 25968.2, close: 25968.2 }];
+            agg.reconcileWithBroker('NIFTY', 'ONE_MINUTE', stale);
+            agg.seedFromHistory('NIFTY', 'ONE_MINUTE', stale);
+            now.mockReturnValue(T0 + 2_400);
+            agg.processTick({ symbol: 'NIFTY' }, { ltp: 25967.75, exchangeTimestamp: T0 + 2_400 });
+            const live = updates.at(-1);
+            expect(live).toMatchObject({ open: 25968.2, high: 25968.7, low: 25967.75, close: 25967.75 });
+            // So the exit rule (no-wick red: open = high) does NOT fire on this candle.
+            const m = spotManager();
+            const rule = { id: 'x', timeframe: 'ONE_MINUTE', chartType: 'candle', entryTrigger: { mode: 'NOWICK_GREEN_TICK' }, exitTrigger: { mode: 'NOWICK_RED_TICK' } };
+            expect(m.evaluateExit(rule, live, true)).toBe(false);
+            // Past candles still take the broker's values.
+            expect(agg.getHistory('NIFTY', 'ONE_MINUTE').find((c) => c.time === minute - 60)).toMatchObject({ open: 1, close: 2 });
+        } finally {
+            now.mockRestore();
+        }
+    });
+
+    it('seeds the forming candle from the broker only when no tick has built it yet', () => {
+        const agg = new CandleAggregator('unused');
+        const now = vi.spyOn(Date, 'now');
+        try {
+            now.mockReturnValue(T0 + 30_000);
+            agg.seedFromHistory('NIFTY', 'ONE_MINUTE', [{ time: T0 / 1000, open: 100, high: 103, low: 99, close: 101 }]);
+            expect(agg.getActiveCandle('NIFTY', 'ONE_MINUTE')).toMatchObject({ open: 100, high: 103, low: 99 });
+        } finally {
+            now.mockRestore();
+        }
+    });
+});
+
 function spotManager() {
     const manager = new CentralSignalManager({
         accountManager: { accounts: new Map() },
@@ -155,5 +200,16 @@ describe('indicator mirror', () => {
         expect(mirrorIndicatorCondition('RSI_OVERBOUGHT_CROSS_DOWN')).toBe('RSI_OVERSOLD_CROSS_UP');
         expect(mirrorIndicatorCondition('BB_UPPER_BREAKOUT')).toBe('BB_LOWER_BREAKDOWN');
         expect(mirrorIndicatorCondition('PSAR_SELL')).toBe('PSAR_BUY');
+    });
+});
+
+describe('live automated orders fill immediately', () => {
+    it('prices LIMIT orders through the market by 1%, on the 0.05 tick', async () => {
+        const { marketableLimitPrice } = await import('../src/accounts/signalManager.js');
+        expect(marketableLimitPrice(150, 'BUY')).toBe(151.5);
+        expect(marketableLimitPrice(150, 'SELL')).toBe(148.5);
+        expect(marketableLimitPrice(123.45, 'BUY')).toBe(124.7); // 124.6845 -> next tick up
+        expect(marketableLimitPrice(123.45, 'SELL')).toBe(122.2); // 122.2155 -> tick down
+        expect(marketableLimitPrice(0.05, 'SELL')).toBe(0.05);
     });
 });

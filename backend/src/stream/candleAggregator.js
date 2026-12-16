@@ -320,6 +320,18 @@ export class CandleAggregator extends EventEmitter {
      * Reconcile local candles with broker historical data.
      * Replaces local candles for matching timestamps with broker-verified values.
      */
+    /**
+     * True when `time` is the bar live ticks are building (or the clock just closed).
+     * Broker history is a snapshot from when it was fetched; letting it overwrite that
+     * bar wipes the real high / low mid-candle and fakes candle signals (e.g. a stale
+     * open = high = low snapshot turns the next down tick into a "no-wick red" candle).
+     */
+    isLiveOwnedBar(key, time) {
+        const active = this.activeCandles.get(key);
+        if (active && Number(active.time) === Number(time)) return true;
+        return Number(this.lastFinalizedTime.get(key)) === Number(time);
+    }
+
     reconcileWithBroker(symbol, interval, brokerCandles) {
         if (!Array.isArray(brokerCandles) || brokerCandles.length === 0) {
             return;
@@ -336,6 +348,7 @@ export class CandleAggregator extends EventEmitter {
 
         let updatedCount = 0;
         for (const bc of brokerCandles) {
+            if (this.isLiveOwnedBar(key, bc.time)) continue;
             const reconciledCandle = {
                 time: bc.time,
                 open: bc.open,
@@ -361,20 +374,22 @@ export class CandleAggregator extends EventEmitter {
         const key = `${symbol}:${interval}`;
         let history = this.candleHistory.get(key) || [];
         const merged = new Map(history.map((candle) => [candle.time, candle]));
+        const nowSec = Math.floor(Date.now() / 1000);
+        const bucket = getBucketTimestamp(nowSec * 1000, interval);
         for (const candle of brokerCandles) {
-            if (candle?.time && candle.open != null) {
-                merged.set(candle.time, { ...candle, status: candle.status || 'reconciled' });
-            }
+            if (!candle?.time || candle.open == null) continue;
+            if (this.isLiveOwnedBar(key, candle.time)) continue; // ticks own the forming bar
+            if (candle.time === bucket) continue; // the forming bar is never history
+            merged.set(candle.time, { ...candle, status: candle.status || 'reconciled' });
         }
         history = Array.from(merged.values()).sort((a, b) => a.time - b.time).slice(-2500);
         this.candleHistory.set(key, history);
 
-        const latest = history.at(-1);
-        if (!latest) return;
-        const nowSec = Math.floor(Date.now() / 1000);
-        const bucket = getBucketTimestamp(nowSec * 1000, interval);
-        if (latest.time === bucket) {
-            this.activeCandles.set(key, { ...latest, status: 'provisional', lastUpdated: Date.now() });
+        // Started mid-candle with no ticks yet: seed the forming bar from the broker once,
+        // so its open is the real open. After that only ticks change it.
+        const current = brokerCandles.find((c) => c?.time === bucket && c.open != null);
+        if (current && !this.activeCandles.has(key) && !this.isLiveOwnedBar(key, bucket)) {
+            this.activeCandles.set(key, { ...current, status: 'provisional', lastUpdated: Date.now() });
         }
     }
 

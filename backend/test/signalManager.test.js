@@ -162,7 +162,8 @@ describe('CentralSignalManager', () => {
             await manager.refreshScheduleStates(new Date(createIstTimestamp('10:00')));
             expect(placed).toHaveLength(1);
             expect(placed[0].ordertype).toBe('LIMIT');
-            expect(placed[0].price).toBe('810');
+            // Marketable LIMIT: 1% through the market so it fills at once (best price still applies).
+            expect(placed[0].price).toBe('818.1');
             expect(manager.ruleStates.get('close-rule')).toBe('IN_POSITION');
 
             // At squareOffTime (15:15): exits with positive LIMIT price and transitions to SQUARED_OFF
@@ -171,7 +172,7 @@ describe('CentralSignalManager', () => {
             expect(placed).toHaveLength(2);
             expect(placed[1].transactiontype).toBe('SELL');
             expect(placed[1].ordertype).toBe('LIMIT');
-            expect(placed[1].price).toBe('815');
+            expect(placed[1].price).toBe('806.85');
             expect(manager.ruleStates.get('close-rule')).toBe('SQUARED_OFF');
 
             // Risk force exit event must NOT place a second duplicate exit order

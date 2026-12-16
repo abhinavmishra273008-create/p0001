@@ -4,6 +4,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 
+// Exit retry pacing: a refused exit retries after 2s; an exit with an unknown outcome is
+// re-checked against broker positions after their 5s cache has expired.
+const FAILED_EXIT_RETRY_MS = 2_000;
+const UNCERTAIN_EXIT_RECHECK_MS = 6_000;
+
 function istDayKey(now = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
@@ -13,8 +18,11 @@ function istDayKey(now = new Date()) {
 }
 
 export class RiskManagementService extends EventEmitter {
-    constructor({ brokerRouter, settingsStore, accountService, accountManager = null, maxQty = 0, maxValue = 0, instrumentService = null } = {}) {
+    constructor({ brokerRouter, settingsStore, accountService, accountManager = null, maxQty = 0, maxValue = 0, instrumentService = null, getLiveLtp = null } = {}) {
         super();
+        // symbol -> latest streamed price; keeps the universal day P&L live between broker polls.
+        this.getLiveLtp = typeof getLiveLtp === 'function' ? getLiveLtp : null;
+        this.retryingExits = false;
         this.brokerRouter = brokerRouter;
         this.settingsStore = settingsStore;
         this.accountService = accountService;
@@ -258,21 +266,46 @@ export class RiskManagementService extends EventEmitter {
             }, { isExit: true });
             const success = result && (result.status === true || result.status === 'success' || result.data?.orderid);
             if (!success) {
-                this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now() });
+                // The broker refused the order: nothing was placed, so a retry is safe.
+                this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now(), uncertain: false });
                 logWarn(`RISK EXIT_RETRY: ${key} exit failed`, { reason, ltp, detail: result?.message });
                 return false;
             }
-            this.removePosition(key, reason, exitPrice);
-            this.emit('risk:force_exit', { symboltoken: position.token, symbol: key, accountId: position.accountId || 'PRIMARY', reason, exitPrice });
-            if (reason === 'SL_HIT') this.onSlExit();
-            if (reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
+            this.completeExit(position, reason, exitPrice);
             return true;
         } catch (error) {
-            this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now() });
+            // Timeout / network error: the order may still have gone through. The retry
+            // checks the broker's positions first so it never exits twice (reversing).
+            this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now(), uncertain: true });
             logWarn(`RISK EXIT_RETRY: ${key} exit threw`, { reason, ltp, error: error?.message });
             return false;
         } finally {
             this.releaseExit(key);
+        }
+    }
+
+    completeExit(position, reason, exitPrice) {
+        const key = String(position.symbol || '').toUpperCase();
+        this.removePosition(key, reason, exitPrice);
+        this.emit('risk:force_exit', { symboltoken: position.token, symbol: key, accountId: position.accountId || 'PRIMARY', reason, exitPrice });
+        if (reason === 'SL_HIT') this.onSlExit();
+        if (reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
+    }
+
+    /** true / false = broker still holds / no longer holds the position; null = could not tell. */
+    async brokerHoldsPosition(position) {
+        const router = (position.accountId && position.accountId !== 'PRIMARY' && this.accountManager?.getAccount?.(position.accountId)?.brokerRouter)
+            || this.brokerRouter;
+        try {
+            const res = await router?.getPositions?.();
+            const rows = Array.isArray(res?.data) ? res.data : null;
+            if (!rows) return null;
+            const key = String(position.symbol || '').toUpperCase();
+            const row = rows.find((r) => String(r?.tradingsymbol || r?.symbol || '').toUpperCase() === key);
+            const net = Number(row?.netqty ?? row?.quantity ?? 0);
+            return position.side === 'SELL' ? net < 0 : net > 0;
+        } catch {
+            return null;
         }
     }
 
@@ -374,25 +407,62 @@ export class RiskManagementService extends EventEmitter {
         // Profit lock: trigger arm, then exit only after a later tick falls to lock amount.
         if (settings.pl_enabled) {
             const pnl = this.calculatePnl(position, price);
+            // Arms on one tick; any later tick at or below the lock amount exits at once.
             if (!position.profitLockArmed && pnl >= Number(settings.pl_trigger_amount || 0)) {
                 position.profitLockArmed = true;
-                position.profitLockTick = true;
                 this.record('LOCK_ARMED', `${key} profit lock armed`, { symbol: key, pnl, price });
-            } else if (position.profitLockArmed) {
-                if (position.profitLockTick) {
-                    position.profitLockTick = false;
-                } else if (pnl <= Number(settings.pl_lock_amount || 0)) {
-                    await this.placeExit(position, 'PROFIT_LOCK_EXIT', price);
-                }
+            } else if (position.profitLockArmed && pnl <= Number(settings.pl_lock_amount || 0)) {
+                await this.placeExit(position, 'PROFIT_LOCK_EXIT', price);
             }
         }
     }
 
-    async retryPendingExits() {
-        for (const pending of Array.from(this.pendingExits.values())) {
-            const position = this.positions.get(pending.symbol) || pending;
-            await this.placeExit(position, pending.reason, pending.ltp);
+    async retryPendingExits(now = Date.now()) {
+        if (this.retryingExits || this.pendingExits.size === 0) return;
+        this.retryingExits = true;
+        try {
+            for (const pending of Array.from(this.pendingExits.values())) {
+                // Refused orders retry after 2s; uncertain ones wait for fresh broker positions (5s cache).
+                const waitMs = pending.uncertain ? UNCERTAIN_EXIT_RECHECK_MS : FAILED_EXIT_RETRY_MS;
+                if (now - Number(pending.at || 0) < waitMs) continue;
+                const position = this.positions.get(pending.symbol) || pending;
+                if (pending.uncertain) {
+                    const holds = await this.brokerHoldsPosition(position);
+                    if (holds === false) {
+                        this.record('EXIT_CONFIRMED', `${pending.symbol} exit went through at the broker`, { symbol: pending.symbol });
+                        this.completeExit(position, pending.reason, pending.ltp);
+                        continue;
+                    }
+                    if (holds === null) {
+                        pending.at = now; // could not check: try again later, never blind-retry
+                        continue;
+                    }
+                }
+                await this.placeExit(position, pending.reason, position.lastLtp || pending.ltp);
+            }
+        } finally {
+            this.retryingExits = false;
         }
+    }
+
+    /**
+     * Live day P&L from the broker's position rows, moved to the latest streamed price:
+     * row P&L + net qty x (live price - broker price). null when the rows are not there.
+     */
+    liveDayPnlFromPositions(positionsResponse) {
+        const rows = Array.isArray(positionsResponse?.data) ? positionsResponse.data : null;
+        if (!rows) return null;
+        let total = 0;
+        for (const row of rows) {
+            let pnl = Number(row?.pnl);
+            if (!Number.isFinite(pnl)) continue;
+            const net = Number(row?.netqty ?? 0);
+            const brokerLtp = Number(row?.ltp);
+            const live = Number(this.getLiveLtp?.(String(row?.tradingsymbol || '').toUpperCase()));
+            if (net !== 0 && brokerLtp > 0 && live > 0) pnl += net * (live - brokerLtp);
+            total += pnl;
+        }
+        return total;
     }
 
     async checkUniversalExit() {
@@ -407,8 +477,10 @@ export class RiskManagementService extends EventEmitter {
         const snapshot = this.accountService?.getSnapshot?.();
         try {
             const summary = await this.brokerRouter?.getAccountSummary?.();
-            dayPnl = Number(summary?.data?.dayPnl ?? summary?.dayPnl ?? 0);
-            if (!Number.isFinite(dayPnl) || dayPnl === 0) {
+            // Paper reports dayPnl directly; live returns the position rows, made live here.
+            const livePnl = summary?.data?.dayPnl == null ? this.liveDayPnlFromPositions(summary?.positions) : null;
+            dayPnl = Number(summary?.data?.dayPnl ?? livePnl ?? summary?.dayPnl ?? 0);
+            if (!Number.isFinite(dayPnl) || (dayPnl === 0 && livePnl == null)) {
                 dayPnl = Number(snapshot?.dayPnl || 0);
             }
             capital = Number(

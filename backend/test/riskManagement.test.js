@@ -175,3 +175,71 @@ describe('Risk management state machine', () => {
         expect(reset.service.consecutiveSlHits).toBe(0);
     });
 });
+
+describe('Risk exits fire immediately and safely', () => {
+    it('profit lock exits on the first tick after arming that falls to the lock', async () => {
+        const { service, brokerRouter } = createRisk({ pl_enabled: true, pl_trigger_amount: 1000, pl_lock_amount: 500 });
+        service.registerEntry({ symbol: 'PL', side: 'BUY', quantity: 100, entryPrice: 100 });
+        await service.processTick('PL', 111); // +1100: arms
+        expect(brokerRouter.placeOrder).not.toHaveBeenCalled();
+        await service.processTick('PL', 104); // +400, the very next tick: exits now
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries a refused exit after 2s, not on every tick', async () => {
+        const { service, brokerRouter } = createRisk({ sl_enabled: true, sl_points: 5 });
+        brokerRouter.placeOrder.mockResolvedValueOnce({ status: false, message: 'RMS reject' });
+        service.registerEntry({ symbol: 'R', side: 'BUY', quantity: 1, entryPrice: 100 });
+        await service.processTick('R', 94);
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
+        await service.retryPendingExits(Date.now() + 500);
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
+        await service.retryPendingExits(Date.now() + 2_500);
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(2);
+        expect(service.positions.has('R')).toBe(false);
+    });
+
+    it('after a timeout, checks broker positions and never exits twice', async () => {
+        const { service, brokerRouter } = createRisk({ sl_enabled: true, sl_points: 5 });
+        brokerRouter.placeOrder.mockRejectedValueOnce(new Error('timeout'));
+        brokerRouter.getPositions = vi.fn(async () => ({ data: [{ tradingsymbol: 'T', netqty: '0' }] }));
+        const exits = [];
+        service.on('risk:force_exit', (e) => exits.push(e));
+        service.registerEntry({ symbol: 'T', side: 'BUY', quantity: 1, entryPrice: 100 });
+        await service.processTick('T', 94);
+        await service.retryPendingExits(Date.now() + 3_000);
+        expect(brokerRouter.getPositions).not.toHaveBeenCalled(); // waits for fresh positions
+        await service.retryPendingExits(Date.now() + 7_000);
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1); // the first order did go through
+        expect(service.positions.has('T')).toBe(false);
+        expect(exits).toHaveLength(1);
+    });
+
+    it('after a timeout, re-sends the exit when the broker still holds the position', async () => {
+        const { service, brokerRouter } = createRisk({ sl_enabled: true, sl_points: 5 });
+        brokerRouter.placeOrder.mockRejectedValueOnce(new Error('timeout'));
+        brokerRouter.getPositions = vi.fn(async () => ({ data: [{ tradingsymbol: 'U', netqty: '1' }] }));
+        service.registerEntry({ symbol: 'U', side: 'BUY', quantity: 1, entryPrice: 100 });
+        await service.processTick('U', 94);
+        await service.retryPendingExits(Date.now() + 7_000);
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(2);
+        expect(service.positions.has('U')).toBe(false);
+    });
+
+    it('universal max loss in live mode uses live prices, not the 30s snapshot', async () => {
+        const { service, brokerRouter } = createRisk({ ue_enabled: true, ue_max_loss: 1000 });
+        const ltp = { OPT: 150 };
+        service.getLiveLtp = (s) => ltp[s] || 0;
+        // Live broker shape: no dayPnl, position rows with the broker's last pnl / ltp.
+        brokerRouter.getAccountSummary = vi.fn(async () => ({ rms: { data: {} }, positions: { data: [{ tradingsymbol: 'OPT', netqty: '75', ltp: '150', pnl: '-300' }] } }));
+        service.registerEntry({ symbol: 'OPT', side: 'BUY', quantity: 75, entryPrice: 154 });
+        await service.processTick('OPT', 150);
+        expect(service.halted).toBe(false);
+        ltp.OPT = 140; // -300 + 75 x (140 - 150) = -1050
+        service.lastUniversalCheck = 0;
+        await service.processTick('OPT', 140);
+        expect(service.halted).toBe(true);
+        expect(service.haltReason).toBe('UNIVERSAL_MAX_LOSS');
+        expect(brokerRouter.placeOrder).toHaveBeenCalledTimes(1);
+    });
+});

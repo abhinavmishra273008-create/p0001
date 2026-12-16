@@ -81,7 +81,8 @@ const riskManagementService = new RiskManagementService({
     accountManager,
     maxQty: env.MAX_ORDER_QTY,
     maxValue: env.MAX_ORDER_VALUE,
-    instrumentService
+    instrumentService,
+    getLiveLtp: (symbol) => Number(latestTicks.get(symbol)?.tick?.ltp) || 0
 });
 const durableOrderStore = new DurableOrderStore();
 const brokerReconciliationService = new BrokerReconciliationService({
