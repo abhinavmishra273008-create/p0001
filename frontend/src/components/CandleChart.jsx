@@ -200,6 +200,9 @@ const INDICATOR_STYLE_FIELDS = {
     stochRsi: [{ key: 'stochRsiK', label: '%K Line' }, { key: 'stochRsiD', label: '%D Line' }]
 };
 
+// Colours of the automation's slow SMA / EMA line (same as its indicator settings defaults).
+const SLOW_LINE_COLORS = { sma: '#818cf8', ema: '#fb7185' };
+
 function loadPrefs() {
     try {
         const raw = localStorage.getItem(PREF_KEY);
@@ -289,6 +292,9 @@ function CandleChartView({
         return ({
         sma: enabled.sma ? sma(src, params.sma) : [],
         ema: enabled.ema ? ema(src, params.ema) : [],
+        // Slow line, drawn when the automation crosses fast vs slow (set by its indicator settings).
+        sma2: enabled.sma && Number(params.sma2) > 0 ? sma(src, params.sma2) : [],
+        ema2: enabled.ema && Number(params.ema2) > 0 ? ema(src, params.ema2) : [],
         bb: enabled.bb ? bollinger(src, params.bbPeriod, params.bbMult) : null,
         vwap: enabled.vwap && volumeAvailable ? vwap(src) : [],
         supertrend: enabled.supertrend ? supertrend(src, params.stPeriod, params.stMult) : null,
@@ -432,6 +438,8 @@ function CandleChartView({
         const wanted = new Map();
         if (enabled.sma) wanted.set('sma', lineSpec(indicatorStyles.sma, studies.sma));
         if (enabled.ema) wanted.set('ema', lineSpec(indicatorStyles.ema, studies.ema));
+        if (studies.sma2.length) wanted.set('sma2', lineSpec(SLOW_LINE_COLORS.sma, studies.sma2));
+        if (studies.ema2.length) wanted.set('ema2', lineSpec(SLOW_LINE_COLORS.ema, studies.ema2));
         if (enabled.bb && studies.bb) {
             wanted.set('bbU', lineSpec(indicatorStyles.bb, studies.bb.upper));
             wanted.set('bbM', lineSpec(indicatorStyles.bb, studies.bb.middle, LineStyle.Dashed));
@@ -714,6 +722,8 @@ function CandleChartView({
     const readouts = [
         enabled.sma ? `SMA ${fmt(lastValue(studies.sma))}` : null,
         enabled.ema ? `EMA ${fmt(lastValue(studies.ema))}` : null,
+        studies.sma2.length ? `SMA slow ${fmt(lastValue(studies.sma2))}` : null,
+        studies.ema2.length ? `EMA slow ${fmt(lastValue(studies.ema2))}` : null,
         enabled.bb ? `BB ${fmt(lastValue(studies.bb?.middle))}` : null,
         enabled.vwap ? `VWAP ${volumeAvailable ? fmt(lastValue(studies.vwap)) : 'no vol'}` : null,
         enabled.rsi ? `RSI ${fmt(lastValue(studies.rsi))}` : null,

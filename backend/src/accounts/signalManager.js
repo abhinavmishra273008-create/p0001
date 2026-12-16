@@ -57,6 +57,20 @@ export function mirrorIndicatorCondition(condition) {
 // changes; the one-minute stream fires on every price change.
 const TICK_CARRIER_INTERVAL = 'ONE_MINUTE';
 
+// Past candles the signal series should hold before its indicators match the chart's
+// (EMA / RSI / Supertrend need a long run-in), and how often a failed load is retried.
+const HISTORY_MIN_BARS = 200;
+const HISTORY_RETRY_MS = 30_000;
+
+/** Wait for `promise`, but never longer than `ms` (a slow broker must not hold a candle close). */
+function waitAtMost(promise, ms) {
+    let timer;
+    return Promise.race([
+        Promise.resolve(promise).catch(() => {}),
+        new Promise((resolve) => { timer = setTimeout(resolve, ms); timer.unref?.(); })
+    ]).finally(() => clearTimeout(timer));
+}
+
 function istDayKey(date = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
@@ -99,6 +113,8 @@ export class CentralSignalManager extends EventEmitter {
         this.deferredCloseChecks = new Map();
         this.lastExitedCandleTime = new Map();
         this.lastFilterBlock = new Map();
+        // `${symbol}:${timeframe}` -> { at, day, ok, promise }: past-candle loads for signal series.
+        this.historyWarmState = new Map();
         this.lastExitAt = new Map();
         this.entriesToday = new Map();
         // Today's automated entries/exits, used to mark trades on the automation chart.
@@ -148,6 +164,75 @@ export class CentralSignalManager extends EventEmitter {
 
     usesCandles(rule) {
         return this.usesCandleEntry(rule) || this.usesCandleExit(rule);
+    }
+
+    hasEntryFilters(rule) {
+        return (Array.isArray(rule?.entryFilters) ? rule.entryFilters : []).some((f) => f?.indicator && f.enabled !== false);
+    }
+
+    /** Indicators, filters and brick / Heikin charts read many past bars, not just the current one. */
+    needsMultiBarHistory(rule) {
+        return rule?.entryTrigger?.mode === 'INDICATOR'
+            || rule?.exitTrigger?.mode === 'INDICATOR'
+            || this.hasEntryFilters(rule)
+            || ['heikin', 'renko', 'linebreak', 'pnf'].includes(rule?.chartType);
+    }
+
+    /**
+     * Make sure the signal series for this symbol / timeframe holds the same past candles
+     * the chart shows (broker history + live bars). Without it the indicators are computed
+     * on only the bars built since the server started, so their values differ from the
+     * chart and crossovers the chart shows are never seen. A failed or short load (e.g.
+     * before the broker login) is retried every HISTORY_RETRY_MS instead of never again.
+     */
+    async ensureSignalHistory(instrument, timeframe, { allowBroker = true, waitMs = 5_000 } = {}) {
+        if (!instrument?.symbol || !timeframe || !this.historicalCandleService?.getCandles) return;
+        const key = `${instrument.symbol}:${timeframe}`;
+        const day = istDayKey();
+        const state = this.historyWarmState.get(key);
+        const existing = this.candleAggregator?.getHistory?.(instrument.symbol, timeframe) || [];
+        if (state?.ok && state.day === day && existing.length >= HISTORY_MIN_BARS) return;
+        if (state?.promise) {
+            await waitAtMost(state.promise, waitMs);
+            return;
+        }
+        if (state && state.day === day && Date.now() - state.at < HISTORY_RETRY_MS) return;
+
+        const promise = (async () => {
+            let ok = false;
+            try {
+                const res = await this.historicalCandleService.getCandles({
+                    exchange: instrument.exchange,
+                    symbol: instrument.symbol,
+                    symboltoken: instrument.token,
+                    interval: timeframe,
+                    allowBroker
+                });
+                const bars = Array.isArray(res) ? res : res?.candles;
+                if (Array.isArray(bars) && bars.length > 0) {
+                    this.candleAggregator?.seedFromHistory?.(instrument.symbol, timeframe, bars);
+                    // Fresh broker / disk history is complete even when short (a new contract).
+                    ok = Array.isArray(res) || res?.stale !== true || bars.length >= HISTORY_MIN_BARS;
+                }
+            } catch {
+                // Retried after HISTORY_RETRY_MS; live ticks keep building bars meanwhile.
+            }
+            this.historyWarmState.set(key, { at: Date.now(), day, ok });
+        })();
+        this.historyWarmState.set(key, { at: Date.now(), day, ok: false, promise });
+        await waitAtMost(promise, waitMs);
+    }
+
+    /** Symbol reference (exchange + token) for a candle event's symbol. */
+    instrumentForSymbol(symbol, rules = []) {
+        const wanted = String(symbol || '').trim().toUpperCase();
+        if (!wanted) return null;
+        for (const rule of rules) {
+            const inst = this.getSignalSourceInstrument(rule);
+            if (inst?.token && String(inst.symbol || '').trim().toUpperCase() === wanted) return inst;
+        }
+        const found = this.instrumentService?.getBySymbol?.(symbol);
+        return found?.token ? found : null;
     }
 
     /** The candle stream a rule listens to. Time-independent rules use the tick carrier only. */
@@ -572,12 +657,8 @@ export class CentralSignalManager extends EventEmitter {
 
         // Entry filters and brick charts (Renko / Line Break / P&F) need past candles even when
         // the rule itself enters at the start time, or the first checks would have no values.
-        const hasFilters = (Array.isArray(rule.entryFilters) ? rule.entryFilters : []).some((f) => f?.indicator && f.enabled !== false);
-        const needsHistory = this.usesCandles(rule) || hasFilters;
-        const needsMultiBarHistory = rule.entryTrigger?.mode === 'INDICATOR'
-            || rule.exitTrigger?.mode === 'INDICATOR'
-            || hasFilters
-            || ['heikin', 'renko', 'linebreak', 'pnf'].includes(rule.chartType);
+        const needsHistory = this.usesCandles(rule) || this.hasEntryFilters(rule);
+        const needsMultiBarHistory = this.needsMultiBarHistory(rule);
         const seen = new Set();
         for (const instrument of instruments) {
             if (!instrument?.symbol || seen.has(instrument.symbol)) continue;
@@ -590,24 +671,8 @@ export class CentralSignalManager extends EventEmitter {
                 // Best-effort subscription warm-up
             }
             if (!needsHistory) continue;
-            try {
-                const existing = this.candleAggregator?.getHistory?.(instrument.symbol, rule.timeframe) || [];
-                if (existing.length < 60 && this.historicalCandleService?.getCandles) {
-                    const res = await this.historicalCandleService.getCandles({
-                        exchange: instrument.exchange,
-                        symbol: instrument.symbol,
-                        symboltoken: instrument.token,
-                        interval: rule.timeframe,
-                        allowBroker: needsMultiBarHistory
-                    });
-                    const bars = Array.isArray(res) ? res : res?.candles;
-                    if (Array.isArray(bars) && bars.length > 0) {
-                        this.candleAggregator?.seedFromHistory?.(instrument.symbol, rule.timeframe, bars);
-                    }
-                }
-            } catch {
-                // Live ticks still aggregate candles even if historical warm-up fails
-            }
+            // Live ticks still aggregate candles if this fails; candle closes retry it.
+            await this.ensureSignalHistory(instrument, rule.timeframe, { allowBroker: needsMultiBarHistory, waitMs: 60_000 });
         }
     }
 
@@ -1782,6 +1847,18 @@ export class CentralSignalManager extends EventEmitter {
         const eventSymbol = String(event?.symbol || '').trim().toUpperCase();
         const eventToken = String(event?.symboltoken || '').trim();
         const candle = event?.candle;
+
+        // Before a close is judged, make sure the series behind it holds the chart's past
+        // candles (a load that failed at startup, e.g. before the broker login, is retried here).
+        if (isClose && eventSymbol) {
+            const historyRules = rules.filter((r) => this.isRuleActive(r)
+                && this.signalInterval(r) === event?.interval
+                && this.needsMultiBarHistory(r));
+            if (historyRules.length > 0) {
+                const inst = this.instrumentForSymbol(event.symbol, historyRules);
+                if (inst) await this.ensureSignalHistory(inst, event.interval);
+            }
+        }
 
         for (const rule of rules) {
             if (!this.isRuleActive(rule)) {

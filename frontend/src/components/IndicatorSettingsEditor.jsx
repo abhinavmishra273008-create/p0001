@@ -141,6 +141,17 @@ export const FILTER_OPTIONS = [
     { value: 'volume', label: 'Volume', bull: 'last candle volume above average', bear: 'last candle volume above average' }
 ];
 
+/**
+ * Period of the slow MA line when the automation crosses fast vs slow, else 0 (price vs fast).
+ * Mirrors the backend: the slow line counts only when enabled and different from the fast one.
+ */
+function slowLinePeriod(cfg, fastDefault) {
+    const lines = Array.isArray(cfg?.lines) ? cfg.lines : [];
+    const fast = Number(lines[0]?.period || fastDefault);
+    const slow = Number(lines[1]?.period || 50);
+    return lines[1]?.enabled && slow !== fast ? slow : 0;
+}
+
 /** Chart override that draws `keys` with the automation's settings (same values the rule trades on). */
 export function chartOverrideFromSettings(keys, s = {}) {
     if (!keys?.length) return null;
@@ -152,8 +163,8 @@ export function chartOverrideFromSettings(keys, s = {}) {
         if (key === 'psar') Object.assign(params, { psarStart: s.psar?.start ?? 0.02, psarIncrement: s.psar?.increment ?? 0.02, psarMax: s.psar?.maximum ?? 0.2 });
         if (key === 'hma') params.hma = s.hma?.period ?? 9;
         if (key === 'tema') params.tema = s.tema?.period ?? 9;
-        if (key === 'ema') params.ema = s.ema?.lines?.[0]?.period ?? 21;
-        if (key === 'sma') params.sma = s.sma?.lines?.[0]?.period ?? 20;
+        if (key === 'ema') Object.assign(params, { ema: s.ema?.lines?.[0]?.period ?? 21, ema2: slowLinePeriod(s.ema, 21) });
+        if (key === 'sma') Object.assign(params, { sma: s.sma?.lines?.[0]?.period ?? 20, sma2: slowLinePeriod(s.sma, 20) });
         if (key === 'rsi') Object.assign(params, { rsi: s.rsi?.period ?? 14, rsiOverbought: s.rsi?.overbought ?? 70, rsiOversold: s.rsi?.oversold ?? 30 });
         if (key === 'macd') Object.assign(params, { macdFast: s.macd?.fastPeriod ?? 12, macdSlow: s.macd?.slowPeriod ?? 26, macdSignal: s.macd?.signalPeriod ?? 9 });
         if (key === 'obv') params.obvSignal = s.obv?.signalPeriod ?? 20;
@@ -252,6 +263,7 @@ export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSa
             const latest = (await apiGet('/api/indicators/settings'))?.data || {};
             const merged = { ...latest };
             for (const key of keys) merged[key] = { ...(latest[key] || {}), ...(settings?.[key] || {}) };
+            merged.useLiveCandle = Boolean(settings?.useLiveCandle);
             const res = await apiPut('/api/indicators/settings', {
                 settings: merged,
                 summary: `Automation indicator settings: ${keys.join(', ')}`
@@ -283,6 +295,27 @@ export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSa
                 </button>
             </div>
             {!settings && !message && <p className="text-[11px] text-slate-500">Loading…</p>}
+            {settings && (
+                <div className="space-y-1 rounded border border-slate-800 bg-slate-900/60 p-2">
+                    <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-300">
+                        <input
+                            type="checkbox"
+                            checked={Boolean(settings.useLiveCandle)}
+                            onChange={(event) => {
+                                setSettings((current) => ({ ...current, useLiveCandle: event.target.checked }));
+                                setDirty(true);
+                                setMessage(null);
+                            }}
+                        />
+                        Act on the live (forming) candle
+                    </label>
+                    <p className="text-[10px] text-slate-500">
+                        {settings.useLiveCandle
+                            ? 'On: the signal fires the moment the chart shows it, even mid-candle (it can still undo before the candle closes).'
+                            : 'Off: the signal is checked only when the candle closes. A cross the chart shows mid-candle that undoes before the close is not traded.'}
+                    </p>
+                </div>
+            )}
             {settings && keys.map((key) => {
                 const spec = FIELDS[key];
                 return (

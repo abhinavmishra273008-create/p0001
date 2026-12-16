@@ -45,8 +45,8 @@ function setup() {
         { symbol: 'Nifty 50', token: '99926000', name: 'NIFTY', expiry: '', strike: null, lotSize: 1, instrumentType: 'AMXIDX', exchangeType: 1, exchange: 'NSE' },
         { symbol: 'SBIN-EQ', token: '3045', name: 'SBIN', expiry: '', strike: null, lotSize: 1, instrumentType: '', exchangeType: 1, exchange: 'NSE' },
         ...[24400, 24450, 24500, 24550, 24600].flatMap((strike) => [
-            { symbol: `NIFTY15DEC26${strike}CE`, token: `C${strike}`, name: 'NIFTY', expiry: '15DEC2026', strike, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' },
-            { symbol: `NIFTY15DEC26${strike}PE`, token: `P${strike}`, name: 'NIFTY', expiry: '15DEC2026', strike, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' }
+            { symbol: `NIFTY15DEC26${strike}CE`, token: `C${strike}`, name: 'NIFTY', expiry: '15DEC2099', strike, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' },
+            { symbol: `NIFTY15DEC26${strike}PE`, token: `P${strike}`, name: 'NIFTY', expiry: '15DEC2099', strike, lotSize: 75, instrumentType: 'OPTIDX', exchangeType: 2, exchange: 'NFO' }
         ])
     ];
     master.indexSymbols();
