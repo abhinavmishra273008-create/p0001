@@ -1,7 +1,10 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { apiGet, apiPost } from '../lib/api';
 import { TONE_TEXT, dayChange } from '../lib/priceTone';
+import { sameSymbol } from '../lib/symbols';
 import { LivePrice } from './LivePrice';
+import { NumberField } from './NumberField';
+import { riskSummary } from './RiskManagementPanel';
 import { computeOrderPnl, fillPrice } from '../lib/orderPnl';
 
 const formatOrderTime = (ord) => {
@@ -16,7 +19,24 @@ const pnlTone = (value) => (value > 0 ? 'text-emerald-400' : value < 0 ? 'text-r
 
 const isAutomatedOrder = (ord) => ord.automated === true || /^ALGO|AUTO/i.test(String(ord.ordertag || ''));
 
-export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOrderPlaced, onAutomateSymbol, initialTab = 'ticket' }) {
+/**
+ * Order ticket + order book. The ticket trades the symbol on the live chart: picking a
+ * symbol here switches the chart (`onSymbolChange`), and the chart's symbol fills the ticket.
+ * Risk rules are edited in one place (Algo Automation → Risk Management); this panel shows
+ * their status. `orders` / `riskStatus` come from the page's poller when given.
+ */
+export function TradingPanel({
+    selectedSymbol,
+    ticks,
+    brokerMode = 'PAPER',
+    onOrderPlaced,
+    onAutomateSymbol,
+    onSymbolChange = null,
+    onOpenRiskSettings = null,
+    riskStatus = null,
+    orders = null,
+    initialTab = 'ticket'
+}) {
     const [side, setSide] = useState('BUY');
     const [symbol, setSymbol] = useState(selectedSymbol || '');
     const [symbolSuggestions, setSymbolSuggestions] = useState([]);
@@ -29,17 +49,9 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
     const [showConfirm, setShowConfirm] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [feedback, setFeedback] = useState(null);
-    const [orderBook, setOrderBook] = useState([]);
+    const [ownOrders, setOwnOrders] = useState([]);
+    const orderBook = Array.isArray(orders) ? orders : ownOrders;
     const [activeTab, setActiveTab] = useState(initialTab === 'orders' ? 'orders' : 'ticket'); // 'ticket' | 'orders'
-    const [risk, setRisk] = useState({
-        ctc_enabled: false, ctc_trigger_points: 10,
-        sl_enabled: false, sl_points: 10,
-        pl_enabled: false, pl_trigger_amount: 1000, pl_lock_amount: 1000,
-        ue_enabled: false, ue_max_loss: 5000, ue_max_profit: 5000, ue_profit_mode: 'AMOUNT',
-        csl_enabled: false, csl_max_count: 3
-    });
-    const [riskStatus, setRiskStatus] = useState(null);
-    const riskDirtyRef = useRef(false);
 
     useEffect(() => {
         if (selectedSymbol) {
@@ -74,24 +86,27 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
     const estimatedValue = orderQuantity * (effectivePrice || 0);
 
     const fetchOrderBook = async () => {
+        if (Array.isArray(orders)) return; // the page polls the order book and passes it in
         try {
             const res = await apiGet('/api/trade/orders');
             if (res.ok && Array.isArray(res.data)) {
-                setOrderBook(res.data);
+                setOwnOrders(res.data);
             }
         } catch {
             // silent fail on orderbook poll
         }
     };
 
+    const ordersProvided = Array.isArray(orders);
     useEffect(() => {
-        if (activeTab === 'orders') {
+        if (activeTab === 'orders' && !ordersProvided) {
             void fetchOrderBook();
             // Paper orders are local and cheap to read: poll fast so automated fills show up promptly.
             const interval = setInterval(fetchOrderBook, brokerMode === 'PAPER' ? 3000 : 15000);
             return () => clearInterval(interval);
         }
-    }, [activeTab, brokerMode]);
+        return undefined;
+    }, [activeTab, brokerMode, ordersProvided]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const handleSubmitOrder = async () => {
         if (submitting) return;
@@ -117,6 +132,8 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                 message: `${brokerMode === 'PAPER' ? '📝 Paper' : '🟢 Real'} ${side} ${orderQuantity} ${payload.symbol} ${result.message ? `— ${result.message}` : 'placed'} · ID ${result.orderId || '-'} · ${roundTripMs}ms${brokerMs}`
             });
             setShowConfirm(false);
+            // The chart follows the ticket, so the new fill is drawn on the chart being watched.
+            if (onSymbolChange && !sameSymbol(payload.symbol, selectedSymbol)) onSymbolChange(payload.symbol);
             if (onOrderPlaced) onOrderPlaced(result);
             void fetchOrderBook();
         } catch (err) {
@@ -127,39 +144,6 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
             setShowConfirm(false);
         } finally {
             setSubmitting(false);
-        }
-    };
-
-    useEffect(() => {
-        void apiGet('/api/indicators/settings').then((res) => {
-            if (res?.data?.risk) setRisk((current) => ({ ...current, ...res.data.risk }));
-        }).catch(() => {});
-        void apiGet('/api/risk/status').then((res) => setRiskStatus(res)).catch(() => {});
-        const interval = setInterval(() => {
-            void apiGet('/api/risk/status').then((res) => {
-                setRiskStatus(res);
-                if (!riskDirtyRef.current && res?.settings) {
-                    setRisk((current) => ({ ...current, ...res.settings }));
-                }
-            }).catch(() => {});
-        }, 3000);
-        return () => clearInterval(interval);
-    }, []);
-
-    const updateRisk = (key, value) => {
-        riskDirtyRef.current = true;
-        setRisk((current) => ({ ...current, [key]: value }));
-    };
-
-    const saveRisk = async () => {
-        try {
-            await apiPost('/api/risk/settings', { risk });
-            riskDirtyRef.current = false;
-            setFeedback({ type: 'success', message: 'Risk settings saved & synced with Automation' });
-            const status = await apiGet('/api/risk/status');
-            setRiskStatus(status);
-        } catch (err) {
-            setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Risk settings save failed' });
         }
     };
 
@@ -298,6 +282,7 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                                             setSymbol(item.symbol);
                                             setLotSize(Math.max(1, Number(item.lotSize || 1)));
                                             setSymbolSuggestions([]);
+                                            onSymbolChange?.(item.symbol);
                                         }}
                                         className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800 border-b border-slate-800/60 last:border-0"
                                     >
@@ -356,13 +341,14 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                                 >
                                     -
                                 </button>
-                                <input
-                                    type="number"
-                                    min="1"
+                                <NumberField
+                                    min={1}
                                     step="1"
+                                    integer
                                     required
                                     value={quantity}
-                                    onChange={(e) => setQuantity(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                    onChange={setQuantity}
+                                    aria-label="Lots"
                                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-center text-sm text-slate-100"
                                 />
                                 <button
@@ -571,108 +557,28 @@ export function TradingPanel({ selectedSymbol, ticks, brokerMode = 'PAPER', onOr
                 </div>
             )}
 
-            {/* Risk Management Controls */}
-            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3 space-y-2 mt-4">
-                <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider">Risk Management</span>
-                    {riskStatus?.halted && (
-                        <span className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-bold text-rose-300">
-                            HALTED: {riskStatus.haltReason}
-                        </span>
+            {/* Risk status: the rules themselves are edited once, in Algo Automation */}
+            <div className={`mt-4 rounded-lg border p-2.5 text-[11px] ${riskStatus?.halted ? 'border-rose-500/40 bg-rose-950/30' : 'border-slate-800 bg-slate-950/50'}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold uppercase tracking-wider text-slate-300">Risk rules</span>
+                    {onOpenRiskSettings && (
+                        <button
+                            type="button"
+                            onClick={onOpenRiskSettings}
+                            className="rounded border border-cyan-500/40 px-2 py-0.5 text-[10px] font-bold text-cyan-300 hover:bg-cyan-500/10"
+                        >
+                            Edit risk rules
+                        </button>
                     )}
                 </div>
-
-                {/*
-                    Toggle and input fields for all 5 risk management settings
-                */}
-                {[
-                    { enabledKey: 'ctc_enabled', valueKey: 'ctc_trigger_points', label: 'CTC Trigger', unit: 'points' },
-                    { enabledKey: 'sl_enabled', valueKey: 'sl_points', label: 'Stop Loss', unit: 'points' },
-                    { enabledKey: 'pl_enabled', valueKey: 'pl_trigger_amount', label: 'Profit Lock Trigger', unit: '₹' },
-                    { enabledKey: 'ue_enabled', valueKey: 'ue_max_loss', label: 'Universal Max Loss', unit: '₹' },
-                    { enabledKey: 'csl_enabled', valueKey: 'csl_max_count', label: 'Consecutive SL Count', unit: 'hits' }
-                ].map(({ enabledKey, valueKey, label, unit }) => {
-                    const isEnabled = risk[enabledKey];
-                    return (
-                        <div key={enabledKey} className="grid grid-cols-[1fr_72px] items-center gap-2">
-                            <label className="flex items-center gap-2 text-[11px] text-slate-300">
-                                <input
-                                    type="checkbox"
-                                    checked={Boolean(isEnabled)}
-                                    onChange={(e) => updateRisk(enabledKey, e.target.checked)}
-                                    className="accent-cyan-500"
-                                />
-                                {label}
-                            </label>
-                            <input
-                                type="number"
-                                min={enabledKey === 'csl_enabled' ? '1' : '0'}
-                                value={risk[valueKey] ?? 0}
-                                onChange={(e) => updateRisk(valueKey, Number(e.target.value) || 0)}
-                                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                                title={unit}
-                            />
-                        </div>
-                    );
-                })}
-
-                <div className="grid grid-cols-2 gap-2">
-                    <label className="text-[10px] text-slate-400">
-                        Profit Lock Amount (₹)
-                        <input
-                            type="number"
-                            min="0"
-                            value={risk.pl_lock_amount}
-                            onChange={(e) => updateRisk('pl_lock_amount', Number(e.target.value) || 0)}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                        />
-                    </label>
-                    <label className="text-[10px] text-slate-400">
-                        <div className="flex items-center justify-between gap-1">
-                            <span>Universal Max Profit ({risk.ue_profit_mode === 'PERCENT' ? '%' : '₹'}, 0 off)</span>
-                            <span className="inline-flex rounded border border-slate-700 bg-slate-900 overflow-hidden">
-                                <button
-                                    type="button"
-                                    onClick={() => updateRisk('ue_profit_mode', 'AMOUNT')}
-                                    className={`px-1.5 py-0.5 text-[10px] font-bold ${
-                                        risk.ue_profit_mode !== 'PERCENT' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'
-                                    }`}
-                                >
-                                    ₹
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => updateRisk('ue_profit_mode', 'PERCENT')}
-                                    className={`px-1.5 py-0.5 text-[10px] font-bold ${
-                                        risk.ue_profit_mode === 'PERCENT' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'
-                                    }`}
-                                >
-                                    %
-                                </button>
-                            </span>
-                        </div>
-                        <input
-                            type="number"
-                            min="0"
-                            step={risk.ue_profit_mode === 'PERCENT' ? '0.1' : '1'}
-                            value={risk.ue_max_profit}
-                            onChange={(e) => updateRisk('ue_max_profit', Number(e.target.value) || 0)}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
-                        />
-                    </label>
-                </div>
-
-                <button
-                    type="button"
-                    onClick={saveRisk}
-                    className="w-full rounded-lg border border-cyan-500/40 bg-cyan-500/10 py-1.5 text-xs font-bold text-cyan-300 hover:bg-cyan-500/20"
-                >
-                    Save Risk Settings
-                </button>
-                {riskStatus?.consecutiveSlHits !== undefined && (
-                    <div className="text-[10px] text-slate-500">
-                        Consecutive SL: {riskStatus.consecutiveSlHits}
-                    </div>
+                <p className="mt-1 text-slate-400">{riskStatus?.settings ? riskSummary(riskStatus.settings) : 'Loading…'}</p>
+                {riskStatus?.halted && (
+                    <p className="mt-1 font-semibold text-rose-300">
+                        New entries are blocked ({riskStatus.haltReason}). Closing an open position still works; use Unlock in Risk rules to trade again.
+                    </p>
+                )}
+                {riskStatus?.settings?.csl_enabled && riskStatus?.consecutiveSlHits !== undefined && (
+                    <p className="mt-1 text-slate-500">Consecutive SL hits: {riskStatus.consecutiveSlHits}/{riskStatus.settings.csl_max_count}</p>
                 )}
             </div>
         </section>

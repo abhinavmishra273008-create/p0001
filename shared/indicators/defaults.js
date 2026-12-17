@@ -399,33 +399,37 @@ export function sanitizeIndicatorSettings(input) {
         };
     }
 
-    // Risk settings
+    // Risk settings. Every amount / points value accepts 0, which switches that one
+    // threshold off (e.g. Universal Exit with max loss 0 = profit target only). Negative or
+    // non-numeric values fall back to the default.
     {
         const rawRisk = input.risk && typeof input.risk === 'object' ? input.risk : {};
         const defRisk = defaults.risk;
-        const riskNumber = (key, fallback, allowZero = true) => {
-            const n = Number(rawRisk[key]);
-            if (!Number.isFinite(n) || n < 0 || (!allowZero && n <= 0)) {
-                if (rawRisk[key] !== undefined) warnings.push(`risk.${key} invalid; reverted to ${fallback}`);
+        const riskNumber = (key, fallback) => {
+            const raw = rawRisk[key];
+            const n = Number(raw);
+            if (raw === null || raw === '' || !Number.isFinite(n) || n < 0) {
+                if (raw !== undefined) warnings.push(`risk.${key} invalid; reverted to ${fallback}`);
                 return fallback;
             }
             return n;
         };
+        const riskBool = (key) => (typeof rawRisk[key] === 'boolean' ? rawRisk[key] : defRisk[key]);
         out.risk = {
-            ctc_enabled: typeof rawRisk.ctc_enabled === 'boolean' ? rawRisk.ctc_enabled : defRisk.ctc_enabled,
-            ctc_trigger_points: riskNumber('ctc_trigger_points', defRisk.ctc_trigger_points, false),
-            ctc_lock_points: riskNumber('ctc_lock_points', defRisk.ctc_lock_points, true),
-            sl_enabled: typeof rawRisk.sl_enabled === 'boolean' ? rawRisk.sl_enabled : defRisk.sl_enabled,
-            sl_points: riskNumber('sl_points', defRisk.sl_points, false),
-            pl_enabled: typeof rawRisk.pl_enabled === 'boolean' ? rawRisk.pl_enabled : defRisk.pl_enabled,
-            pl_trigger_amount: riskNumber('pl_trigger_amount', defRisk.pl_trigger_amount, false),
-            pl_lock_amount: riskNumber('pl_lock_amount', defRisk.pl_lock_amount, true),
-            ue_enabled: typeof rawRisk.ue_enabled === 'boolean' ? rawRisk.ue_enabled : defRisk.ue_enabled,
-            ue_max_loss: riskNumber('ue_max_loss', defRisk.ue_max_loss, false),
-            ue_max_profit: riskNumber('ue_max_profit', defRisk.ue_max_profit, true),
+            ctc_enabled: riskBool('ctc_enabled'),
+            ctc_trigger_points: riskNumber('ctc_trigger_points', defRisk.ctc_trigger_points),
+            ctc_lock_points: riskNumber('ctc_lock_points', defRisk.ctc_lock_points),
+            sl_enabled: riskBool('sl_enabled'),
+            sl_points: riskNumber('sl_points', defRisk.sl_points),
+            pl_enabled: riskBool('pl_enabled'),
+            pl_trigger_amount: riskNumber('pl_trigger_amount', defRisk.pl_trigger_amount),
+            pl_lock_amount: riskNumber('pl_lock_amount', defRisk.pl_lock_amount),
+            ue_enabled: riskBool('ue_enabled'),
+            ue_max_loss: riskNumber('ue_max_loss', defRisk.ue_max_loss),
+            ue_max_profit: riskNumber('ue_max_profit', defRisk.ue_max_profit),
             ue_profit_mode: rawRisk.ue_profit_mode === 'PERCENT' ? 'PERCENT' : 'AMOUNT',
-            csl_enabled: typeof rawRisk.csl_enabled === 'boolean' ? rawRisk.csl_enabled : defRisk.csl_enabled,
-            csl_max_count: Math.max(1, Math.round(riskNumber('csl_max_count', defRisk.csl_max_count, false)))
+            csl_enabled: riskBool('csl_enabled'),
+            csl_max_count: Math.max(1, Math.round(riskNumber('csl_max_count', defRisk.csl_max_count)))
         };
     }
 

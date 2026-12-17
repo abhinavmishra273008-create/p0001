@@ -67,7 +67,8 @@ const liveBroker = new LiveBroker(
 brokerRouter = new BrokerRouter({
     paperBroker,
     liveBroker,
-    initialMode: env.ENABLE_TRADING ? BROKER_MODES.PAPER : BROKER_MODES.PAPER
+    // Always start in paper mode; switching to live needs an explicit confirmation.
+    initialMode: BROKER_MODES.PAPER
 });
 
 const candleAggregator = new CandleAggregator();
@@ -198,7 +199,6 @@ const dashboardSessions = createDashboardSessionStore({
     ttlMs: SESSION_TTL_MS,
     onError: (error) => logError('Dashboard session store failed', { error: error instanceof Error ? error.message : String(error) })
 });
-let streamState = 'DISCONNECTED';
 
 const streamClient = new SmartStreamClient(sessionManager, {
     onTick: (symbol, tick) => {
@@ -229,7 +229,6 @@ const streamClient = new SmartStreamClient(sessionManager, {
         candleAggregator.processTick(symbol, tick);
     },
     onStatus: (state) => {
-        streamState = state;
         feedHealthManager.onBrokerStateChange(state);
     },
     onError: (message) => {
@@ -242,13 +241,10 @@ const orderStreamClient = new OrderStreamClient(sessionManager, {
     onUpdate: (update) => {
         void durableOrderStore.applyOrderUpdate(update).then((intent) => {
             if (!intent) return;
-            if (String(intent.status).toUpperCase() === 'COMPLETE') {
-                const sym = String(intent.params?.tradingsymbol || '').toUpperCase();
-                const orderSide = String(intent.params?.transactiontype || '').toUpperCase();
-                const existing = riskManagementService.positions.get(sym);
-                if (existing && orderSide && existing.side !== orderSide) {
-                    riskManagementService.removePosition(sym, 'ORDER_COMPLETE');
-                }
+            // Risk tracking already netted this order when it was placed; the broker's
+            // position book now has the real fill, so reconcile against it.
+            const status = String(intent.status).toUpperCase();
+            if (status === 'COMPLETE' || status === 'REJECTED' || status === 'CANCELLED') {
                 void brokerReconciliationService.reconcile();
             }
             const payload = JSON.stringify({ type: 'order:update', order: intent, update });

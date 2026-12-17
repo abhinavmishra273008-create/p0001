@@ -4,7 +4,6 @@ import { SessionManager } from '../auth/sessionManager.js';
 import { PaperBroker } from '../broker/paperBroker.js';
 import { LiveBroker } from '../broker/liveBroker.js';
 import { BrokerRouter, BROKER_MODES } from '../broker/brokerAdapter.js';
-import { SecureAccountStore } from './secureAccountStore.js';
 import { brokerCall } from '../broker/angelRateGate.js';
 import { env } from '../config.js';
 
@@ -231,9 +230,15 @@ export class MultiAccountManager extends EventEmitter {
         }
     }
 
-    async executeOrder({ accountId = null, riskService = null, primaryRouter = null, bypassRisk = false, isExit = false, params = {} }) {
-        if (!bypassRisk && riskService && !riskService.canTrade()) {
-            return { status: 'REJECTED', error: 'Risk halt active' };
+    /**
+     * Places an order and registers the fill with risk management. `entryPrice` is the price
+     * to track the position at when the order itself carries none (a live MARKET order).
+     * A halt only blocks orders that add exposure: closing a tracked position is allowed.
+     */
+    async executeOrder({ accountId = null, riskService = null, primaryRouter = null, bypassRisk = false, isExit = false, entryPrice = 0, params = {} }) {
+        const reducing = Boolean(riskService?.isReducingOrder?.(params.tradingsymbol, params.transactiontype, params.quantity));
+        if (!bypassRisk && !isExit && !reducing && riskService && !riskService.canTrade()) {
+            return { status: 'REJECTED', error: 'Trading halted by risk management' };
         }
 
         let account = null;
@@ -264,7 +269,7 @@ export class MultiAccountManager extends EventEmitter {
                 // A paper LIMIT order is not exposure until it fills.
                 paperBroker.onOrderFilled(response.data.orderid, (_order, fillPrice) => registerEntry(fillPrice));
             } else {
-                registerEntry(params.price);
+                registerEntry(Number(params.price) > 0 ? params.price : entryPrice);
             }
         }
         return {

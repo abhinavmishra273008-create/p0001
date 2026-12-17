@@ -4,6 +4,8 @@ import { AutomationChart } from './AutomationChart';
 import { UNDERLYING_KEY } from './OptionChain';
 import { sameSymbol } from '../lib/symbols';
 import { chartOverrideFromSettings, FILTER_OPTIONS, IndicatorSettingsEditor, indicatorKeyForCondition } from './IndicatorSettingsEditor';
+import { NumberField } from './NumberField';
+import { RiskManagementPanel } from './RiskManagementPanel';
 
 const DEFAULT_RULE = {
     id: 'default',
@@ -203,97 +205,6 @@ function describeRule(item) {
     return item?.tradingsymbol || item?.id || 'Unconfigured Rule';
 }
 
-const DEFAULT_RISK = {
-    sl_enabled: false,
-    sl_points: 10,
-    ctc_enabled: false,
-    ctc_trigger_points: 10,
-    ctc_lock_points: 0,
-    pl_enabled: false,
-    pl_trigger_amount: 1000,
-    pl_lock_amount: 500,
-    ue_enabled: false,
-    ue_max_loss: 5000,
-    ue_max_profit: 5000,
-    ue_profit_mode: 'AMOUNT',
-    csl_enabled: false,
-    csl_max_count: 3
-};
-
-const pts = (n) => Number(Number(n || 0).toFixed(2));
-const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
-
-/** Plain-language explanation of the 5 risk controls, with an example using the current values. */
-function RiskGuide({ risk }) {
-    const entry = 100;
-    const qty = 75;
-    const sl = pts(risk.sl_points);
-    const trig = pts(risk.ctc_trigger_points);
-    let lock = pts(risk.ctc_lock_points);
-    if (trig > 0 && lock >= trig) lock = trig / 2;
-    const plTrig = Number(risk.pl_trigger_amount || 0);
-    const plLock = Number(risk.pl_lock_amount || 0);
-    const profitUnit = risk.ue_profit_mode === 'PERCENT' ? `${risk.ue_max_profit}% of capital` : inr(risk.ue_max_profit);
-
-    const items = [
-        {
-            title: '1. Stop Loss',
-            on: risk.sl_enabled,
-            what: 'Closes a trade when price moves the set number of points against your entry. This caps the loss on every single trade.',
-            example: `Buy at ${entry}, SL ${sl} pts → exits if price falls to ${pts(entry - sl)} (loss ${inr(sl * qty)} on ${qty} qty). Counts as an "SL hit".`
-        },
-        {
-            title: '2. Cost-to-Cost (CTC)',
-            on: risk.ctc_enabled,
-            what: 'Once the trade is in profit by "Activate at" points, the stop moves up to entry + "Move stop to" points. From then on a winning trade cannot turn into a loss. It replaces the stop loss for that trade and is not counted as an SL hit.',
-            example: `Buy at ${entry}. When price reaches ${pts(entry + trig)}, the stop moves to ${pts(entry + lock)}${lock > 0 ? ` (locks ${inr(lock * qty)})` : ' (exact cost, no loss)'}. If price then falls back to ${pts(entry + lock)}, the trade exits.`
-        },
-        {
-            title: '3. Profit Lock (₹ per trade)',
-            on: risk.pl_enabled,
-            what: 'Watches the rupee profit of each open trade. When it reaches "Trigger ₹" the lock arms; if the profit then drops back to "Lock ₹" or below, the trade exits and keeps that profit. Keep Lock lower than Trigger.',
-            example: `Trigger ${inr(plTrig)}, Lock ${inr(plLock)}: profit touches ${inr(plTrig)} → armed; if it falls to ${inr(plLock)} the trade closes with about ${inr(plLock)} profit.`
-        },
-        {
-            title: '4. Universal Exit (whole day)',
-            on: risk.ue_enabled,
-            what: "Watches the day's total P&L across all positions. When it reaches the max loss or the max profit, every open position is closed and trading stops for the rest of the day.",
-            example: `Day P&L ≤ -${inr(risk.ue_max_loss)} or ≥ ${profitUnit} → exit everything and halt. Use "Unlock" to trade again the same day.`
-        },
-        {
-            title: '5. Max SL Hits',
-            on: risk.csl_enabled,
-            what: 'Counts stop-loss exits in a row. When the count reaches the limit, no new trades are taken for the rest of the day. Open trades stay protected. A profit-lock exit resets the count; CTC exits do not change it.',
-            example: `Limit ${risk.csl_max_count}: after ${risk.csl_max_count} SL hits in a row, automation stops entering until tomorrow (or "Unlock").`
-        }
-    ];
-
-    return (
-        <details className="rounded border border-slate-800 bg-slate-950/60 p-2.5">
-            <summary className="cursor-pointer select-none text-[11px] font-bold text-cyan-300">
-                What do these 5 risk controls do? (example with your numbers)
-            </summary>
-            <div className="mt-2 grid gap-2 md:grid-cols-2 lg:grid-cols-3">
-                {items.map((item) => (
-                    <div key={item.title} className="rounded border border-slate-800 bg-slate-900/60 p-2">
-                        <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold text-slate-200">{item.title}</span>
-                            <span className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${item.on ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-500'}`}>
-                                {item.on ? 'ON' : 'OFF'}
-                            </span>
-                        </div>
-                        <p className="mt-1 text-[11px] leading-snug text-slate-400">{item.what}</p>
-                        <p className="mt-1 text-[11px] leading-snug text-slate-300">{item.example}</p>
-                    </div>
-                ))}
-                <div className="rounded border border-slate-800 bg-slate-900/60 p-2 text-[11px] leading-snug text-slate-400">
-                    <span className="font-bold text-slate-200">Order they are checked on every price tick:</span> Stop Loss (or the CTC stop once active) → Cost-to-Cost → Profit Lock. Universal Exit is checked for the whole account at most once a second. The SL, CTC activation and profit-lock levels of an open automated trade are drawn on the Automated Chart.
-                </div>
-            </div>
-        </details>
-    );
-}
-
 export function AlgoAutomationPanel({
     selectedSymbol = '',
     preset = null,
@@ -306,7 +217,6 @@ export function AlgoAutomationPanel({
     const [status, setStatus] = useState({ enabled: false, masterEnabled: false, activeRuleCount: 0, stopAll: false, ruleStates: {}, legContracts: {}, entriesToday: {}, risk: null, rules: [] });
     const [statusLoaded, setStatusLoaded] = useState(false);
     const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
-    const [riskForm, setRiskForm] = useState(DEFAULT_RISK);
     const [automationIndicatorSettings, setAutomationIndicatorSettings] = useState(null);
     const [underlyings, setUnderlyings] = useState(FALLBACK_UNDERLYINGS);
     const [underlyingQuery, setUnderlyingQuery] = useState('');
@@ -319,13 +229,21 @@ export function AlgoAutomationPanel({
     const [resolvingStrike, setResolvingStrike] = useState(false);
     const [syncingMaster, setSyncingMaster] = useState(false);
     const [busy, setBusy] = useState(false);
-    const [riskBusy, setRiskBusy] = useState(false);
     const [error, setError] = useState('');
     const [savedMsg, setSavedMsg] = useState('');
+    // `ruleDirty` (state) re-renders the chart when edits start or are saved; the ref gives
+    // async handlers the current value.
+    const [ruleDirty, setRuleDirty] = useState(false);
     const dirtyRef = useRef(false);
-    const riskDirtyRef = useRef(false);
     const initializedRef = useRef(false);
     const appliedPresetRef = useRef(0);
+    const riskPanelRef = useRef(null);
+    const indicatorEditorRef = useRef(null);
+
+    const markDirty = (value) => {
+        dirtyRef.current = value;
+        setRuleDirty(value);
+    };
 
     const applyStoredRule = (stored) => {
         if (!stored) return;
@@ -355,22 +273,19 @@ export function AlgoAutomationPanel({
             const nextStatus = await apiGet('/api/algo/status');
             setStatus(nextStatus);
             setStatusLoaded(true);
-            if (!riskDirtyRef.current && nextStatus?.risk?.settings) {
-                setRiskForm((prev) => ({ ...prev, ...nextStatus.risk.settings }));
-            }
             const rulesList = Array.isArray(nextStatus.rules) ? nextStatus.rules : [];
             if (forceSyncRuleId) {
                 const match = rulesList.find((item) => item.id === forceSyncRuleId);
                 if (match) {
                     applyStoredRule(match);
                     initializedRef.current = true;
-                    dirtyRef.current = false;
+                    markDirty(false);
                 }
             } else if (!initializedRef.current && !dirtyRef.current && rulesList.length > 0) {
                 const stored = rulesList.find((item) => item.enabled) || rulesList[0];
                 applyStoredRule(stored);
                 initializedRef.current = true;
-                dirtyRef.current = false;
+                markDirty(false);
             }
         } catch {
             // Keep last known status visible.
@@ -412,7 +327,7 @@ export function AlgoAutomationPanel({
         // would reuse the id 'default' and overwrite an existing rule.
         if (!preset?.key || !statusLoaded || appliedPresetRef.current === preset.key) return;
         appliedPresetRef.current = preset.key;
-        dirtyRef.current = true;
+        markDirty(true);
         initializedRef.current = true;
         setError('');
         setSavedMsg('');
@@ -534,18 +449,23 @@ export function AlgoAutomationPanel({
         setResolvingStrike(true);
         setStrikeError('');
         try {
+            // By delta, both sides are resolved: the chart shows the CE (+Δ) and PE (-Δ) strikes.
             const res = await apiPost('/api/algo/resolve-strike', {
                 underlying: strikeSel.underlying,
                 expiry: strikeSel.expiry || undefined,
-                optionType: strikeSel.optionType,
+                optionType: strikeSel.mode === 'DELTA' ? 'BOTH' : strikeSel.optionType,
                 mode: strikeSel.mode,
                 moneyness: strikeSel.moneyness,
                 targetDelta: Number(strikeSel.targetDelta || 0.5),
                 strikePrice: Number(strikeSel.strikePrice || 0)
             });
-            setResolvedStrike(res?.contract || null);
+            const single = strikeSel.optionType === 'PE' || strikeSel.optionType === 'CE' ? strikeSel.optionType : null;
+            const bothRequested = strikeSel.mode === 'DELTA' || strikeSel.optionType === 'BOTH';
+            const traded = single && bothRequested ? (res?.contracts?.[single] || null) : (res?.contract || null);
+            setResolvedStrike(traded);
             setResolvedContracts(res?.contracts || null);
             setResolvedSpot(res?.spotInstrument || null);
+            if (single && !traded) setStrikeError(`No ${single} strike found near Δ ${strikeSel.targetDelta}`);
         } catch (err) {
             setResolvedStrike(null);
             setResolvedContracts(null);
@@ -579,10 +499,6 @@ export function AlgoAutomationPanel({
         rule.strikeSelection?.strikePrice
     ]);
 
-    const riskSettings = status.risk?.settings || {};
-    const maxLossRemaining = riskSettings.ue_enabled
-        ? Math.max(0, Number(riskSettings.ue_max_loss || 0) - Math.abs(Math.min(0, Number(status.risk?.dayPnl || 0))))
-        : null;
     const masterOn = Boolean(status.masterEnabled ?? status.enabled);
     const savedRule = (Array.isArray(status.rules) ? status.rules : []).find((item) => item.id === rule.id) || null;
     const currentState = status.ruleStates?.[rule.id] || (savedRule?.enabled && masterOn ? 'WAITING_FOR_START_TIME' : 'DISABLED');
@@ -639,7 +555,7 @@ export function AlgoAutomationPanel({
                     === String(rule.strikeSelection?.underlying || '').toUpperCase();
             // A saved, unedited rule shows the contract the backend is trading right now
             // (it re-picks the ATM strike as the spot moves); the preview is only for edits.
-            const liveContract = savedMatchesUnderlying && !dirtyRef.current ? savedContract : null;
+            const liveContract = savedMatchesUnderlying && !ruleDirty ? savedContract : null;
             const contract = liveContract || chosenContract;
             const chosenSym = contract?.symbol || entry?.symbol || '';
             if (!chosenSym) return;
@@ -690,6 +606,16 @@ export function AlgoAutomationPanel({
                 const previewSingle = resolvedContracts?.[type]
                     || (resolvedStrike?.optionType === type ? resolvedStrike : null);
                 addOptionLeg(type, previewSingle, legs[type], entries[rule.id]);
+                // By delta, the other side's strike at the same delta is charted next to it.
+                const other = type === 'CE' ? 'PE' : 'CE';
+                if (rule.strikeSelection.mode === 'DELTA' && resolvedContracts?.[other]?.symbol) {
+                    const before = list.length;
+                    addOptionLeg(other, resolvedContracts[other], null, null);
+                    if (list.length > before) {
+                        const leg = list[list.length - 1];
+                        list[list.length - 1] = { ...leg, label: `${leg.label} · same Δ (reference)`, reference: true };
+                    }
+                }
             }
             const savedSpot = status.spotInstruments?.[rule.id];
             const spot = resolvedSpot?.symbol ? resolvedSpot : savedSpot;
@@ -742,7 +668,8 @@ export function AlgoAutomationPanel({
         status.spotInstruments,
         resolvedContracts,
         resolvedStrike,
-        resolvedSpot
+        resolvedSpot,
+        ruleDirty
     ]);
 
     const stateLabel = useMemo(() => {
@@ -768,7 +695,7 @@ export function AlgoAutomationPanel({
     }, [status.stopAll, savedRule, masterOn, currentState, status.risk?.halted, status.risk?.haltReason]);
 
     const updateRuleField = (updater) => {
-        dirtyRef.current = true;
+        markDirty(true);
         setSavedMsg('');
         setRule(updater);
     };
@@ -799,83 +726,23 @@ export function AlgoAutomationPanel({
         }
     };
 
-    const saveRiskSettings = async (silent = false) => {
-        setRiskBusy(true);
-        if (!silent) {
-            setError('');
-            setSavedMsg('');
-        }
-        try {
-            const res = await apiPost('/api/risk/settings', { risk: riskForm });
-            if (res?.risk) {
-                setRiskForm((prev) => ({ ...prev, ...res.risk }));
-            }
-            riskDirtyRef.current = false;
-            if (!silent) {
-                setSavedMsg('Risk management rules saved & active simultaneously on all automated/open positions');
-                await refresh(null);
-            }
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to save risk settings');
-            throw err;
-        } finally {
-            setRiskBusy(false);
-        }
-    };
-
-    const updateRiskField = (key, value) => {
-        riskDirtyRef.current = true;
-        setSavedMsg('');
-        setRiskForm((prev) => ({ ...prev, [key]: value }));
-    };
-
-    const unlockRiskHalt = async () => {
-        setRiskBusy(true);
-        setError('');
-        setSavedMsg('');
-        try {
-            await apiPost('/api/risk/reset-day', {});
-            setSavedMsg('Risk halt unlocked — automation & trading resumed');
-            await refresh(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to unlock risk halt');
-        } finally {
-            setRiskBusy(false);
-        }
-    };
-
-    const emergencyExitAll = async () => {
-        setRiskBusy(true);
-        setError('');
-        setSavedMsg('');
-        try {
-            await apiPost('/api/risk/exit-all', {});
-            setSavedMsg('Emergency exit dispatched for all tracked risk positions');
-            await refresh(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to exit positions');
-        } finally {
-            setRiskBusy(false);
-        }
-    };
-
     const save = async (overrideEnabled = null) => {
         setBusy(true);
         setError('');
         setSavedMsg('');
         try {
-            if (riskDirtyRef.current) {
-                await saveRiskSettings(true);
-            }
+            // One click saves everything on screen: risk rules, indicator inputs and the rule.
+            await riskPanelRef.current?.saveIfDirty();
+            await indicatorEditorRef.current?.saveIfDirty();
             // "Save Rule" keeps the rule's own switch; only "Save & Enable" turns it on.
             const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean(savedRule?.enabled ?? rule.enabled);
             const payload = { ...rule, enabled: shouldEnable };
             const res = await apiPost('/api/algo/rules', payload);
             if (res?.rule) applyStoredRule(res.rule);
-            dirtyRef.current = false;
+            markDirty(false);
             initializedRef.current = true;
             setSuggestions([]);
-            setSavedMsg(`Rule & Risk synced (${describeRule(res?.rule || payload)})`);
+            setSavedMsg(`Saved: ${describeRule(res?.rule || payload)} (rule, indicator settings and risk rules)`);
             await refresh(res?.rule?.id || rule.id);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to save automation rule');
@@ -890,9 +757,8 @@ export function AlgoAutomationPanel({
         setError('');
         setSavedMsg('');
         try {
-            if (riskDirtyRef.current) {
-                await saveRiskSettings(true);
-            }
+            await riskPanelRef.current?.saveIfDirty();
+            await indicatorEditorRef.current?.saveIfDirty();
             const rulesList = Array.isArray(status.rules) ? status.rules : [];
             // Turning ON with an unsaved/edited rule on screen: save it (switched on) first.
             if (nextEnabled && (rulesList.length === 0 || dirtyRef.current)) {
@@ -901,7 +767,7 @@ export function AlgoAutomationPanel({
                 }
                 const saved = await apiPost('/api/algo/rules', { ...rule, enabled: true });
                 if (saved?.rule) applyStoredRule(saved.rule);
-                dirtyRef.current = false;
+                markDirty(false);
                 initializedRef.current = true;
             }
             const res = await apiPost('/api/algo/master', { enabled: nextEnabled });
@@ -931,7 +797,7 @@ export function AlgoAutomationPanel({
             setSavedMsg(!item.enabled
                 ? `${label} switched ON${masterOn ? '' : ' — turn the Automation master ON to start it'}`
                 : `${label} switched OFF`);
-            if (item.id === rule.id) dirtyRef.current = false;
+            if (item.id === rule.id) markDirty(false);
             await refresh(item.id === rule.id ? item.id : null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to toggle rule');
@@ -965,7 +831,7 @@ export function AlgoAutomationPanel({
         try {
             await apiDelete(`/api/algo/rules/${encodeURIComponent(id)}`);
             if (rule.id === id) {
-                dirtyRef.current = false;
+                markDirty(false);
                 setRule({ ...DEFAULT_RULE, id: 'default', tradingsymbol: selectedSymbol });
             }
             await refresh(null);
@@ -977,7 +843,7 @@ export function AlgoAutomationPanel({
     };
 
     const startNewRule = () => {
-        dirtyRef.current = true;
+        markDirty(true);
         setError('');
         setSavedMsg('');
         setRule({
@@ -1090,7 +956,7 @@ export function AlgoAutomationPanel({
                                     <button
                                         type="button"
                                         onClick={() => {
-                                            dirtyRef.current = false;
+                                            markDirty(false);
                                             applyStoredRule(item);
                                         }}
                                         className="min-w-0 flex-1 text-left"
@@ -1152,294 +1018,8 @@ export function AlgoAutomationPanel({
                 addCandleListener={addCandleListener}
             />
 
-            {/* Simultaneous Risk Management Engine Under Automation */}
-            <div className="space-y-3 rounded-lg border border-cyan-500/30 bg-cyan-950/15 p-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-cyan-500/20 pb-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-cyan-300">Simultaneous Risk Management (Runs Live With Automation)</span>
-                        <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold border ${
-                            status.risk?.halted
-                                ? 'border-rose-500/40 bg-rose-500/20 text-rose-300'
-                                : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                        }`}>
-                            {status.risk?.halted ? `HALTED: ${status.risk.haltReason}` : 'ACTIVE & PROTECTING LIVE TICKS'}
-                        </span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                        {status.risk?.halted && (
-                            <button
-                                type="button"
-                                disabled={riskBusy}
-                                onClick={() => void unlockRiskHalt()}
-                                className="rounded bg-amber-500 hover:bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
-                            >
-                                Unlock &amp; Resume
-                            </button>
-                        )}
-                        {(status.risk?.positions?.length || 0) > 0 && (
-                            <button
-                                type="button"
-                                disabled={riskBusy}
-                                onClick={() => void emergencyExitAll()}
-                                className="rounded bg-rose-500 hover:bg-rose-400 px-2.5 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
-                            >
-                                Exit All ({status.risk.positions.length})
-                            </button>
-                        )}
-                        <button
-                            type="button"
-                            disabled={riskBusy}
-                            onClick={() => void saveRiskSettings(false)}
-                            className="rounded bg-cyan-500 hover:bg-cyan-400 px-3 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
-                        >
-                            {riskBusy ? 'Syncing...' : 'Save & Apply Risk Rules'}
-                        </button>
-                    </div>
-                </div>
-
-                {/* Live Summary Metrics */}
-                <div className="grid gap-2 sm:grid-cols-4">
-                    <div className="rounded border border-slate-800 bg-slate-950/60 p-2">
-                        <span className="text-[11px] text-slate-400">Live Day P&amp;L</span>
-                        <div className={`mt-0.5 font-bold ${Number(status.risk?.dayPnl || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                            ₹{Number(status.risk?.dayPnl || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                        </div>
-                    </div>
-                    <div className="rounded border border-slate-800 bg-slate-950/60 p-2">
-                        <span className="text-[11px] text-slate-400">Max Daily Loss Remaining</span>
-                        <div className="mt-0.5 font-bold text-slate-200">
-                            {maxLossRemaining == null ? 'Not enabled' : `₹${maxLossRemaining.toLocaleString('en-IN')}`}
-                        </div>
-                    </div>
-                    <div className="rounded border border-slate-800 bg-slate-950/60 p-2">
-                        <span className="text-[11px] text-slate-400">Active Stop Loss / CTC</span>
-                        <div className="mt-0.5 font-bold text-slate-200">
-                            {riskForm.sl_enabled ? `SL ${riskForm.sl_points} pts` : 'SL Off'}
-                            {' · '}
-                            {riskForm.ctc_enabled
-                                ? `CTC at +${riskForm.ctc_trigger_points} → stop ${Number(riskForm.ctc_lock_points || 0) > 0 ? `+${riskForm.ctc_lock_points}` : 'at cost'}`
-                                : 'CTC Off'}
-                        </div>
-                    </div>
-                    <div className="rounded border border-slate-800 bg-slate-950/60 p-2">
-                        <span className="text-[11px] text-slate-400">Consecutive SL Hits</span>
-                        <div className="mt-0.5 font-bold text-slate-200">
-                            {Number(status.risk?.consecutiveSlHits || 0)}
-                            {riskForm.csl_enabled ? ` / ${riskForm.csl_max_count} max` : ' (limit off)'}
-                        </div>
-                    </div>
-                </div>
-
-                {/* All 5 Risk Controls Directly Under Automation */}
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
-                    <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
-                        <label className="flex items-center gap-2 font-semibold text-slate-200">
-                            <input
-                                type="checkbox"
-                                checked={Boolean(riskForm.sl_enabled)}
-                                onChange={(e) => updateRiskField('sl_enabled', e.target.checked)}
-                                className="accent-cyan-500"
-                            />
-                            Stop Loss (pts)
-                        </label>
-                        <input
-                            type="number"
-                            min="0"
-                            step="0.5"
-                            value={riskForm.sl_points ?? 0}
-                            onChange={(e) => updateRiskField('sl_points', Math.max(0, Number(e.target.value) || 0))}
-                            className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </div>
-
-                    <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
-                        <label className="flex items-center gap-2 font-semibold text-slate-200">
-                            <input
-                                type="checkbox"
-                                checked={Boolean(riskForm.ctc_enabled)}
-                                onChange={(e) => updateRiskField('ctc_enabled', e.target.checked)}
-                                className="accent-cyan-500"
-                            />
-                            Cost-to-Cost (pts)
-                        </label>
-                        <div className="grid grid-cols-2 gap-1">
-                            <label className="block text-[10px] text-slate-500">Activate at +
-                                <input
-                                    type="number"
-                                    min="0"
-                                    step="0.5"
-                                    title="Price must move this many points in your favour before cost-to-cost starts"
-                                    value={riskForm.ctc_trigger_points ?? 0}
-                                    onChange={(e) => updateRiskField('ctc_trigger_points', Math.max(0, Number(e.target.value) || 0))}
-                                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                                />
-                            </label>
-                            <label className="block text-[10px] text-slate-500">Move stop to +
-                                <input
-                                    type="number"
-                                    min="0"
-                                    step="0.5"
-                                    title="Where the stop moves once active: 0 = exact entry (cost), 2 = entry + 2 points"
-                                    value={riskForm.ctc_lock_points ?? 0}
-                                    onChange={(e) => updateRiskField('ctc_lock_points', Math.max(0, Number(e.target.value) || 0))}
-                                    className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                                />
-                            </label>
-                        </div>
-                        {Number(riskForm.ctc_lock_points || 0) >= Number(riskForm.ctc_trigger_points || 0) && Number(riskForm.ctc_trigger_points || 0) > 0 && (
-                            <div className="text-[10px] text-amber-300">"Move stop to" must be below "Activate at"; it will be capped at half the trigger.</div>
-                        )}
-                    </div>
-
-                    <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
-                        <label className="flex items-center gap-2 font-semibold text-slate-200">
-                            <input
-                                type="checkbox"
-                                checked={Boolean(riskForm.pl_enabled)}
-                                onChange={(e) => updateRiskField('pl_enabled', e.target.checked)}
-                                className="accent-cyan-500"
-                            />
-                            Profit Lock (₹)
-                        </label>
-                        <div className="grid grid-cols-2 gap-1">
-                            <input
-                                type="number"
-                                min="0"
-                                title="Trigger Profit (₹)"
-                                placeholder="Trigger"
-                                value={riskForm.pl_trigger_amount ?? 0}
-                                onChange={(e) => updateRiskField('pl_trigger_amount', Math.max(0, Number(e.target.value) || 0))}
-                                className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                            />
-                            <input
-                                type="number"
-                                min="0"
-                                title="Lock Floor (₹)"
-                                placeholder="Lock"
-                                value={riskForm.pl_lock_amount ?? 0}
-                                onChange={(e) => updateRiskField('pl_lock_amount', Math.max(0, Number(e.target.value) || 0))}
-                                className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                            />
-                        </div>
-                        <div className="text-[10px] text-slate-500">Trigger ₹ / Lock ₹</div>
-                    </div>
-
-                    <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
-                        <div className="flex items-center justify-between gap-1">
-                            <label className="flex items-center gap-1.5 font-semibold text-slate-200">
-                                <input
-                                    type="checkbox"
-                                    checked={Boolean(riskForm.ue_enabled)}
-                                    onChange={(e) => updateRiskField('ue_enabled', e.target.checked)}
-                                    className="accent-cyan-500"
-                                />
-                                Universal Exit
-                            </label>
-                            <span className="inline-flex rounded border border-slate-700 bg-slate-900 overflow-hidden">
-                                <button
-                                    type="button"
-                                    onClick={() => updateRiskField('ue_profit_mode', 'AMOUNT')}
-                                    className={`px-1.5 py-0.5 text-[10px] font-bold ${riskForm.ue_profit_mode !== 'PERCENT' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
-                                >
-                                    ₹
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => updateRiskField('ue_profit_mode', 'PERCENT')}
-                                    className={`px-1.5 py-0.5 text-[10px] font-bold ${riskForm.ue_profit_mode === 'PERCENT' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
-                                >
-                                    %
-                                </button>
-                            </span>
-                        </div>
-                        <div className="grid grid-cols-2 gap-1">
-                            <input
-                                type="number"
-                                min="0"
-                                title="Max Daily Loss (₹)"
-                                value={riskForm.ue_max_loss ?? 0}
-                                onChange={(e) => updateRiskField('ue_max_loss', Math.max(0, Number(e.target.value) || 0))}
-                                className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                            />
-                            <input
-                                type="number"
-                                min="0"
-                                step={riskForm.ue_profit_mode === 'PERCENT' ? '0.1' : '1'}
-                                title={`Max Daily Profit (${riskForm.ue_profit_mode === 'PERCENT' ? '%' : '₹'})`}
-                                value={riskForm.ue_max_profit ?? 0}
-                                onChange={(e) => updateRiskField('ue_max_profit', Math.max(0, Number(e.target.value) || 0))}
-                                className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                            />
-                        </div>
-                        <div className="text-[10px] text-slate-500">Max Loss ₹ / Profit {riskForm.ue_profit_mode === 'PERCENT' ? '%' : '₹'}</div>
-                    </div>
-
-                    <div className="rounded border border-slate-800 bg-slate-950/70 p-2.5 space-y-1.5">
-                        <label className="flex items-center gap-2 font-semibold text-slate-200">
-                            <input
-                                type="checkbox"
-                                checked={Boolean(riskForm.csl_enabled)}
-                                onChange={(e) => updateRiskField('csl_enabled', e.target.checked)}
-                                className="accent-cyan-500"
-                            />
-                            Max SL Hits
-                        </label>
-                        <input
-                            type="number"
-                            min="1"
-                            step="1"
-                            value={riskForm.csl_max_count ?? 3}
-                            onChange={(e) => updateRiskField('csl_max_count', Math.max(1, parseInt(e.target.value, 10) || 1))}
-                            className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </div>
-                </div>
-
-                <RiskGuide risk={riskForm} />
-
-                {/* Live Protected Open Positions Monitor */}
-                {(status.risk?.positions?.length || 0) > 0 && (
-                    <div className="overflow-x-auto rounded border border-slate-800 bg-slate-950/80 p-2">
-                        <div className="mb-1.5 text-[11px] font-bold text-slate-300">
-                            Live Positions Under Simultaneous Risk + Algo Protection ({status.risk.positions.length})
-                        </div>
-                        <table className="w-full text-left text-[11px]">
-                            <thead>
-                                <tr className="border-b border-slate-800 text-slate-400">
-                                    <th className="py-1 pr-2">Symbol</th>
-                                    <th className="py-1 pr-2">Side / Qty</th>
-                                    <th className="py-1 pr-2">Entry</th>
-                                    <th className="py-1 pr-2">LTP</th>
-                                    <th className="py-1 pr-2">Active SL</th>
-                                    <th className="py-1 pr-2">Protection</th>
-                                    <th className="py-1 text-right">Live P&amp;L</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                {status.risk.positions.map((pos) => (
-                                    <tr key={pos.symbol} className="border-b border-slate-900 last:border-0">
-                                        <td className="py-1 pr-2 font-bold text-slate-100">{pos.symbol}</td>
-                                        <td className="py-1 pr-2 text-slate-300">{pos.side} · {pos.quantity}</td>
-                                        <td className="py-1 pr-2 text-slate-300">₹{Number(pos.entryPrice || 0).toFixed(2)}</td>
-                                        <td className="py-1 pr-2 text-cyan-300">₹{Number(pos.lastLtp || pos.entryPrice || 0).toFixed(2)}</td>
-                                        <td className="py-1 pr-2 text-amber-300">{pos.stopLoss != null ? `₹${Number(pos.stopLoss).toFixed(2)}` : '—'}</td>
-                                        <td className="py-1 pr-2">
-                                            <span className="inline-flex gap-1">
-                                                {pos.ctcArmed && <span className="rounded bg-cyan-500/20 px-1.5 py-0.5 text-[10px] text-cyan-300">CTC Armed</span>}
-                                                {pos.profitLockArmed && <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">Profit Locked</span>}
-                                                {!pos.ctcArmed && !pos.profitLockArmed && <span className="text-slate-500">Monitoring</span>}
-                                            </span>
-                                        </td>
-                                        <td className={`py-1 text-right font-bold ${Number(pos.pnl || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                            ₹{Number(pos.pnl || 0).toFixed(2)}
-                                        </td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    </div>
-                )}
-            </div>
+            {/* Risk rules: one editor for every position, manual and automated */}
+            <RiskManagementPanel ref={riskPanelRef} risk={status.risk} onChanged={() => refresh(null)} />
 
             {/* Strike Selection & Symbol/IPO Setup */}
             <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
@@ -1569,14 +1149,13 @@ export function AlgoAutomationPanel({
                             )}
 
                             {rule.strikeSelection.mode === 'DELTA' && (
-                                <div className="block text-[11px] text-slate-400">Target Delta (0.05 – 0.95)
-                                    <input
-                                        type="number"
-                                        min="0.05"
-                                        max="0.95"
+                                <div className="block text-[11px] text-slate-400">Target Delta (0.05 – 0.95, CE +Δ / PE −Δ)
+                                    <NumberField
+                                        min={0.05}
+                                        max={0.95}
                                         step="0.05"
                                         value={rule.strikeSelection.targetDelta}
-                                        onChange={(e) => updateStrikeField({ targetDelta: Math.min(0.95, Math.max(0.05, Math.abs(Number(e.target.value) || 0.5))) })}
+                                        onChange={(value) => updateStrikeField({ targetDelta: value })}
                                         className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
                                     />
                                     <div className="mt-1 flex gap-1">
@@ -1619,13 +1198,14 @@ export function AlgoAutomationPanel({
                             <div className="text-slate-300">
                                 {resolvingStrike ? (
                                     <span className="text-cyan-300">Resolving strike...</span>
-                                ) : rule.strikeSelection.optionType === 'BOTH' && (resolvedContracts?.CE || resolvedContracts?.PE) ? (
+                                ) : (rule.strikeSelection.optionType === 'BOTH' || rule.strikeSelection.mode === 'DELTA') && (resolvedContracts?.CE || resolvedContracts?.PE) ? (
                                     <div className="flex flex-wrap items-center gap-3">
                                         {resolvedContracts?.CE && (
                                             <span>
                                                 CALL: <strong className="text-emerald-300">{resolvedContracts.CE.symbol}</strong>
                                                 {' · '}Strike <strong className="text-slate-100">{resolvedContracts.CE.strike}</strong>
                                                 {resolvedContracts.CE.delta !== undefined ? ` · Δ ${resolvedContracts.CE.delta}` : ''}
+                                                {rule.strikeSelection.optionType === 'PE' ? ' (reference)' : ''}
                                             </span>
                                         )}
                                         {resolvedContracts?.PE && (
@@ -1634,6 +1214,7 @@ export function AlgoAutomationPanel({
                                                 {' · '}Strike <strong className="text-slate-100">{resolvedContracts.PE.strike}</strong>
                                                 {resolvedContracts.PE.delta !== undefined ? ` · Δ ${resolvedContracts.PE.delta}` : ''}
                                                 {resolvedContracts.PE.lotSize ? ` · 1 lot = ${resolvedContracts.PE.lotSize}` : ''}
+                                                {rule.strikeSelection.optionType === 'CE' ? ' (reference)' : ''}
                                             </span>
                                         )}
                                     </div>
@@ -1917,6 +1498,7 @@ export function AlgoAutomationPanel({
             </div>
 
             <IndicatorSettingsEditor
+                ref={indicatorEditorRef}
                 conditions={[
                     rule.entryTrigger.mode === 'INDICATOR' ? rule.entryTrigger.indicatorCondition : null,
                     rule.exitTrigger.mode === 'INDICATOR' ? rule.exitTrigger.indicatorCondition : null

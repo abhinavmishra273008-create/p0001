@@ -83,9 +83,18 @@ export class IndicatorSettingsStore {
         }
     }
 
-    saveSettings({ userId = 'default', strategyId = 'default', settings, changedBy = 'user', summary = 'Updated indicator settings' }) {
+    /**
+     * Saves the whole settings object. Risk settings share this record but have their own
+     * editor: unless `includeRisk` is set, the stored risk block is kept as it is, so saving
+     * indicator inputs, resetting indicators or loading a preset never resets SL / CTC /
+     * profit lock / universal exit to defaults.
+     */
+    saveSettings({ userId = 'default', strategyId = 'default', settings, changedBy = 'user', summary = 'Updated indicator settings', includeRisk = false }) {
         const prev = this.getSettings(userId, strategyId).settings;
-        const { settings: clean, warnings } = sanitizeIndicatorSettings(settings);
+        const input = settings && typeof settings === 'object' && !includeRisk
+            ? { ...settings, risk: prev.risk }
+            : settings;
+        const { settings: clean, warnings } = sanitizeIndicatorSettings(input);
         const now = Date.now();
 
         this.db

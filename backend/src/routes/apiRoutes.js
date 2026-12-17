@@ -357,11 +357,14 @@ export async function registerApiRoutes(app, deps) {
             ? deps.brokerRouter.isPaperMode()
             : !env.ENABLE_TRADING;
 
-        if (deps.riskManagementService && !deps.riskManagementService.canTrade()) {
+        // A risk halt blocks new exposure only: an order that just reduces or closes an open
+        // position is still allowed, so the trader can always get out.
+        const reducingOrder = Boolean(deps.riskManagementService?.isReducingOrder?.(body.symbol, body.side, body.quantity));
+        if (deps.riskManagementService && !reducingOrder && !deps.riskManagementService.canTrade()) {
             const status = deps.riskManagementService.getStatus();
             return reply.status(423).send({
                 ok: false,
-                error: `Algo stopped: ${status.haltReason || 'risk halt active'}`
+                error: `Trading halted by risk management (${status.haltReason || 'risk halt active'}). Closing open positions is still allowed; use Unlock to trade again.`
             });
         }
 
@@ -433,6 +436,7 @@ export async function registerApiRoutes(app, deps) {
                 const executed = await deps.accountManager.executeOrder({
                     riskService: deps.riskManagementService,
                     primaryRouter: deps.brokerRouter,
+                    bypassRisk: reducingOrder,
                     params: {
                         tradingsymbol: symbolRef.symbol,
                         symboltoken: symbolRef.token,
@@ -549,6 +553,10 @@ export async function registerApiRoutes(app, deps) {
                 const executed = await deps.accountManager.executeOrder({
                     riskService: deps.riskManagementService,
                     primaryRouter: deps.brokerRouter,
+                    bypassRisk: reducingOrder,
+                    // A live MARKET order carries price 0: track it at the live price until the
+                    // broker reconciliation replaces it with the real average fill.
+                    entryPrice: estPrice,
                     params: orderParams
                 });
                 response = executed.response || {
@@ -802,12 +810,14 @@ export async function registerApiRoutes(app, deps) {
             strategyId: 'default',
             settings: { ...current, risk: { ...(current.risk || {}), ...body.risk } },
             changedBy: 'trader-dashboard',
-            summary: 'Updated risk management settings under automation'
+            summary: 'Updated risk management settings',
+            includeRisk: true
         });
         deps.riskManagementService?.syncOpenPositionsWithSettings?.();
         return {
             ok: true,
             risk: saved.settings?.risk || {},
+            warnings: (saved.warnings || []).filter((w) => w.startsWith('risk.')),
             status: deps.riskManagementService?.getStatus() || null
         };
     });
@@ -902,11 +912,12 @@ export async function registerApiRoutes(app, deps) {
             exitSide: z.enum(['BUY', 'SELL']).optional()
         }).parse(request.body);
         try {
-            if (deps.riskManagementService && !deps.riskManagementService.canTrade()) {
+            // EXIT signals only close positions, so they still go through during a risk halt.
+            if (body.side !== 'EXIT' && deps.riskManagementService && !deps.riskManagementService.canTrade()) {
                 const status = deps.riskManagementService.getStatus();
                 return reply.status(423).send({
                     ok: false,
-                    error: `Algo stopped: ${status.haltReason || 'risk halt active'}`
+                    error: `Trading halted by risk management (${status.haltReason || 'risk halt active'})`
                 });
             }
             const result = await deps.signalManager.executeSignal(body);

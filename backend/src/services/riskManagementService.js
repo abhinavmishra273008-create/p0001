@@ -122,17 +122,14 @@ export class RiskManagementService extends EventEmitter {
 
     syncOpenPositionsWithSettings() {
         const settings = this.getSettings();
-        const slPoints = Number(settings.sl_points || 0);
         for (const position of this.positions.values()) {
-            if (position.ctcArmed && settings.ctc_enabled) {
-                position.stopLoss = this.ctcStopPrice(position, settings);
-            } else if (settings.sl_enabled && slPoints > 0) {
-                position.stopLoss = position.side === 'BUY'
-                    ? Number((position.entryPrice - slPoints).toFixed(2))
-                    : Number((position.entryPrice + slPoints).toFixed(2));
-            } else {
-                position.stopLoss = null;
-            }
+            // Switching CTC or profit lock off forgets its armed state, so switching it back on
+            // starts again from the trigger instead of exiting on a stale arm.
+            if (!settings.ctc_enabled) position.ctcArmed = false;
+            if (!settings.pl_enabled) position.profitLockArmed = false;
+            position.stopLoss = position.ctcArmed
+                ? this.ctcStopPrice(position, settings)
+                : this.initialStopLoss(position.side, position.entryPrice, settings);
         }
         this.schedulePersist();
         this.emit('risk:settings_updated', this.getStatus());
@@ -180,19 +177,50 @@ export class RiskManagementService extends EventEmitter {
         logInfo(`RISK ${type}: ${message}`, extra);
     }
 
+    /** Initial stop for a position: entry ∓ SL points, or null when the SL is off (disabled or 0 points). */
+    initialStopLoss(side, entryPrice, settings = this.getSettings()) {
+        const slPoints = Number(settings.sl_points || 0);
+        if (!settings.sl_enabled || !(slPoints > 0)) return null;
+        const stop = side === 'SELL' ? entryPrice + slPoints : entryPrice - slPoints;
+        return Number(stop.toFixed(2));
+    }
+
+    /**
+     * Records a filled order. A same-side order adds to the tracked position (average price);
+     * an opposite-side order reduces it, closes it, or flips it to the other side with the
+     * excess quantity. A manual SELL that closes a BUY must never be tracked as a new short.
+     */
     registerEntry({ symbol, side, quantity, entryPrice, exchange = 'NSE', token = '', productType = 'INTRADAY', accountId = 'PRIMARY' }) {
         this.resetDayIfNeeded();
-        const key = String(symbol).toUpperCase();
+        const key = String(symbol || '').toUpperCase();
         const normalizedSide = String(side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
-        const qty = Math.abs(Number(quantity) || 0);
+        let qty = Math.abs(Number(quantity) || 0);
         const entry = Number(entryPrice) || 0;
-        if (!key || qty <= 0 || entry <= 0) return;
+        if (!key || qty <= 0) return;
 
         const existing = this.positions.get(key);
-        if (existing && existing.side === normalizedSide) {
-            const totalQty = existing.quantity + qty;
-            existing.entryPrice = ((existing.entryPrice * existing.quantity) + (entry * qty)) / totalQty;
-            existing.quantity = totalQty;
+        if (existing && existing.side !== normalizedSide) {
+            const remaining = Number(existing.quantity) - qty;
+            if (remaining > 0) {
+                existing.quantity = remaining;
+                this.record('POSITION_REDUCED', `${key} reduced by ${qty}; ${remaining} still open`, { symbol: key, quantity: remaining });
+                void this.persistNow();
+                return;
+            }
+            this.removePosition(key, 'POSITION_CLOSED', entry > 0 ? entry : null);
+            if (remaining === 0) {
+                void this.persistNow();
+                return;
+            }
+            qty = -remaining; // the order was larger than the position: the excess opens the other side
+        }
+        if (entry <= 0) return;
+
+        const current = this.positions.get(key);
+        if (current) {
+            const totalQty = current.quantity + qty;
+            current.entryPrice = ((current.entryPrice * current.quantity) + (entry * qty)) / totalQty;
+            current.quantity = totalQty;
         } else {
             this.positions.set(key, {
                 symbol: key,
@@ -209,15 +237,24 @@ export class RiskManagementService extends EventEmitter {
             });
         }
 
-        const settings = this.getSettings();
         const position = this.positions.get(key);
-        position.stopLoss = settings.sl_enabled
-            ? (normalizedSide === 'BUY' ? position.entryPrice - Number(settings.sl_points || 0) : position.entryPrice + Number(settings.sl_points || 0))
-            : null;
-        this.record('POSITION_TRACKED', `${normalizedSide} ${key} tracked for risk management`, {
+        if (!position.ctcArmed) position.stopLoss = this.initialStopLoss(position.side, position.entryPrice);
+        this.record('POSITION_TRACKED', `${position.side} ${key} tracked for risk management`, {
             symbol: key, entryPrice: position.entryPrice, quantity: position.quantity, stopLoss: position.stopLoss
         });
         void this.persistNow();
+    }
+
+    /**
+     * True when an order only reduces or closes a tracked position (never opens or adds
+     * exposure). Such orders stay allowed while trading is halted, so a trader can always exit.
+     */
+    isReducingOrder(symbol, side, quantity) {
+        const position = this.positions.get(String(symbol || '').toUpperCase());
+        if (!position) return false;
+        const orderSide = String(side || '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+        const qty = Math.abs(Number(quantity) || 0);
+        return position.side !== orderSide && qty > 0 && qty <= Number(position.quantity || 0);
     }
 
     removePosition(symbol, reason, exitPrice = null) {
@@ -380,8 +417,10 @@ export class RiskManagementService extends EventEmitter {
 
         // Cost-to-cost: once price has moved `ctc_trigger_points` in favour, the stop moves
         // to entry ± `ctc_lock_points` (0 = exact cost). Never arm and exit on the same tick.
-        if (settings.ctc_enabled) {
-            const trigger = Number(settings.ctc_trigger_points || 0);
+        // A trigger of 0 switches CTC off.
+        const ctcTrigger = Number(settings.ctc_trigger_points || 0);
+        if (settings.ctc_enabled && (ctcTrigger > 0 || position.ctcArmed)) {
+            const trigger = ctcTrigger;
             const inProfitAtTrigger = position.side === 'BUY'
                 ? price >= position.entryPrice + trigger
                 : price <= position.entryPrice - trigger;
@@ -405,10 +444,12 @@ export class RiskManagementService extends EventEmitter {
         }
 
         // Profit lock: trigger arm, then exit only after a later tick falls to lock amount.
-        if (settings.pl_enabled) {
+        // A trigger of 0 switches it off.
+        const plTrigger = Number(settings.pl_trigger_amount || 0);
+        if (settings.pl_enabled && (plTrigger > 0 || position.profitLockArmed)) {
             const pnl = this.calculatePnl(position, price);
             // Arms on one tick; any later tick at or below the lock amount exits at once.
-            if (!position.profitLockArmed && pnl >= Number(settings.pl_trigger_amount || 0)) {
+            if (!position.profitLockArmed && pnl >= plTrigger) {
                 position.profitLockArmed = true;
                 this.record('LOCK_ARMED', `${key} profit lock armed`, { symbol: key, pnl, price });
             } else if (position.profitLockArmed && pnl <= Number(settings.pl_lock_amount || 0)) {
@@ -597,11 +638,11 @@ export class RiskManagementService extends EventEmitter {
             return { allowed: false, reason: 'ORDER_QTY_LIMIT' };
         }
 
-        const stopLoss = settings.sl_enabled
-            ? (String(side).toUpperCase() === 'SELL' ? price + Number(settings.sl_points || 0) : price - Number(settings.sl_points || 0))
-            : null;
-        const target = settings.pl_enabled
-            ? (String(side).toUpperCase() === 'SELL' ? price - Number(settings.pl_trigger_amount || 0) : price + Number(settings.pl_trigger_amount || 0))
+        const isSell = String(side).toUpperCase() === 'SELL';
+        const stopLoss = this.initialStopLoss(isSell ? 'SELL' : 'BUY', price, settings);
+        const plTrigger = Number(settings.pl_trigger_amount || 0);
+        const target = settings.pl_enabled && plTrigger > 0
+            ? (isSell ? price - plTrigger : price + plTrigger)
             : null;
 
         return { allowed: true, units, stopLoss, target, lotSize, accountId };

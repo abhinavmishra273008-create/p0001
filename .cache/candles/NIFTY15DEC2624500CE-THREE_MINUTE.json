@@ -1,0 +1,17 @@
+{
+  "symbol": "NIFTY15DEC2624500CE",
+  "interval": "THREE_MINUTE",
+  "updatedAt": 1797465578475,
+  "candles": [
+    {
+      "time": 1796874480,
+      "open": 150,
+      "high": 155,
+      "low": 150,
+      "close": 155,
+      "volume": 0,
+      "status": "finalized",
+      "lastUpdated": 1797465578410
+    }
+  ]
+}

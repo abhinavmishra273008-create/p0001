@@ -3,6 +3,7 @@ import { CandleChart } from './CandleChart';
 import { useLiveCandles } from '../hooks/useLiveCandles';
 import { bucketTime } from '../lib/indicators';
 import { sameSymbol } from '../lib/symbols';
+import { riskPriceLines } from '../lib/tradeMarks';
 
 const EXIT_REASON_TEXT = {
     SL_HIT: 'SL',
@@ -37,43 +38,11 @@ export const exitReasonText = (reason) => {
 
 /**
  * Price lines for the exact strike graph:
- * - Open position: INITIAL (Entry) solid green line + active SL / CTC / Profit Lock lines.
+ * - Open position: entry line + active SL / CTC / Profit Lock lines (shared with the terminal chart).
  * - Closed trade (most recent round-trip today): INITIAL (Entry) green line + FINAL (Exit) amber line.
  */
 function buildPriceLines(position, lastTrip, risk, symbol) {
-    if (position) {
-        const riskPos = (risk?.positions || []).find((p) => sameSymbol(p.symbol, symbol)) || null;
-        const settings = risk?.settings || {};
-        const entry = Number(riskPos?.entryPrice || position.entryPrice || 0);
-        if (!(entry > 0)) return [];
-        const dir = String(riskPos?.side || 'BUY').toUpperCase() === 'SELL' ? -1 : 1;
-        const qty = Number(riskPos?.quantity || position.quantity || 0);
-        const lines = [{
-            price: entry,
-            color: '#10b981',
-            lineWidth: 2,
-            lineStyle: 'solid',
-            title: `INITIAL ₹${entry.toFixed(2)}`
-        }];
-
-        const stop = Number(riskPos?.stopLoss);
-        if (Number.isFinite(stop) && stop > 0) {
-            lines.push(riskPos?.ctcArmed
-                ? { price: stop, color: '#f59e0b', lineWidth: 1, title: 'CTC stop' }
-                : { price: stop, color: '#f43f5e', lineWidth: 1, title: 'SL' });
-        }
-        if (settings.ctc_enabled && !riskPos?.ctcArmed && Number(settings.ctc_trigger_points) > 0) {
-            lines.push({ price: entry + dir * Number(settings.ctc_trigger_points), color: '#22d3ee', lineWidth: 1, title: 'CTC activates' });
-        }
-        if (settings.pl_enabled && qty > 0) {
-            if (!riskPos?.profitLockArmed && Number(settings.pl_trigger_amount) > 0) {
-                lines.push({ price: entry + dir * (Number(settings.pl_trigger_amount) / qty), color: '#a78bfa', lineWidth: 1, title: 'Profit lock arms' });
-            } else if (riskPos?.profitLockArmed) {
-                lines.push({ price: entry + dir * (Number(settings.pl_lock_amount || 0) / qty), color: '#a78bfa', lineWidth: 1, title: 'Profit lock exit' });
-            }
-        }
-        return lines.map((line) => ({ ...line, price: Number(Number(line.price).toFixed(2)) }));
-    }
+    if (position) return riskPriceLines(risk, symbol, position);
 
     // Completed trade: keep INITIAL and FINAL levels marked on the graph
     if (lastTrip?.entry || lastTrip?.exit) {
@@ -252,6 +221,14 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
                     )}
                     {instrument?.delta !== undefined && instrument?.delta !== null && (
                         <span className="text-[11px] text-slate-400">Δ {instrument.delta}</span>
+                    )}
+                    {instrument?.reference && (
+                        <span
+                            className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300"
+                            title="Same target delta on the other side. Shown for reference; this rule does not trade it."
+                        >
+                            Reference only
+                        </span>
                     )}
                     {Number(instrument?.lotSize) > 1 && (
                         <span className="text-[11px] text-slate-500">Lot {instrument.lotSize}</span>
@@ -455,7 +432,7 @@ export function AutomationChart({
     }
 
     const visibleInstruments = selectedKey === 'BOTH_SPLIT' && hasBothOptionLegs
-        ? instruments.filter((item) => item.key === 'CE' || item.key === 'PE')
+        ? ['CE', 'PE'].map((key) => instruments.find((item) => item.key === key))
         : [instruments.find((item) => item.key === selectedKey) || instruments[0]].filter(Boolean);
 
     return (
@@ -475,7 +452,9 @@ export function AutomationChart({
                                     : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                             }`}
                         >
-                            Both Call + Put (CE &amp; PE)
+                            {instruments.some((item) => item.reference)
+                                ? 'CE + PE side by side (same Δ)'
+                                : 'Both Call + Put (CE & PE)'}
                         </button>
                     )}
                     {instruments.map((item) => (

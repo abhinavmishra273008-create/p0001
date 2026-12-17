@@ -74,6 +74,68 @@ export function emaOfValues(values, period) {
     return out;
 }
 
+/** Simple moving average of a candle source (close by default). */
+export function smaValues(candles, period = 20, source = 'close') {
+    const length = toLength(period, 20, 1);
+    const out = new Array(candles.length).fill(null);
+    let sum = 0;
+    for (let i = 0; i < candles.length; i += 1) {
+        sum += sourceValue(candles[i], source);
+        if (i >= length) sum -= sourceValue(candles[i - length], source);
+        if (i >= length - 1) out[i] = sum / length;
+    }
+    return out;
+}
+
+/** Exponential moving average of a candle source, seeded with the SMA of the first `period` bars. */
+export function emaValues(candles, period = 21, source = 'close') {
+    return emaOfValues(candles.map((c) => sourceValue(c, source)), toLength(period, 21, 1));
+}
+
+/** MACD line (fast EMA - slow EMA) and its EMA signal line. */
+export function macdValues(candles, fast = 12, slow = 26, signal = 9, source = 'close') {
+    const fastEma = emaValues(candles, toLength(fast, 12, 1), source);
+    const slowEma = emaValues(candles, toLength(slow, 26, 1), source);
+    const macd = candles.map((_, i) => (fastEma[i] != null && slowEma[i] != null ? fastEma[i] - slowEma[i] : null));
+    return { macd, signal: emaOfValues(macd, toLength(signal, 9, 1)) };
+}
+
+/**
+ * Supertrend on Wilder ATR. Each point is { value, trend } (trend 1 = up / green, -1 = down / red);
+ * null until the ATR has `atrPeriod` bars.
+ */
+export function supertrendValues(candles, atrPeriod = 10, multiplier = 3) {
+    const atrs = atrValues(candles, toLength(atrPeriod, 10, 1));
+    const mult = toNumber(multiplier, 3);
+    const out = new Array(candles.length).fill(null);
+    let prevUpper = 0;
+    let prevLower = 0;
+    let prevTrend = 1;
+    let started = false;
+    for (let i = 0; i < candles.length; i += 1) {
+        if (atrs[i] == null) continue;
+        const mid = (candles[i].high + candles[i].low) / 2;
+        const basicUpper = mid + (mult * atrs[i]);
+        const basicLower = mid - (mult * atrs[i]);
+        let finalUpper = basicUpper;
+        let finalLower = basicLower;
+        if (started) {
+            const prevClose = candles[i - 1].close;
+            finalUpper = basicUpper < prevUpper || prevClose > prevUpper ? basicUpper : prevUpper;
+            finalLower = basicLower > prevLower || prevClose < prevLower ? basicLower : prevLower;
+        }
+        let trend = prevTrend;
+        if (started && prevTrend === 1 && candles[i].close < finalLower) trend = -1;
+        else if (started && prevTrend === -1 && candles[i].close > finalUpper) trend = 1;
+        out[i] = { value: trend === 1 ? finalLower : finalUpper, trend };
+        prevUpper = finalUpper;
+        prevLower = finalLower;
+        prevTrend = trend;
+        started = true;
+    }
+    return out;
+}
+
 /** Linearly weighted moving average (newest value weighs the most). */
 export function wmaOfValues(values, period) {
     const length = toLength(period, 9);

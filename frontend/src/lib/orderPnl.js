@@ -5,9 +5,10 @@
 // - An opening order whose quantity is still held gets `unrealized` at the live price.
 // Works for paper and broker order books; only completed orders count.
 
-const isComplete = (ord) => String(ord?.status || '').toLowerCase() === 'complete';
+export const isComplete = (ord) => String(ord?.status || '').toLowerCase() === 'complete';
 
-function orderTime(ord, index) {
+/** Order time in epoch ms (paper `createdAt` or the broker's update time), or null. */
+export function orderTimeMs(ord) {
     const created = Number(ord?.createdAt);
     if (Number.isFinite(created) && created > 0) return created;
     for (const field of ['exchorderupdatetime', 'exchtime', 'updatetime']) {
@@ -21,11 +22,11 @@ export function fillPrice(ord) {
     return Number(ord?.averageprice) || Number(ord?.price) || 0;
 }
 
-function fillQty(ord) {
+export function fillQty(ord) {
     return Number(ord?.filledshares) || Number(ord?.quantity) || 0;
 }
 
-const symbolOf = (ord) => String(ord?.tradingsymbol || ord?.symbol || '').toUpperCase();
+export const symbolOf = (ord) => String(ord?.tradingsymbol || ord?.symbol || '').toUpperCase();
 
 /**
  * @param {Array} orders  order book rows (any order)
@@ -34,7 +35,7 @@ const symbolOf = (ord) => String(ord?.tradingsymbol || ord?.symbol || '').toUppe
  *             realized: number, unrealized: number }}
  */
 export function computeOrderPnl(orders, ltpOf = () => 0) {
-    const rows = (Array.isArray(orders) ? orders : []).map((ord, index) => ({ ord, index, time: orderTime(ord, index) }));
+    const rows = (Array.isArray(orders) ? orders : []).map((ord, index) => ({ ord, index, time: orderTimeMs(ord) }));
     const allTimed = rows.every((row) => row.time != null);
     // Oldest first. Without timestamps keep the book's own order, assuming newest first
     // when the paper broker (createdAt) is not the source.

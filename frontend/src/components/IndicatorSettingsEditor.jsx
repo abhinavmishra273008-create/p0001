@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { apiGet, apiPut } from '../lib/api';
+import { NumberField } from './NumberField';
 
 // Settings the automation uses when an entry/exit rule is "Configured Indicator Signal".
 // They are shared by every rule (stored server-side), and the chart's own indicator
@@ -230,7 +231,14 @@ function setAt(obj, path, value) {
     return copy;
 }
 
-export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSaved = null }) {
+/**
+ * Editor for the indicator inputs the automation trades on. The parent's "Save Rule" calls
+ * `ref.current.saveIfDirty()`, so edits here are never lost by saving only the rule.
+ */
+export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEditor(
+    { conditions = [], indicators = [], onSaved = null },
+    ref
+) {
     const keys = useMemo(
         () => [...new Set([...conditions.map(indicatorKeyForCondition), ...indicators].filter(Boolean))],
         [conditions.join('|'), indicators.join('|')] // eslint-disable-line react-hooks/exhaustive-deps
@@ -239,6 +247,14 @@ export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSa
     const [dirty, setDirty] = useState(false);
     const [message, setMessage] = useState(null);
     const [saving, setSaving] = useState(false);
+    const dirtyRef = useRef(false);
+    const settingsRef = useRef(null);
+    settingsRef.current = settings;
+
+    const markDirty = (value) => {
+        dirtyRef.current = value;
+        setDirty(value);
+    };
 
     useEffect(() => {
         let active = true;
@@ -248,46 +264,61 @@ export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSa
         return () => { active = false; };
     }, []);
 
-    if (!keys.length) return null;
-
     const update = (key, path, value) => {
         setSettings((current) => ({ ...current, [key]: setAt(current?.[key], path, value) }));
-        setDirty(true);
+        markDirty(true);
         setMessage(null);
     };
 
-    const save = async () => {
+    const save = async ({ rethrow = false } = {}) => {
+        const current = settingsRef.current;
+        if (!current) return null;
         setSaving(true);
         try {
-            // Re-read so risk settings or other indicators changed elsewhere are not overwritten.
+            // Re-read so indicators changed elsewhere are not overwritten (risk rules are
+            // stored separately and never touched by this save).
             const latest = (await apiGet('/api/indicators/settings'))?.data || {};
             const merged = { ...latest };
-            for (const key of keys) merged[key] = { ...(latest[key] || {}), ...(settings?.[key] || {}) };
-            merged.useLiveCandle = Boolean(settings?.useLiveCandle);
+            for (const key of keys) merged[key] = { ...(latest[key] || {}), ...(current[key] || {}) };
+            merged.useLiveCandle = Boolean(current.useLiveCandle);
             const res = await apiPut('/api/indicators/settings', {
                 settings: merged,
                 summary: `Automation indicator settings: ${keys.join(', ')}`
             });
-            setSettings(res?.data || merged);
-            onSaved?.(res?.data || merged);
-            setDirty(false);
-            setMessage(res?.warnings?.length
-                ? { type: 'warn', text: `Saved. Some values were out of range and reset: ${res.warnings.join('; ')}` }
+            const saved = res?.data || merged;
+            setSettings(saved);
+            onSaved?.(saved);
+            markDirty(false);
+            const warnings = (res?.warnings || []).filter((w) => !String(w).startsWith('risk.'));
+            setMessage(warnings.length
+                ? { type: 'warn', text: `Saved. Some values were out of range and reset: ${warnings.join('; ')}` }
                 : { type: 'ok', text: 'Saved. The automation uses these values from the next candle.' });
+            return saved;
         } catch (error) {
             setMessage({ type: 'error', text: error.message || 'Save failed' });
+            if (rethrow) throw new Error(`Indicator settings not saved: ${error.message || 'save failed'}`);
+            return null;
         } finally {
             setSaving(false);
         }
     };
 
+    useImperativeHandle(ref, () => ({
+        saveIfDirty: () => (dirtyRef.current && keys.length ? save({ rethrow: true }) : Promise.resolve(null))
+    }));
+
+    if (!keys.length) return null;
+
     return (
         <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
             <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-bold text-slate-300">Indicator Settings (used by the automation)</h3>
+                <h3 className="text-xs font-bold text-slate-300">
+                    Indicator Settings (used by the automation)
+                    {dirty && <span className="ml-2 font-normal text-amber-300">unsaved: "Save Rule" saves these too</span>}
+                </h3>
                 <button
                     type="button"
-                    onClick={save}
+                    onClick={() => save()}
                     disabled={!dirty || saving || !settings}
                     className="rounded border border-cyan-500/40 px-3 py-1 text-[11px] font-semibold text-cyan-300 transition enabled:hover:bg-cyan-500/10 disabled:opacity-40"
                 >
@@ -303,7 +334,7 @@ export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSa
                             checked={Boolean(settings.useLiveCandle)}
                             onChange={(event) => {
                                 setSettings((current) => ({ ...current, useLiveCandle: event.target.checked }));
-                                setDirty(true);
+                                markDirty(true);
                                 setMessage(null);
                             }}
                         />
@@ -339,16 +370,13 @@ export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSa
                                 }
                                 return (
                                     <label key={field.label} className="block text-[11px] text-slate-400">{field.label}
-                                        <input
-                                            type="number"
+                                        <NumberField
                                             min={field.min}
                                             max={field.max}
                                             step={field.step || 1}
-                                            value={value ?? ''}
-                                            onChange={(event) => {
-                                                const next = Number(event.target.value);
-                                                if (event.target.value !== '' && Number.isFinite(next)) update(key, field.path, next);
-                                            }}
+                                            integer={!field.step}
+                                            value={value}
+                                            onChange={(next) => update(key, field.path, next)}
                                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
                                         />
                                     </label>
@@ -365,4 +393,4 @@ export function IndicatorSettingsEditor({ conditions = [], indicators = [], onSa
             )}
         </div>
     );
-}
+});

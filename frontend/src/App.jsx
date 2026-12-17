@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiDelete, apiGet, apiPost, setAuthToken } from './lib/api';
 import { useBackendSocket } from './hooks/useBackendSocket';
 import { useLiveCandles } from './hooks/useLiveCandles';
+import { useTradeOverlay } from './hooks/useTradeOverlay';
 import { TONE_PANEL, TONE_TEXT, formatSignedInr, liveTickOf, toneOf } from './lib/priceTone';
 import { sameSymbol } from './lib/symbols';
 import { Watchlist } from './components/Watchlist';
@@ -64,6 +65,7 @@ export default function App() {
     const [selectedSymbol, setSelectedSymbol] = useState(null);
     const [accountSnapshot, setAccountSnapshot] = useState(null);
     const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
+    const [ordersVersion, setOrdersVersion] = useState(0);
     const [marketHours, setMarketHours] = useState(null);
     const [brokerMode, setBrokerMode] = useState('PAPER');
     const [showLiveConfirmModal, setShowLiveConfirmModal] = useState(false);
@@ -251,6 +253,15 @@ export default function App() {
         addCandleListener
     });
 
+    // Fills and the open position's risk lines drawn on the live terminal chart; the order
+    // ticket shares the same poll.
+    const tradeOverlay = useTradeOverlay({
+        symbol: selectedSymbol,
+        interval: candleInterval,
+        enabled: activeNav === 'terminal' || activeNav === 'orders',
+        refreshKey: ordersVersion
+    });
+
     // Handle Square Off or Quick Trade from Account/Positions table
     const handleTradeFromPosition = async (symbol, side = 'SELL', quantity = 1) => {
         setSelectedSymbol(symbol);
@@ -264,6 +275,7 @@ export default function App() {
                 quantity: Math.abs(quantity)
             });
             await fetchAccount();
+            setOrdersVersion((v) => v + 1);
         } catch (err) {
             setModeError(errorText(err, 'Failed to square off position'));
         }
@@ -292,7 +304,11 @@ export default function App() {
         navigateTo('automation');
     };
 
-    const refreshAccount = () => void fetchAccount();
+    const handleOrderPlaced = () => {
+        void fetchAccount();
+        setOrdersVersion((v) => v + 1);
+    };
+    const openRiskSettings = () => navigateTo('automation');
 
     if (!authResolved) {
         return <SplashScreen />;
@@ -433,7 +449,11 @@ export default function App() {
                                         selectedSymbol={selectedSymbol}
                                         ticks={ticks}
                                         brokerMode={brokerMode}
-                                        onOrderPlaced={refreshAccount}
+                                        orders={tradeOverlay.orders}
+                                        riskStatus={tradeOverlay.risk}
+                                        onOrderPlaced={handleOrderPlaced}
+                                        onSymbolChange={setSelectedSymbol}
+                                        onOpenRiskSettings={openRiskSettings}
                                         onAutomateSymbol={automateSymbol}
                                     />
                                 </div>
@@ -447,6 +467,8 @@ export default function App() {
                                         feedState={feedState}
                                         symbol={selectedSymbol || ''}
                                         notice={candleNotice}
+                                        markers={tradeOverlay.markers}
+                                        priceLines={tradeOverlay.priceLines}
                                     />
                                 </section>
                             </div>
@@ -485,7 +507,11 @@ export default function App() {
                                 ticks={ticks}
                                 brokerMode={brokerMode}
                                 initialTab="orders"
-                                onOrderPlaced={refreshAccount}
+                                orders={tradeOverlay.orders}
+                                riskStatus={tradeOverlay.risk}
+                                onOrderPlaced={handleOrderPlaced}
+                                onSymbolChange={setSelectedSymbol}
+                                onOpenRiskSettings={openRiskSettings}
                                 onAutomateSymbol={automateSymbol}
                             />
                         </div>
@@ -504,7 +530,6 @@ export default function App() {
                             subscribeChart={subscribeChart}
                             unsubscribeChart={unsubscribeChart}
                             addCandleListener={addCandleListener}
-                            onOpenRiskSettings={() => navigateTo('profile')}
                         />
                     )}
                 </div>

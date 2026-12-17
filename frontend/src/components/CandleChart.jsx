@@ -25,6 +25,7 @@ import {
     vwap
 } from '../lib/indicators';
 import { autoBoxSize, PRICE_CHART_TYPES, priceChartBars } from '../../../shared/indicators/chartTypes.js';
+import { NumberField } from './NumberField';
 
 const INTERVALS = [
     { label: '1m', value: 'ONE_MINUTE' },
@@ -261,6 +262,11 @@ function CandleChartView({
         () => (indicatorOverride?.params ? { ...paramsPref, ...indicatorOverride.params } : paramsPref),
         [paramsPref, overrideKey] // eslint-disable-line react-hooks/exhaustive-deps
     );
+    // Indicators and inputs an automation rule sets are shown as locked: the rule trades on
+    // them, so they are edited in Automation → Indicator Settings, not here.
+    const forcedOn = indicatorOverride?.enabled || {};
+    const lockedParams = indicatorOverride?.params || {};
+    const LOCK_HINT = 'Used by the automation rule. Change it in Automation → Indicator Settings.';
     const [indicatorStyles, setIndicatorStyles] = useState(saved?.styles || DEFAULT_INDICATOR_STYLES);
     const [chartReady, setChartReady] = useState(0);
     const [hover, setHover] = useState(null);
@@ -887,9 +893,11 @@ function CandleChartView({
                             type="button"
                             onClick={() => setEnabled((current) => ({ ...current, [item.id]: !current[item.id] }))}
                             aria-pressed={Boolean(enabled[item.id])}
-                            className={`rounded-l-full py-0.5 pl-2.5 pr-1.5 text-[10px] font-bold ${enabled[item.id] ? 'text-cyan-200' : 'text-slate-500 hover:text-slate-300'}`}
+                            disabled={Boolean(forcedOn[item.id])}
+                            title={forcedOn[item.id] ? LOCK_HINT : undefined}
+                            className={`rounded-l-full py-0.5 pl-2.5 pr-1.5 text-[10px] font-bold disabled:cursor-not-allowed ${enabled[item.id] ? 'text-cyan-200' : 'text-slate-500 hover:text-slate-300'}`}
                         >
-                            {item.label}
+                            {forcedOn[item.id] ? `🔒 ${item.label}` : item.label}
                         </button>
                         <button
                             type="button"
@@ -975,22 +983,29 @@ function CandleChartView({
                             {settingsTab === 'inputs' && (
                                 <div className="space-y-3">
                                     {(INDICATOR_PARAM_FIELDS[settingsIndicator] || []).length > 0 ? (
-                                        (INDICATOR_PARAM_FIELDS[settingsIndicator] || []).map((field) => (
-                                            <label key={field.key} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-300">
-                                                <span>{field.label}</span>
-                                                <input
-                                                    type="number"
-                                                    min={field.min || 1}
-                                                    step={field.step || '1'}
-                                                    value={params[field.key]}
-                                                    onChange={(event) => {
-                                                        const next = Number(event.target.value);
-                                                        if (Number.isFinite(next)) setParams((current) => ({ ...current, [field.key]: next }));
-                                                    }}
-                                                    className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-right text-slate-100 outline-none focus:border-cyan-500"
-                                                />
-                                            </label>
-                                        ))
+                                        <>
+                                            {(INDICATOR_PARAM_FIELDS[settingsIndicator] || []).some((field) => field.key in lockedParams) && (
+                                                <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                                                    🔒 {LOCK_HINT}
+                                                </p>
+                                            )}
+                                            {(INDICATOR_PARAM_FIELDS[settingsIndicator] || []).map((field) => (
+                                                <label key={field.key} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-300">
+                                                    <span>{field.label}</span>
+                                                    <NumberField
+                                                        min={field.min ?? 1}
+                                                        max={field.max}
+                                                        step={field.step || '1'}
+                                                        integer={!field.step || Number(field.step) === 1}
+                                                        value={params[field.key]}
+                                                        disabled={field.key in lockedParams}
+                                                        title={field.key in lockedParams ? LOCK_HINT : undefined}
+                                                        onChange={(next) => setParams((current) => ({ ...current, [field.key]: next }))}
+                                                        className="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-right text-slate-100 outline-none focus:border-cyan-500 disabled:cursor-not-allowed disabled:opacity-60"
+                                                    />
+                                                </label>
+                                            ))}
+                                        </>
                                     ) : (
                                         <div className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-4 text-sm text-slate-400">
                                             This indicator has no adjustable periods.
@@ -1020,10 +1035,13 @@ function CandleChartView({
                                 <label className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900 px-3 py-3 text-sm text-slate-300">
                                     <div>
                                         <div className="font-semibold">Show on chart</div>
-                                        <div className="mt-0.5 text-xs text-slate-500">Enable or disable this indicator</div>
+                                        <div className="mt-0.5 text-xs text-slate-500">
+                                            {forcedOn[settingsIndicator] ? LOCK_HINT : 'Enable or disable this indicator'}
+                                        </div>
                                     </div>
                                     <input
                                         type="checkbox"
+                                        disabled={Boolean(forcedOn[settingsIndicator])}
                                         checked={Boolean(enabled[settingsIndicator])}
                                         onChange={(event) => setEnabled((current) => ({ ...current, [settingsIndicator]: event.target.checked }))
                                         }

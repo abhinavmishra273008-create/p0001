@@ -1,4 +1,16 @@
 import { OPTION_CONFIG } from '../optionConfig.js';
+import { parseExpiryTimestamp } from './instrumentMasterService.js';
+
+const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+// Indian index and stock options expire at the 15:30 IST close of the expiry day.
+const EXPIRY_CLOSE_MS = 15.5 * 60 * 60 * 1000;
+
+/** Years left to expiry for an Angel expiry string like 26DEC2026 (7 days when unknown). */
+function yearsToExpiry(expiry, now = Date.now()) {
+    const day = parseExpiryTimestamp(String(expiry || ''));
+    if (!(day > 0)) return 7 / 365;
+    return Math.max(0.0005, (day + EXPIRY_CLOSE_MS - now) / YEAR_MS);
+}
 
 export function parseStrikeSelection(selection = 'ATM') {
     const raw = String(selection || '').trim().toUpperCase();
@@ -255,7 +267,7 @@ export async function resolveOptionContractByDelta({
 
     const sortedStrikes = Array.from(new Set(candidates.map((c) => c.strike))).sort((a, b) => a - b);
     const atmStrike = findAtmStrike(sortedStrikes, chainSpot)?.atmStrike || sortedStrikes[0];
-    const tYears = 7 / 365;
+    const tYears = yearsToExpiry(candidates[0]?.expiry || expiry);
 
     let bestOpt = null;
     let bestDelta = 0;

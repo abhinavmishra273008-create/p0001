@@ -74,7 +74,8 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
         setBusy(true);
         setError('');
         try {
-            await apiPost('/api/signals', { symbol: selectedSymbol, side, orderType: 'MARKET', productType: 'INTRADAY' });
+            // Signals are LIMIT-only (priced from the live LTP by the backend); MARKET is refused.
+            await apiPost('/api/signals', { symbol: selectedSymbol, side, orderType: 'LIMIT', productType: 'INTRADAY' });
             await refresh();
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Signal execution failed');

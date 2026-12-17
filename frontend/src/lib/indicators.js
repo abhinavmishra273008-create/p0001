@@ -1,6 +1,23 @@
 /** Pure OHLCV chart transforms. Times are unix seconds, strictly ascending. */
 
-import { hmaValues, obvValues, psarValues, stochRsiValues, temaValues } from '../../../shared/indicators/studies.js';
+// Indicator values come from shared/indicators/studies.js, the same code the automation
+// evaluates, so the chart always shows exactly what the rules trade on.
+import {
+    atrValues,
+    bollingerValues,
+    emaValues,
+    hmaValues,
+    macdValues,
+    obvValues,
+    psarValues,
+    rsiValues,
+    smaValues,
+    stochasticValues,
+    stochRsiValues,
+    supertrendValues,
+    temaValues,
+    vwapValues
+} from '../../../shared/indicators/studies.js';
 
 export const INTERVAL_SECONDS = {
     ONE_MINUTE: 60,
@@ -203,124 +220,44 @@ export function heikinAshi(candles) {
 }
 
 export function sma(candles, period) {
-    const length = clampPeriod(period);
-    const out = [];
-    let sum = 0;
-    for (let i = 0; i < candles.length; i += 1) {
-        sum += candles[i].close;
-        if (i >= length) sum -= candles[i - length].close;
-        if (i >= length - 1) out.push({ time: candles[i].time, value: sum / length });
-    }
-    return out;
+    return pointsFromArray(candles, smaValues(candles, period));
 }
 
 export function ema(candles, period) {
-    return pointsFromArray(candles, emaArray(candles, period));
+    return pointsFromArray(candles, emaValues(candles, period));
 }
 
 export function bollinger(candles, period, multiplier = 2) {
-    const length = clampPeriod(period);
-    const mult = Number.isFinite(Number(multiplier)) ? Number(multiplier) : 2;
-    const upper = [];
-    const middle = [];
-    const lower = [];
-    for (let i = length - 1; i < candles.length; i += 1) {
-        let sum = 0;
-        for (let j = i - length + 1; j <= i; j += 1) sum += candles[j].close;
-        const mean = sum / length;
-        let variance = 0;
-        for (let j = i - length + 1; j <= i; j += 1) {
-            const delta = candles[j].close - mean;
-            variance += delta * delta;
-        }
-        const deviation = Math.sqrt(variance / length);
-        const time = candles[i].time;
-        middle.push({ time, value: mean });
-        upper.push({ time, value: mean + mult * deviation });
-        lower.push({ time, value: mean - mult * deviation });
-    }
-    return { upper, middle, lower };
+    const bands = bollingerValues(candles, period, multiplier);
+    return {
+        upper: pointsFromArray(candles, bands.upper),
+        middle: pointsFromArray(candles, bands.middle),
+        lower: pointsFromArray(candles, bands.lower)
+    };
 }
 
 export function vwap(candles) {
-    const out = [];
-    let cumPv = 0;
-    let cumVolume = 0;
-    let day = null;
-    for (const candle of candles) {
-        const key = istDay(candle.time);
-        if (key !== day) {
-            day = key;
-            cumPv = 0;
-            cumVolume = 0;
-        }
-        if (!(candle.volume > 0)) continue;
-        const typical = (candle.high + candle.low + candle.close) / 3;
-        cumPv += typical * candle.volume;
-        cumVolume += candle.volume;
-        out.push({ time: candle.time, value: cumPv / cumVolume });
-    }
-    return out;
+    return pointsFromArray(candles, vwapValues(candles));
 }
 
 export function rsi(candles, period) {
-    const length = clampPeriod(period);
-    const out = [];
-    if (candles.length <= length) return out;
-
-    let gain = 0;
-    let loss = 0;
-    for (let i = 1; i <= length; i += 1) {
-        const diff = candles[i].close - candles[i - 1].close;
-        if (diff >= 0) gain += diff;
-        else loss -= diff;
-    }
-    let avgGain = gain / length;
-    let avgLoss = loss / length;
-
-    const push = (index) => {
-        const value = avgLoss === 0 ? 100 : 100 - (100 / (1 + avgGain / avgLoss));
-        out.push({ time: candles[index].time, value });
-    };
-    push(length);
-
-    for (let i = length + 1; i < candles.length; i += 1) {
-        const diff = candles[i].close - candles[i - 1].close;
-        const up = diff > 0 ? diff : 0;
-        const down = diff < 0 ? -diff : 0;
-        avgGain = ((avgGain * (length - 1)) + up) / length;
-        avgLoss = ((avgLoss * (length - 1)) + down) / length;
-        push(i);
-    }
-    return out;
+    return pointsFromArray(candles, rsiValues(candles, period));
 }
 
 export function macd(candles, fast = 12, slow = 26, signal = 9) {
-    const fastPeriod = clampPeriod(fast);
-    const slowPeriod = clampPeriod(slow);
-    const signalPeriod = clampPeriod(signal);
-    const fastEma = emaArray(candles, fastPeriod);
-    const slowEma = emaArray(candles, slowPeriod);
-    const macdPoints = [];
-
-    for (let i = 0; i < candles.length; i += 1) {
-        if (fastEma[i] == null || slowEma[i] == null) continue;
-        macdPoints.push({ time: candles[i].time, value: fastEma[i] - slowEma[i] });
-    }
-
-    const signalValues = emaOnPoints(macdPoints, signalPeriod);
-    const line = [];
+    const values = macdValues(candles, fast, slow, signal);
+    const line = pointsFromArray(candles, values.macd);
     const signalLine = [];
     const histogram = [];
-    macdPoints.forEach((point, index) => {
-        line.push(point);
-        const signalValue = signalValues[index];
-        if (signalValue == null) return;
-        signalLine.push({ time: point.time, value: signalValue });
-        const hist = point.value - signalValue;
+    candles.forEach((candle, index) => {
+        const m = values.macd[index];
+        const s = values.signal[index];
+        if (m == null || s == null) return;
+        signalLine.push({ time: candle.time, value: s });
+        const hist = m - s;
         const prev = histogram[histogram.length - 1]?.value ?? hist;
         histogram.push({
-            time: point.time,
+            time: candle.time,
             value: hist,
             color: hist >= 0
                 ? (hist >= prev ? '#10b981' : '#059669')
@@ -331,70 +268,19 @@ export function macd(candles, fast = 12, slow = 26, signal = 9) {
 }
 
 export function stochastic(candles, kPeriod = 14, dPeriod = 3) {
-    const length = clampPeriod(kPeriod);
-    const smooth = clampPeriod(dPeriod);
-    const k = [];
-    for (let i = length - 1; i < candles.length; i += 1) {
-        let highest = -Infinity;
-        let lowest = Infinity;
-        for (let j = i - length + 1; j <= i; j += 1) {
-            highest = Math.max(highest, candles[j].high);
-            lowest = Math.min(lowest, candles[j].low);
-        }
-        const range = highest - lowest;
-        k.push({
-            time: candles[i].time,
-            value: range === 0 ? 50 : ((candles[i].close - lowest) / range) * 100
-        });
-    }
-    return { k, d: smaPoints(k, smooth) };
+    const { k, d } = stochasticValues(candles, kPeriod, dPeriod);
+    return { k: pointsFromArray(candles, k), d: pointsFromArray(candles, d) };
 }
 
 export function atr(candles, period) {
-    return pointsFromArray(candles, atrArray(candles, period));
+    return pointsFromArray(candles, atrValues(candles, period));
 }
 
+/** One point per candle: { time } while there is no value yet, else { time, value, trend }. */
 export function supertrend(candles, period = 10, multiplier = 3) {
-    const length = clampPeriod(period);
-    const mult = Number.isFinite(Number(multiplier)) ? Number(multiplier) : 3;
-    const atrs = atrArray(candles, length);
-    const line = [];
-    let prevUpper = 0;
-    let prevLower = 0;
-    let prevTrend = 1;
-    let started = false;
-
-    for (let i = 0; i < candles.length; i += 1) {
-        const time = candles[i].time;
-        if (atrs[i] == null) {
-            line.push({ time });
-            continue;
-        }
-        const mid = (candles[i].high + candles[i].low) / 2;
-        const basicUpper = mid + (mult * atrs[i]);
-        const basicLower = mid - (mult * atrs[i]);
-        let finalUpper = basicUpper;
-        let finalLower = basicLower;
-        if (started) {
-            const prevClose = candles[i - 1].close;
-            finalUpper = basicUpper < prevUpper || prevClose > prevUpper ? basicUpper : prevUpper;
-            finalLower = basicLower > prevLower || prevClose < prevLower ? basicLower : prevLower;
-        }
-        let trend = prevTrend;
-        if (started && prevTrend === 1 && candles[i].close < finalLower) trend = -1;
-        else if (started && prevTrend === -1 && candles[i].close > finalUpper) trend = 1;
-
-        line.push({
-            time,
-            value: trend === 1 ? finalLower : finalUpper,
-            trend
-        });
-        prevUpper = finalUpper;
-        prevLower = finalLower;
-        prevTrend = trend;
-        started = true;
-    }
-    return line;
+    return supertrendValues(candles, period, multiplier).map((pt, index) => (
+        pt ? { time: candles[index].time, value: pt.value, trend: pt.trend } : { time: candles[index].time }
+    ));
 }
 
 export function volumeBars(candles) {
@@ -445,14 +331,7 @@ export function obvSignal(candles, period = 20) {
 }
 
 export function obv(candles) {
-    let value = 0;
-    return candles.map((candle, index) => {
-        if (index > 0) {
-            if (candle.close > candles[index - 1].close) value += candle.volume;
-            else if (candle.close < candles[index - 1].close) value -= candle.volume;
-        }
-        return { time: candle.time, value };
-    });
+    return pointsFromArray(candles, obvValues(candles).obv);
 }
 
 export function ichimoku(candles, tenkanPeriod = 9, kijunPeriod = 26, senkouPeriod = 52, displacement = 26) {
@@ -492,63 +371,6 @@ function clampPeriod(period) {
     return Math.min(400, Math.max(1, value));
 }
 
-function emaArray(candles, period) {
-    const length = clampPeriod(period);
-    const out = new Array(candles.length).fill(null);
-    if (candles.length < length) return out;
-    let sum = 0;
-    for (let i = 0; i < length; i += 1) sum += candles[i].close;
-    let prev = sum / length;
-    out[length - 1] = prev;
-    const k = 2 / (length + 1);
-    for (let i = length; i < candles.length; i += 1) {
-        prev = (candles[i].close * k) + (prev * (1 - k));
-        out[i] = prev;
-    }
-    return out;
-}
-
-function emaOnPoints(points, period) {
-    const length = clampPeriod(period);
-    const out = new Array(points.length).fill(null);
-    if (points.length < length) return out;
-    let sum = 0;
-    for (let i = 0; i < length; i += 1) sum += points[i].value;
-    let prev = sum / length;
-    out[length - 1] = prev;
-    const k = 2 / (length + 1);
-    for (let i = length; i < points.length; i += 1) {
-        prev = (points[i].value * k) + (prev * (1 - k));
-        out[i] = prev;
-    }
-    return out;
-}
-
-function atrArray(candles, period) {
-    const length = clampPeriod(period);
-    const out = new Array(candles.length).fill(null);
-    if (!candles.length) return out;
-    const trs = candles.map((candle, index) => {
-        if (index === 0) return candle.high - candle.low;
-        const prevClose = candles[index - 1].close;
-        return Math.max(
-            candle.high - candle.low,
-            Math.abs(candle.high - prevClose),
-            Math.abs(candle.low - prevClose)
-        );
-    });
-    if (candles.length < length) return out;
-    let sum = 0;
-    for (let i = 0; i < length; i += 1) sum += trs[i];
-    let prev = sum / length;
-    out[length - 1] = prev;
-    for (let i = length; i < candles.length; i += 1) {
-        prev = ((prev * (length - 1)) + trs[i]) / length;
-        out[i] = prev;
-    }
-    return out;
-}
-
 function pointsFromArray(candles, values) {
     const out = [];
     values.forEach((value, index) => {
@@ -556,22 +378,6 @@ function pointsFromArray(candles, values) {
         out.push({ time: candles[index].time, value });
     });
     return out;
-}
-
-function smaPoints(points, period) {
-    const length = clampPeriod(period);
-    const out = [];
-    let sum = 0;
-    for (let i = 0; i < points.length; i += 1) {
-        sum += points[i].value;
-        if (i >= length) sum -= points[i - length].value;
-        if (i >= length - 1) out.push({ time: points[i].time, value: sum / length });
-    }
-    return out;
-}
-
-function istDay(unixSeconds) {
-    return new Date((unixSeconds + 19800) * 1000).toISOString().slice(0, 10);
 }
 
 function midpoint(candles, index, period) {
