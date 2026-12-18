@@ -17,13 +17,13 @@ export function sourceValue(candle, source = 'close') {
     return close;
 }
 
-function toLength(period, fallback, min = 1) {
+export function toLength(period, fallback, min = 1) {
     const value = Math.round(Number(period));
     if (!Number.isFinite(value)) return fallback;
     return Math.min(400, Math.max(min, value));
 }
 
-function toNumber(value, fallback) {
+export function toNumber(value, fallback) {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? n : fallback;
 }
@@ -322,7 +322,7 @@ export function bollingerValues(candles, period = 20, multiplier = 2) {
     return { upper, middle, lower };
 }
 
-function istDayKey(unixSeconds) {
+export function istDayKey(unixSeconds) {
     return new Date((Number(unixSeconds) + 19800) * 1000).toISOString().slice(0, 10);
 }
 

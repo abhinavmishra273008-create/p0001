@@ -63,6 +63,21 @@ export function logError(message, meta) {
     }
     console.error(message, redactObject(meta));
 }
+/**
+ * Debug lines (e.g. why a rule did NOT trade on a tick) print only with ALGO_DEBUG=true or
+ * LOG_LEVEL=debug in the environment. Check isDebugEnabled() before building a costly message.
+ */
+export function isDebugEnabled() {
+    return process.env.ALGO_DEBUG === 'true' || process.env.LOG_LEVEL === 'debug';
+}
+export function logDebug(message, meta) {
+    if (!isDebugEnabled()) return;
+    if (meta === undefined) {
+        console.debug(message);
+        return;
+    }
+    console.debug(message, redactObject(meta));
+}
 export function logWarn(message, meta) {
     if (meta === undefined) {
         console.warn(message);

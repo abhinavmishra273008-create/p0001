@@ -1,0 +1,233 @@
+// Tick replay: feeds recorded ticks through the live automation path (AutomationPipeline ->
+// CandleAggregator -> CentralSignalManager -> RiskManagementService -> PaperBroker) under a
+// simulated clock, in paper mode. Nothing here decides anything: it only moves the clock,
+// delivers ticks in arrival order and collects what the production modules did.
+//
+// The clock: Date (Date.now / new Date()) is replaced by the simulated time for the run, the
+// candle close clock runs every 100 ms of simulated time and the schedule clock every 1 s,
+// as server.js runs them in real time. Timers (setTimeout) are not simulated: broker retry
+// timers never fire during a replay (paper orders do not fail).
+import path from 'node:path';
+import { mkdir } from 'node:fs/promises';
+import { CentralSignalManager } from '../accounts/signalManager.js';
+import { AlgoRuleStore } from '../accounts/algoRuleStore.js';
+import { MultiAccountManager } from '../accounts/multiAccountManager.js';
+import { PaperBroker } from '../broker/paperBroker.js';
+import { BrokerRouter } from '../broker/brokerAdapter.js';
+import { RiskManagementService } from '../services/riskManagementService.js';
+import { InstrumentMasterService } from '../services/instrumentMasterService.js';
+import { CandleAggregator } from '../stream/candleAggregator.js';
+import { AutomationPipeline } from './automationPipeline.js';
+import { cloneDefaultIndicatorSettings } from '../../../shared/indicators/defaults.js';
+import { candleDirection } from '../../../shared/indicators/candleColor.js';
+
+const CLOSE_CLOCK_MS = 100; // server.js: candleAggregator.startCloseClock()
+const SCHEDULE_CLOCK_MS = 1_000; // server.js: signalManager.startScheduleClock(1000)
+
+/** HH:MM:SS.mmm in IST for an epoch-ms time. */
+export function istClock(ms) {
+    return new Date(Number(ms) + 19_800_000).toISOString().slice(11, 23);
+}
+
+function installSimClock(startMs) {
+    const RealDate = globalThis.Date;
+    let now = Number(startMs);
+    class SimDate extends RealDate {
+        constructor(...args) {
+            if (args.length === 0) super(now);
+            else super(...args);
+        }
+
+        static now() {
+            return now;
+        }
+    }
+    globalThis.Date = SimDate;
+    return {
+        set(ms) { now = Number(ms); },
+        get() { return now; },
+        restore() { globalThis.Date = RealDate; }
+    };
+}
+
+function buildInstrumentMaster(ticks, rules) {
+    const master = new InstrumentMasterService();
+    const seen = new Map();
+    const add = (symbol, token, exchange, exchangeType) => {
+        if (!symbol || seen.has(symbol)) return;
+        seen.set(symbol, {
+            symbol, token: String(token || ''), name: symbol, expiry: '', strike: null, lotSize: 1,
+            instrumentType: '', exchangeType: exchangeType ?? 1, exchange: exchange || 'NSE'
+        });
+    };
+    for (const t of ticks) add(t.sym, t.tok, t.ex, t.xt);
+    for (const r of rules) add(String(r.tradingsymbol || '').toUpperCase(), r.symboltoken, r.exchange, null);
+    master.symbols = Array.from(seen.values());
+    master.indexSymbols();
+    return master;
+}
+
+/**
+ * @param {object} opts
+ * @param {Array} opts.ticks - recorded ticks ({ rt, et, lt, ltp, v, q, seq, sym, tok, ex, xt })
+ * @param {Array} opts.rules - algo rules (normalised by the real rule store)
+ * @param {object} [opts.settings] - indicator settings incl. `risk` (defaults filled in)
+ * @param {string} opts.workDir - scratch folder for rule / candle / risk files of this run
+ * @param {number} [opts.fromMs] - start of simulated time (default: 1 s before the first tick)
+ * @param {number} [opts.untilMs] - end of simulated time (default: 61 s after the last tick)
+ * @param {object} [opts.instrumentService] - instrument master (needed for strike-selection rules)
+ * @param {object} [opts.seedHistory] - { [symbol]: bars } past 1-minute candles to start from
+ */
+export async function runReplay({
+    ticks = [],
+    rules = [],
+    settings = {},
+    workDir,
+    fromMs = null,
+    untilMs = null,
+    instrumentService = null,
+    seedHistory = null
+} = {}) {
+    if (!workDir) throw new Error('runReplay needs a workDir');
+    await mkdir(workDir, { recursive: true });
+    const ordered = ticks
+        .filter((t) => Number(t?.ltp) > 0 && t.sym)
+        .map((t, i) => ({ ...t, rt: Number(t.rt ?? t.et), i }))
+        .sort((a, b) => (a.rt - b.rt) || (a.i - b.i));
+    const firstMs = ordered.length ? ordered[0].rt : Number(fromMs || 0);
+    const lastMs = ordered.length ? ordered[ordered.length - 1].rt : firstMs;
+    const start = Number(fromMs ?? (Math.floor(firstMs / 1000) * 1000 - 1000));
+    const end = Number(untilMs ?? (lastMs + 61_000));
+
+    const clock = installSimClock(start);
+    const out = { candles: [], transitions: [], decisions: [], orders: [], mismatches: [], riskEvents: [], stats: {} };
+    let pipeline = null;
+    let manager = null;
+    try {
+        const master = instrumentService || buildInstrumentMaster(ordered, rules);
+        const merged = { ...cloneDefaultIndicatorSettings(), ...settings, risk: { ...(settings?.risk || {}) } };
+        const settingsStore = { getSettings: () => ({ settings: merged }) };
+        const latestTicks = {};
+        const paperBroker = new PaperBroker(10_000_000);
+        const primaryRouter = new BrokerRouter({ paperBroker });
+        const riskService = new RiskManagementService({
+            brokerRouter: primaryRouter, settingsStore, instrumentService: master,
+            getLiveLtp: (symbol) => Number(latestTicks[symbol]?.tick?.ltp || 0)
+        });
+        riskService.stateFile = path.join(workDir, 'risk-state.json');
+        const ruleStore = new AlgoRuleStore(path.join(workDir, 'rules.json'));
+        const aggregator = new CandleAggregator(path.join(workDir, 'candles'));
+        aggregator.persistLiveCandle = async () => {};
+        manager = new CentralSignalManager({
+            accountManager: new MultiAccountManager({ store: { load: async () => [], save: async () => {} } }),
+            primaryRouter,
+            instrumentService: master,
+            getLatestTicks: () => latestTicks,
+            riskService,
+            ruleStore,
+            indicatorStore: settingsStore,
+            candleAggregator: aggregator,
+            historicalCandleService: null,
+            subscribeSymbol: () => {}
+        });
+        pipeline = new AutomationPipeline({
+            candleAggregator: aggregator,
+            signalManager: manager,
+            riskService,
+            onTick: (symbolRef, tick, receivedAt) => {
+                latestTicks[symbolRef.symbol] = { tick, updatedAt: receivedAt, stale: false };
+                paperBroker.updateLtp?.(symbolRef.symbol, Number(tick.ltp || 0));
+            }
+        }).start();
+
+        aggregator.on('candle:final', ({ symbol, interval, candle, boundaryMs, closedBy }) => {
+            if (interval !== 'ONE_MINUTE') return;
+            out.candles.push({
+                symbol,
+                time: candle.time,
+                ist: istClock(candle.time * 1000).slice(0, 5),
+                open: candle.open,
+                high: candle.high,
+                low: candle.low,
+                close: candle.close,
+                volume: candle.volume || 0,
+                color: candleDirection(candle) || 'neutral',
+                closedBy: closedBy || null,
+                closedAt: Date.now(),
+                boundaryMs: boundaryMs ?? null
+            });
+        });
+        manager.on('algo:transition', (t) => out.transitions.push(t));
+        manager.on('algo:decision', (d) => out.decisions.push(d));
+        pipeline.on('candle:mismatch', (m) => out.mismatches.push(m));
+
+        await manager.init();
+        for (const [symbol, bars] of Object.entries(seedHistory || {})) {
+            if (Array.isArray(bars) && bars.length) aggregator.seedFromHistory(symbol, 'ONE_MINUTE', bars);
+        }
+        for (const rule of rules) await manager.saveRule(rule);
+
+        const settle = async () => {
+            await pipeline.idle();
+            // Deferred close checks and risk exit handlers start on setImmediate / un-awaited promises.
+            await new Promise((resolve) => setImmediate(resolve));
+            await pipeline.idle();
+        };
+        let nextClose = Math.ceil(start / CLOSE_CLOCK_MS) * CLOSE_CLOCK_MS;
+        let nextSchedule = Math.ceil(start / SCHEDULE_CLOCK_MS) * SCHEDULE_CLOCK_MS;
+        let closes = 0;
+        aggregator.on('candle:final', () => { closes += 1; });
+        const advanceTo = async (target) => {
+            for (;;) {
+                const next = Math.min(nextClose, nextSchedule);
+                if (next > target) break;
+                clock.set(next);
+                const before = closes;
+                if (next === nextClose) {
+                    aggregator.flushDueCandles(next);
+                    nextClose += CLOSE_CLOCK_MS;
+                }
+                if (closes !== before) await settle();
+                if (next === nextSchedule) {
+                    await manager.refreshScheduleStates(new Date(next));
+                    nextSchedule += SCHEDULE_CLOCK_MS;
+                    await settle();
+                }
+            }
+            clock.set(Math.max(clock.get(), target));
+        };
+
+        for (const t of ordered) {
+            if (t.rt > end) break; // simulated time ends at untilMs
+            await advanceTo(t.rt);
+            const ref = master.getBySymbol(t.sym) || { symbol: t.sym, token: String(t.tok || ''), exchange: t.ex || 'NSE', exchangeType: t.xt ?? 1 };
+            const raw = { ltp: Number(t.ltp) };
+            if (t.et != null) raw.exchangeTimestamp = t.et;
+            if (t.lt != null) raw.lastTradedTimestamp = t.lt;
+            if (t.v != null) raw.volume = Number(t.v);
+            if (t.q != null) raw.lastTradedQty = Number(t.q);
+            if (t.seq != null) raw.sequenceNumber = t.seq;
+            pipeline.ingestTick(ref, raw, t.rt);
+            await settle();
+        }
+        await advanceTo(end);
+
+        for (const symbol of new Set(ordered.map((t) => t.sym))) pipeline.verifyHistory(symbol, 'ONE_MINUTE');
+        out.orders = paperBroker.orders.slice().reverse().map((o) => ({
+            at: o.createdAt,
+            side: o.transactiontype,
+            symbol: o.tradingsymbol,
+            price: Number(o.price),
+            quantity: Number(o.quantity),
+            status: o.status,
+            automated: o.automated === true
+        }));
+        out.riskEvents = riskService.eventLog.slice().reverse();
+        out.stats = { ...pipeline.stats, fromMs: start, untilMs: end, ticksInFile: ordered.length, confirm: manager.getConfirmStats() };
+        return out;
+    } finally {
+        pipeline?.stop();
+        manager?.stopScheduleClock?.();
+        clock.restore();
+    }
+}

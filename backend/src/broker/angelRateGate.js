@@ -39,6 +39,8 @@ export const BROKER_LIMITS = {
     getHolding: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getOrderBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getTradeBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
+    // Individual order status, polled once a second per live entry until its fill is known.
+    orderStatus: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getCandleData: { perSecond: 1, perMinute: 15, perHour: 500, perDay: 1500 },
     optionGreek: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     quote: { perSecond: 1, perMinute: 50, perHour: 2000, perDay: 5000 },

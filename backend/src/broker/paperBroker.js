@@ -65,6 +65,9 @@ export class PaperBroker {
             expiryDate: params.expiryDate || null,
             optionType: params.optionType || '-',
             automated: params.automated === true,
+            strategyId: params.strategyId || null,
+            ruleId: params.ruleId || null,
+            legId: params.legId || null,
             status: isMarket ? 'complete' : 'trigger pending',
             createdAt: Date.now()
         };
@@ -214,6 +217,12 @@ export class PaperBroker {
 
     async getOrderBook() {
         return { status: true, data: [...this.orders] };
+    }
+
+    async getOrderStatus(orderId) {
+        const order = this.orders.find((o) => o.orderid === String(orderId));
+        if (!order) return { status: false, message: 'Paper order not found' };
+        return { status: true, data: { ...order, orderstatus: order.status, averageprice: order.status === 'complete' ? order.price : 0 } };
     }
 
     async getTradeBook() {

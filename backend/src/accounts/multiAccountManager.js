@@ -15,6 +15,12 @@ export class MultiAccountManager extends EventEmitter {
         this.feedStateProvider = feedStateProvider;
         this.accounts = new Map();
         this.pollTimer = null;
+        this.fillTracker = null;
+    }
+
+    /** Watches live entry orders until their real fill price is known (see OrderFillTracker). */
+    setFillTracker(tracker) {
+        this.fillTracker = tracker || null;
     }
 
     async init() {
@@ -232,10 +238,25 @@ export class MultiAccountManager extends EventEmitter {
 
     /**
      * Places an order and registers the fill with risk management. `entryPrice` is the price
-     * to track the position at when the order itself carries none (a live MARKET order).
+     * the signal saw (LTP / candle close). A live order's own price is a protected LIMIT
+     * (LTP + 1%), not its fill, so a live entry is tracked at `entryPrice` as an interim price
+     * and the broker's average price replaces it when the fill is reported (order stream or
+     * the 1 s status poll). Paper orders fill at their price at once.
      * A halt only blocks orders that add exposure: closing a tracked position is allowed.
      */
-    async executeOrder({ accountId = null, riskService = null, primaryRouter = null, bypassRisk = false, isExit = false, entryPrice = 0, params = {} }) {
+    async executeOrder({
+        accountId = null,
+        riskService = null,
+        primaryRouter = null,
+        bypassRisk = false,
+        isExit = false,
+        entryPrice = 0,
+        strategyId = 'algo1',
+        ruleId = null,
+        legId = null,
+        manageOwnStops = false,
+        params = {}
+    }) {
         const reducing = Boolean(riskService?.isReducingOrder?.(params.tradingsymbol, params.transactiontype, params.quantity));
         if (!bypassRisk && !isExit && !reducing && riskService && !riskService.canTrade()) {
             return { status: 'REJECTED', error: 'Trading halted by risk management' };
@@ -251,23 +272,38 @@ export class MultiAccountManager extends EventEmitter {
         }
         if (!router) return { status: 'REJECTED', error: 'Broker router unavailable' };
 
-        const response = await router.placeOrder(params, { isExit: isExit === true });
+        const isPaper = router.isPaperMode?.() ?? true;
+        const orderParams = isPaper
+            ? { ...params, strategyId, ruleId, legId }
+            : params;
+        const response = await router.placeOrder(orderParams, { isExit: isExit === true });
         const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
         if (success && riskService && !isExit) {
-            const registerEntry = (entryPrice) => riskService.registerEntry({
+            const registerEntry = (fillPx, extra = {}) => riskService.registerEntry({
                 symbol: params.tradingsymbol,
                 side: params.transactiontype,
                 quantity: Number(params.quantity || 0),
-                entryPrice: Number(entryPrice || 0),
+                entryPrice: Number(fillPx || 0),
                 exchange: params.exchange,
                 token: params.symboltoken,
                 productType: params.producttype,
-                accountId: accountId || 'PRIMARY'
+                accountId: accountId || 'PRIMARY',
+                strategyId,
+                ruleId,
+                legId,
+                manageOwnStops,
+                ...extra
             });
-            const paperBroker = router.isPaperMode?.() ? router.paperBroker : null;
+            const paperBroker = isPaper ? router.paperBroker : null;
+            const orderId = response?.data?.orderid || null;
             if (response?.data?.pending === true && paperBroker?.onOrderFilled) {
                 // A paper LIMIT order is not exposure until it fills.
                 paperBroker.onOrderFilled(response.data.orderid, (_order, fillPrice) => registerEntry(fillPrice));
+            } else if (!isPaper && orderId) {
+                const interim = Number(entryPrice) > 0 ? Number(entryPrice) : Number(params.price || 0);
+                const uniqueOrderId = response?.data?.uniqueorderid || null;
+                registerEntry(interim, { pendingFill: { orderId, uniqueOrderId } });
+                this.fillTracker?.track({ symbol: params.tradingsymbol, orderId, uniqueOrderId, accountId: accountId || 'PRIMARY', router });
             } else {
                 registerEntry(Number(params.price) > 0 ? params.price : entryPrice);
             }

@@ -29,9 +29,31 @@ export function sanitizeChartParams(raw = {}) {
     };
 }
 
+const IST_OFFSET_SEC = 19800;
+const istDay = (unixSeconds) => Math.floor((Number(unixSeconds) + IST_OFFSET_SEC) / 86400);
+
+/**
+ * Price the automatic box size is taken from: the first close of the latest IST session in
+ * the series. It stays fixed all day, so the box size (and with it every brick or column
+ * already drawn) does not change when the forming candle's price moves. Taking it from the
+ * last close made the whole Renko / P&F history repaint whenever price crossed a box-step
+ * boundary (e.g. an option premium crossing 141.4 switched the box from 0.2 to 0.1).
+ */
+function autoBoxReference(candles) {
+    if (!candles?.length) return 0;
+    const lastDay = istDay(candles[candles.length - 1]?.time);
+    let ref = 0;
+    for (let i = candles.length - 1; i >= 0; i -= 1) {
+        if (istDay(candles[i]?.time) !== lastDay) break;
+        const close = Number(candles[i]?.close);
+        if (Number.isFinite(close) && close !== 0) ref = close;
+    }
+    return ref || Number(candles[candles.length - 1]?.close) || 0;
+}
+
 /** Tidy box size near 0.1% of the price level: 1, 2, 2.5 or 5 x 10^n. */
 export function autoBoxSize(candles) {
-    const price = Math.abs(Number(candles?.[candles.length - 1]?.close) || Number(candles?.[0]?.close) || 0);
+    const price = Math.abs(autoBoxReference(candles));
     if (!(price > 0)) return 1;
     const raw = price * 0.001;
     const exp = Math.floor(Math.log10(raw));
@@ -195,6 +217,37 @@ export function pointFigureBars(candles, boxSize = 0, reversal = 3) {
             setColumn(candle, true);
         }
     }
+    return out;
+}
+
+/**
+ * Heikin-Ashi bars. One implementation for the chart and the automation. Each HA bar depends
+ * only on its own candle and the HA bars before it, so a closed HA bar never changes while
+ * the forming candle moves. (The very first HA open depends on where the series starts; the
+ * effect halves with every bar and is below 1e-6 of price after ~20 bars.)
+ */
+export function heikinAshiBars(candles) {
+    const out = [];
+    let prevOpen = 0;
+    let prevClose = 0;
+    (candles || []).forEach((c, index) => {
+        const o = Number(c.open);
+        const h = Number(c.high);
+        const l = Number(c.low);
+        const cl = Number(c.close);
+        const close = (o + h + l + cl) / 4;
+        const open = index === 0 ? (o + cl) / 2 : (prevOpen + prevClose) / 2;
+        out.push({
+            time: c.time,
+            open,
+            high: Math.max(Number.isFinite(h) ? h : close, open, close),
+            low: Math.min(Number.isFinite(l) ? l : close, open, close),
+            close,
+            volume: Number(c.volume) || 0
+        });
+        prevOpen = open;
+        prevClose = close;
+    });
     return out;
 }
 

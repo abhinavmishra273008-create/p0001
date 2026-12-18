@@ -1,10 +1,12 @@
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
 import { brokerCall } from '../broker/angelRateGate.js';
 import { buildPaperSnapshot } from '../services/paperSnapshot.js';
+import { readTickFile } from '../stream/tickRecorder.js';
+import { toEpochMs } from '../stream/candleAggregator.js';
 import crypto from 'node:crypto';
 
 const candleSchema = z.object({
@@ -893,6 +895,7 @@ export async function registerApiRoutes(app, deps) {
 
     app.post('/api/trading/stop-all', async (request) => {
         const body = z.object({ stop: z.boolean().default(true) }).parse(request.body);
+        deps.haHoldManager?.setStopAll?.(body.stop);
         return { ok: true, stopAll: deps.signalManager.setStopAll(body.stop) };
     });
 
@@ -968,6 +971,12 @@ export async function registerApiRoutes(app, deps) {
             lots: z.number().int().min(1).optional(),
             maxEntriesPerDay: z.number().int().min(0).optional(),
             reentryDelaySec: z.number().int().min(0).max(3600).optional(),
+            // Listed here or zod drops them before the rule store sees them.
+            allowSameCandleReentry: z.boolean().optional(),
+            filterBar: z.enum(['auto', 'forming', 'closed']).optional(),
+            // Checked by the rule store, which explains a wrong value (e.g. ATR has no direction).
+            confirmIndicator: z.string().optional(),
+            exitLogic: z.string().optional(),
             signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
             chartType: z.enum(['candle', 'bar', 'heikin', 'renko', 'linebreak', 'pnf', 'line', 'area', 'baseline', 'histogram', 'mountain', 'step']).optional(),
             chartParams: z.object({
@@ -1063,6 +1072,90 @@ export async function registerApiRoutes(app, deps) {
         return deps.signalManager?.getStatus?.() || { ok: true };
     });
 
+    // ---- Algo 2: HA Hold Strategy Endpoints (independent namespace) ----
+    app.get('/api/ha-hold/status', async () => deps.haHoldManager?.getStatus?.() || { ok: false, enabled: false, strategyId: 'haHold' });
+
+    app.post('/api/ha-hold/master', async (request, reply) => {
+        const body = z.object({ enabled: z.boolean() }).parse(request.body);
+        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
+        try {
+            return await deps.haHoldManager.setMasterEnabled(body.enabled);
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/ha-hold/settings', async (request, reply) => {
+        const body = z.object({
+            allowSameContractAcrossStrategies: z.boolean().optional(),
+            risk: z.record(z.any()).optional()
+        }).parse(request.body || {});
+        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
+        try {
+            return await deps.haHoldManager.saveSettings(body);
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/ha-hold/rules', async (request, reply) => {
+        const body = z.object({
+            id: z.string().optional(),
+            enabled: z.boolean().optional(),
+            accountId: z.string().nullable().optional(),
+            lots: z.number().int().min(1).optional(),
+            maxEntriesPerDay: z.number().int().min(0).optional(),
+            reentryDelaySec: z.number().int().min(0).max(3600).optional(),
+            allowSameCandleReentry: z.boolean().optional(),
+            filterBar: z.enum(['auto', 'forming', 'closed']).optional(),
+            signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
+            symboltoken: z.string().optional(),
+            exchange: z.string().optional(),
+            tradingsymbol: z.string().optional(),
+            strikeSelection: z.object({
+                enabled: z.boolean().optional(),
+                underlying: z.string().optional(),
+                expiry: z.string().optional(),
+                optionType: z.enum(['CE', 'PE', 'BOTH']).optional(),
+                mode: z.enum(['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE']).optional(),
+                moneyness: z.string().optional(),
+                targetDelta: z.number().optional(),
+                strikePrice: z.number().optional()
+            }).optional(),
+            schedule: z.object({
+                startTime: z.string().optional(),
+                noNewEntryAfter: z.string().optional(),
+                squareOffTime: z.string().optional()
+            }).optional(),
+            entryTrigger: z.object({
+                mode: z.enum(['HA_GREEN_TICK', 'HA_GREEN_CLOSE']).optional(),
+                tickBufferPoints: z.number().optional()
+            }).optional(),
+            haHold: z.object({
+                costBufferPts: z.number().min(0).optional(),
+                armPts: z.number().positive().optional(),
+                preArmExit: z.enum(['HA_RED_TICK', 'HA_RED_CLOSE']).optional(),
+                postCostExit: z.enum(['HA_RED_TICK', 'HA_RED_CLOSE']).optional(),
+                postCostSLPts: z.number().min(0).optional(),
+                holdDisplayMode: z.enum(['REAL_WITH_SHADING', 'PAINT_GREEN']).optional()
+            }).optional(),
+            entryFilters: z.array(z.object({ indicator: z.string(), enabled: z.boolean().optional() })).max(20).optional()
+        }).parse(request.body);
+        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
+        try {
+            const saved = await deps.haHoldManager.saveRule(body);
+            return { ok: true, rule: saved };
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.delete('/api/ha-hold/rules/:id', async (request, reply) => {
+        const params = z.object({ id: z.string().min(1) }).parse(request.params);
+        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
+        return await deps.haHoldManager.deleteRule(params.id);
+    });
+
     app.get('/api/paper/settings', async () => {
         const filePath = path.join(process.cwd(), '.data', 'paper-settings.json');
         let startingCoins = env.PAPER_TRADING_COINS;
@@ -1105,6 +1198,181 @@ export async function registerApiRoutes(app, deps) {
             sessionDuration: '12 hours'
         }
     }));
+
+    // -------------------------------------------------------------------------
+    // Chart Recorder & Replay Lab endpoints
+    // -------------------------------------------------------------------------
+    const RECORDINGS_DIR = path.join(process.cwd(), '.data', 'recordings');
+    const TICKS_DIR = deps.tickRecorder?.dir || path.join(process.cwd(), '.data', 'ticks');
+
+    const safeFileName = (name) => {
+        const clean = path.basename(String(name || '').trim());
+        if (!clean || clean !== name || clean.includes('..') || !/^[A-Za-z0-9._-]+$/.test(clean)) {
+            return null;
+        }
+        return clean;
+    };
+
+    const listDirFiles = async (dir, type, ext) => {
+        try {
+            const names = await readdir(dir);
+            const items = [];
+            for (const name of names) {
+                if (!name.endsWith(ext)) continue;
+                try {
+                    const info = await stat(path.join(dir, name));
+                    items.push({
+                        type,
+                        name,
+                        sizeBytes: info.size,
+                        updatedAt: info.mtimeMs
+                    });
+                } catch {
+                    // ignore vanished file
+                }
+            }
+            return items;
+        } catch {
+            return [];
+        }
+    };
+
+    app.get('/api/recorder/status', async () => {
+        const [tickFiles, snapFiles] = await Promise.all([
+            listDirFiles(TICKS_DIR, 'ticks', '.jsonl'),
+            listDirFiles(RECORDINGS_DIR, 'recordings', '.json')
+        ]);
+        const files = [...snapFiles, ...tickFiles].sort((a, b) => b.updatedAt - a.updatedAt);
+        return {
+            ok: true,
+            recording: Boolean(deps.tickRecorder?.enabled),
+            buffered: Number(deps.tickRecorder?.buffered || 0),
+            errors: Number(deps.tickRecorder?.errors || 0),
+            files
+        };
+    });
+
+    app.post('/api/recorder/toggle', async (request) => {
+        const body = z.object({ enabled: z.boolean() }).parse(request.body || {});
+        if (deps.tickRecorder) {
+            deps.tickRecorder.enabled = body.enabled;
+            if (!body.enabled) {
+                await deps.tickRecorder.flush();
+            }
+        }
+        logInfo('Live tick recorder toggled', { enabled: Boolean(deps.tickRecorder?.enabled) });
+        return { ok: true, recording: Boolean(deps.tickRecorder?.enabled) };
+    });
+
+    app.post('/api/recorder/snapshot', async (request, reply) => {
+        const body = z.object({
+            symbol: z.string().min(1),
+            interval: z.string().default('ONE_MINUTE'),
+            candles: z.array(z.object({
+                time: z.number(),
+                open: z.number(),
+                high: z.number(),
+                low: z.number(),
+                close: z.number(),
+                volume: z.number().optional()
+            })).min(1)
+        }).parse(request.body || {});
+
+        await mkdir(RECORDINGS_DIR, { recursive: true });
+        const symSafe = body.symbol.toUpperCase().replace(/[^A-Za-z0-9._-]/g, '_');
+        const istStamp = new Date(Date.now() + 19_800_000).toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const name = `${symSafe}-${istStamp}.json`;
+        const filePath = path.join(RECORDINGS_DIR, name);
+        const payload = {
+            version: 1,
+            symbol: body.symbol.toUpperCase(),
+            interval: body.interval,
+            savedAt: Date.now(),
+            candles: body.candles
+        };
+        await writeFile(filePath, JSON.stringify(payload), 'utf8');
+        logInfo('Chart snapshot recorded', { symbol: payload.symbol, candles: payload.candles.length, file: name });
+        return reply.send({ ok: true, file: { type: 'recordings', name, symbol: payload.symbol, count: payload.candles.length } });
+    });
+
+    app.get('/api/recorder/file/:type/:name', async (request, reply) => {
+        const type = request.params?.type;
+        const name = safeFileName(request.params?.name);
+        if (!name || (type !== 'ticks' && type !== 'recordings')) {
+            return reply.status(400).send({ ok: false, error: 'Invalid recording path' });
+        }
+        const dir = type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR;
+        const filePath = path.join(dir, name);
+        try {
+            if (type === 'recordings') {
+                const raw = await readFile(filePath, 'utf8');
+                const parsed = JSON.parse(raw);
+                return {
+                    ok: true,
+                    type,
+                    name,
+                    symbol: parsed.symbol || name.replace(/\.json$/, ''),
+                    interval: parsed.interval || 'ONE_MINUTE',
+                    savedAt: parsed.savedAt || null,
+                    candles: Array.isArray(parsed.candles) ? parsed.candles : []
+                };
+            }
+            const ticks = await readTickFile(filePath);
+            const buckets = new Map();
+            let symbol = '';
+            for (const t of ticks) {
+                if (!symbol && t.sym) symbol = t.sym;
+                const ms = toEpochMs(t.et) || Number(t.rt) || 0;
+                if (!(ms > 0)) continue;
+                const bucketSec = Math.floor(ms / 60_000) * 60;
+                const price = Number(t.ltp);
+                if (!(price > 0)) continue;
+                const existing = buckets.get(bucketSec);
+                if (!existing) {
+                    buckets.set(bucketSec, {
+                        time: bucketSec,
+                        open: price,
+                        high: price,
+                        low: price,
+                        close: price,
+                        volume: Number(t.q || 0)
+                    });
+                } else {
+                    if (price > existing.high) existing.high = price;
+                    if (price < existing.low) existing.low = price;
+                    existing.close = price;
+                    existing.volume += Number(t.q || 0);
+                }
+            }
+            const candles = Array.from(buckets.values()).sort((a, b) => a.time - b.time);
+            return {
+                ok: true,
+                type,
+                name,
+                symbol: symbol || name.replace(/\.jsonl$/, ''),
+                interval: 'ONE_MINUTE',
+                ticksCount: ticks.length,
+                candles
+            };
+        } catch (err) {
+            return reply.status(404).send({ ok: false, error: err instanceof Error ? err.message : 'Recording not found' });
+        }
+    });
+
+    app.delete('/api/recorder/file/:type/:name', async (request, reply) => {
+        const type = request.params?.type;
+        const name = safeFileName(request.params?.name);
+        if (!name || (type !== 'ticks' && type !== 'recordings')) {
+            return reply.status(400).send({ ok: false, error: 'Invalid recording path' });
+        }
+        const dir = type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR;
+        try {
+            await unlink(path.join(dir, name));
+            return { ok: true };
+        } catch {
+            return reply.status(404).send({ ok: false, error: 'Recording not found' });
+        }
+    });
 }
 
 function computeMarketHoursIst() {

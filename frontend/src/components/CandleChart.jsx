@@ -25,6 +25,7 @@ import {
     vwap
 } from '../lib/indicators';
 import { autoBoxSize, PRICE_CHART_TYPES, priceChartBars } from '../../../shared/indicators/chartTypes.js';
+import { candleColor, candleDirection } from '../../../shared/indicators/candleColor.js';
 import { NumberField } from './NumberField';
 
 const INTERVALS = [
@@ -237,7 +238,14 @@ function CandleChartView({
     chartTypeOverride = null,
     // When set (by an automation rule): { enabled: { supertrend: true, ... }, params: { stPeriod: 10, ... } }
     // forces those indicators on with the automation's own settings.
-    indicatorOverride = null
+    indicatorOverride = null,
+    // Display-only HA Hold options (never fed back into any signal/exit logic):
+    // holdDisplayMode: 'REAL_WITH_SHADING' | 'PAINT_GREEN' | null
+    // holdRanges: [{ startTime (UTC sec), endTime (UTC sec | null) }]
+    holdDisplayMode = null,
+    holdRanges = null,
+    // Optional per-bar visual color overrides: { [timeSec]: 'green' | 'red' }
+    barColorOverrides = null
 }) {
     const hostRef = useRef(null);
     const chartRef = useRef(null);
@@ -411,14 +419,45 @@ function CandleChartView({
 
         const bag = bagRef.current;
         const kind = chartType === 'heikin' || chartType === 'candle' || isPriceChart ? 'candle' : chartType;
+        // Each bar is coloured by the shared rule the automation trades on: green only when
+        // close > open, red only when close < open, grey for a doji (the library alone would
+        // draw a doji green).
+        const inHold = (timeSec) => Array.isArray(holdRanges) && holdRanges.some(
+            (r) => Number.isFinite(Number(r?.startTime))
+                && Number(timeSec) >= Number(r.startTime)
+                && (r.endTime == null || Number(timeSec) <= Number(r.endTime))
+        );
         const pricePoints = kind === 'candle' || kind === 'bar'
-            ? display.map((item) => ({
-                time: item.time,
-                open: item.open,
-                high: item.high,
-                low: item.low,
-                close: item.close
-            }))
+            ? display.map((item) => {
+                const override = barColorOverrides ? barColorOverrides[item.time] : null;
+                if (override === 'green' || override === 'red') {
+                    const hex = override === 'green' ? '#10b981' : '#ef4444';
+                    return {
+                        time: item.time,
+                        open: item.open,
+                        high: item.high,
+                        low: item.low,
+                        close: item.close,
+                        color: hex,
+                        ...(kind === 'candle' ? { wickColor: hex, borderColor: hex } : {})
+                    };
+                }
+                const trueDir = candleDirection(item) || 'neutral';
+                const baseColor = candleColor(item);
+                const paintGreen = holdDisplayMode === 'PAINT_GREEN' && inHold(item.time);
+                const bodyColor = paintGreen ? '#10b981' : baseColor;
+                const borderColor = paintGreen && trueDir === 'red' ? '#ef4444' : bodyColor;
+                const wickColor = paintGreen && trueDir === 'red' ? '#ef4444' : bodyColor;
+                return {
+                    time: item.time,
+                    open: item.open,
+                    high: item.high,
+                    low: item.low,
+                    close: item.close,
+                    color: bodyColor,
+                    ...(kind === 'candle' ? { wickColor, borderColor } : {})
+                };
+            })
             : data.map((item) => ({ time: item.time, value: item.close }));
 
         if (!bag.price || bag.priceKind !== kind) {
@@ -426,10 +465,13 @@ function CandleChartView({
             bag.price = createPriceSeries(chart, kind, data[0]?.close ?? 0);
             bag.priceKind = kind;
         }
-        const structureKey = `${symbol}|${interval}|${chartType}|${data[0]?.time || 0}|${studyKey(enabled, params)}`;
+        const holdRangesKey = JSON.stringify(holdRanges || []);
+        const overrideKeyStr = barColorOverrides ? Object.keys(barColorOverrides).length : 0;
+        const structureKey = `${symbol}|${interval}|${chartType}|${data[0]?.time || 0}|${studyKey(enabled, params)}|${holdDisplayMode || ''}|${holdRangesKey}|${overrideKeyStr}`;
         // Patch only the last bar when at most one bar was added (Renko can add several at once).
         const lastTime = display[display.length - 1]?.time || 0;
-        const canLivePatch = syncRef.current.key === structureKey
+        const canLivePatch = !barColorOverrides
+            && syncRef.current.key === structureKey
             && bag.priceKind === kind
             && display.length > 0
             && syncRef.current.length > 0
@@ -442,6 +484,24 @@ function CandleChartView({
         safeApplySeries(bag.price, pricePoints, canLivePatch);
 
         const wanted = new Map();
+        if (holdDisplayMode === 'REAL_WITH_SHADING' && Array.isArray(holdRanges) && holdRanges.length > 0 && display.length > 0) {
+            wanted.set('holdShade', {
+                type: 'hist',
+                options: {
+                    priceScaleId: 'holdShade',
+                    priceLineVisible: false,
+                    lastValueVisible: false
+                },
+                data: display.map((item) => {
+                    const shaded = inHold(item.time);
+                    return {
+                        time: item.time,
+                        value: shaded ? 1 : 0,
+                        color: shaded ? 'rgba(16, 185, 129, 0.14)' : 'rgba(0, 0, 0, 0)'
+                    };
+                })
+            });
+        }
         if (enabled.sma) wanted.set('sma', lineSpec(indicatorStyles.sma, studies.sma));
         if (enabled.ema) wanted.set('ema', lineSpec(indicatorStyles.ema, studies.ema));
         if (studies.sma2.length) wanted.set('sma2', lineSpec(SLOW_LINE_COLORS.sma, studies.sma2));
@@ -593,6 +653,12 @@ function CandleChartView({
             }
             safeApplySeries(bag.extras[key], spec.data, canLivePatch && !created && !stylesChanged);
         }
+        if (bag.extras.holdShade) {
+            bag.extras.holdShade.priceScale().applyOptions({
+                scaleMargins: { top: 0, bottom: 0 },
+                visible: false
+            });
+        }
         styleKeyRef.current = currentStyleKey;
 
         const layoutKey = panes.join('|');
@@ -624,7 +690,7 @@ function CandleChartView({
             showLatestBars(chart, display.length, interval);
             fitKeyRef.current = fitKey;
         }
-    }, [chartReady, chartType, data, display, isPriceChart, enabled, studies, symbol, interval, indicatorStyles]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [chartReady, chartType, data, display, isPriceChart, enabled, studies, symbol, interval, indicatorStyles, holdDisplayMode, holdRanges, barColorOverrides]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
         if (chartTypeOverride && CHART_TYPES.some((item) => item.id === chartTypeOverride)) {
@@ -749,8 +815,8 @@ function CandleChartView({
     const isLoadingNotice = /^(loading|updating)|retrying|fetching|refreshing/i.test(chartNotice);
     const latestBar = display[display.length - 1] || null;
     const activeReadoutText = hover
-        ? formatHover(hover, chartType)
-        : (latestBar ? formatHover({ time: latestBar.time, bar: latestBar }, chartType) : '');
+        ? formatHover(hover, chartType, holdDisplayMode, holdRanges)
+        : (latestBar ? formatHover({ time: latestBar.time, bar: latestBar }, chartType, holdDisplayMode, holdRanges) : '');
 
     const openIndicatorSettings = (id) => {
         setSettingsIndicator(id);
@@ -1182,7 +1248,7 @@ function fmt(value) {
     return Number.isFinite(value) ? value.toFixed(2) : '--';
 }
 
-function formatHover(hover, chartType) {
+function formatHover(hover, chartType, holdDisplayMode = null, holdRanges = null) {
     if (!hover?.bar) return '';
     const when = new Date(Number(hover.time) * 1000).toLocaleString('en-IN', {
         timeZone: 'Asia/Kolkata',
@@ -1191,7 +1257,18 @@ function formatHover(hover, chartType) {
     const bar = hover.bar;
     if (Number.isFinite(bar.open)) {
         const tag = { heikin: 'HA', renko: 'Renko', linebreak: 'Line Break', pnf: 'P&F' }[chartType] || 'OHLC';
-        return `${when}  ${tag} ${fmt(bar.open)} / ${fmt(bar.high)} / ${fmt(bar.low)} / ${fmt(bar.close)}`;
+        const trueDir = candleDirection(bar) || 'neutral';
+        const inHold = Array.isArray(holdRanges) && holdRanges.some(
+            (r) => Number.isFinite(Number(r?.startTime))
+                && Number(hover.time) >= Number(r.startTime)
+                && (r.endTime == null || Number(hover.time) <= Number(r.endTime))
+        );
+        const holdNote = inHold
+            ? (holdDisplayMode === 'PAINT_GREEN'
+                ? `  [HOLD · True HA: ${trueDir.toUpperCase()}${trueDir === 'red' ? ' (painted green)' : ''}]`
+                : `  [HOLD · True HA: ${trueDir.toUpperCase()}]`)
+            : '';
+        return `${when}  ${tag} ${fmt(bar.open)} / ${fmt(bar.high)} / ${fmt(bar.low)} / ${fmt(bar.close)}${holdNote}`;
     }
     return `${when}  ${fmt(bar.value ?? bar.close)}`;
 }

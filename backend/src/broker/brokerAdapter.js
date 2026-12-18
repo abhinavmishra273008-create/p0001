@@ -94,6 +94,12 @@ export class BrokerRouter {
         return this.getActiveBroker().getTradeBook(opts);
     }
 
+    getOrderStatus(uniqueOrderId) {
+        const broker = this.getActiveBroker();
+        if (typeof broker.getOrderStatus !== 'function') return Promise.resolve({ status: false, message: 'Order status unavailable' });
+        return broker.getOrderStatus(uniqueOrderId);
+    }
+
     getPositions() {
         return this.getActiveBroker().getPositions();
     }

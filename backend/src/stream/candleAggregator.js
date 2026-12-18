@@ -16,10 +16,22 @@ export const INTERVAL_SECONDS = {
 
 export const SUPPORTED_INTERVALS = Object.keys(INTERVAL_SECONDS);
 
+// A candle is closed this long after its exchange-time end, so ticks stamped in the last
+// moments of the minute that arrive a little late still count. Exchange time is followed
+// through the smallest observed feed delay (clockOffsetMs), so this only covers jitter.
+export const CLOSE_GRACE_MS = 250;
+
+// A minute with no tick makes no candle (no flat filler bar). Angel's historical candles
+// skip such minutes too, so live bars, broker history, the chart and the automation all
+// show the same gap.
+export const EMPTY_MINUTE_POLICY = 'NO_CANDLE';
+
+const istDayOf = (ms) => Math.floor((Number(ms) + 19_800_000) / 86_400_000);
+
 /**
  * Converts a numeric value to epoch milliseconds.
  * - Second timestamps are multiplied by 1000.
- * - Millisecond timestamps are floored to seconds.
+ * - Millisecond timestamps are kept (fractions dropped); microsecond ones are divided by 1000.
  * - Invalid or non-finite values return 0.
  */
 export function toEpochMs(value) {
@@ -69,14 +81,22 @@ export class CandleAggregator extends EventEmitter {
     // Map of `${symbol}:${interval}` -> Array of recent finalized candles (ring buffer, max 500)
     candleHistory = new Map();
 
-    // Map of symbol -> last seen cumulative broker volume
+    // Map of symbol -> { volume, day }: highest cumulative day volume seen (IST day)
     lastCumulativeVolume = new Map();
+
+    // Ticks for a candle that was already closed: dropped (closed candles never change).
+    lateTicksDropped = 0;
 
     // Map of symbol -> last seen sequenceNumber or exchangeTimestamp for duplicate protection
     lastTickSignatures = new Map();
 
     // Map of `${symbol}:${interval}` -> start time (sec) of the last candle closed by the clock
     lastFinalizedTime = new Map();
+
+    // Map of `${symbol}:${interval}` -> count of history changes other than a new last bar
+    // (a bar replaced, inserted or trimmed, broker history merged). Incremental indicators
+    // rebuild when it changes; a bar appended at the end needs no rebuild.
+    historyRevisions = new Map();
 
     // Local clock minus exchange tick time (ms), so the close clock follows exchange time.
     clockOffsetMs = 0;
@@ -104,17 +124,21 @@ export class CandleAggregator extends EventEmitter {
      * Process an incoming tick from SmartStream
      * @param {Object} symbolRef - { symbol, token, exchange }
      * @param {Object} tick - decoded tick packet from parser
+     * @param {number} receivedAt - local time the tick arrived (ms); carried on candle events
+     *   so order latency can be measured from tick arrival
      */
-    processTick(symbolRef, tick) {
+    processTick(symbolRef, tick, receivedAt = Date.now()) {
         if (!symbolRef?.symbol || typeof tick?.ltp !== 'number' || isNaN(tick.ltp) || tick.ltp <= 0) {
             return;
         }
 
         const symbol = symbolRef.symbol;
         const ltp = tick.ltp;
+        // Bucket by the exchange timestamp (IST minutes = epoch minutes, the offset is 5h30m).
+        // The last-traded time of a quiet contract can be minutes old, so it is only a fallback.
         const tickTime = toEpochMs(tick.exchangeTimestamp)
             || toEpochMs(tick.lastTradedTimestamp)
-            || Date.now();
+            || receivedAt;
 
         // Duplicate event protection: Check sequence number & timestamp
         const tickSig = `${tick.sequenceNumber || ''}-${tickTime}-${ltp}`;
@@ -124,21 +148,23 @@ export class CandleAggregator extends EventEmitter {
         }
         this.lastTickSignatures.set(symbol, tickSig);
 
-        // Volume calculation:
-        // SmartStream mode 2 and 3 provide cumulative daily volume in tick.volume
-        // We compute incremental delta volume between consecutive ticks to avoid summing cumulative snapshots.
+        // Volume = growth of the cumulative day volume (SmartStream modes 2/3) since the last
+        // tick. Ticks are snapshots, not every trade, so the last traded quantity undercounts
+        // whenever several trades happen between two ticks: it is only used when the feed
+        // sends no cumulative volume. An older (out-of-order) snapshot never lowers the
+        // baseline, which would count the same trades twice; a new IST day starts over.
         let incrementalVolume = 0;
-        if (typeof tick.lastTradedQty === 'number' && tick.lastTradedQty > 0) {
-            incrementalVolume = tick.lastTradedQty;
-        } else if (typeof tick.volume === 'number' && tick.volume >= 0) {
-            const prevCumulative = this.lastCumulativeVolume.get(symbol);
-            if (prevCumulative !== undefined && tick.volume >= prevCumulative) {
-                incrementalVolume = tick.volume - prevCumulative;
-            } else if (prevCumulative === undefined) {
-                // First tick in session, initialize baseline without adding whole day's volume to 1 tick
-                incrementalVolume = 0;
+        if (typeof tick.volume === 'number' && tick.volume >= 0) {
+            const day = istDayOf(tickTime);
+            const prev = this.lastCumulativeVolume.get(symbol);
+            if (!prev || prev.day !== day) {
+                this.lastCumulativeVolume.set(symbol, { volume: tick.volume, day }); // baseline only
+            } else if (tick.volume > prev.volume) {
+                incrementalVolume = tick.volume - prev.volume;
+                prev.volume = tick.volume;
             }
-            this.lastCumulativeVolume.set(symbol, tick.volume);
+        } else if (typeof tick.lastTradedQty === 'number' && tick.lastTradedQty > 0) {
+            incrementalVolume = tick.lastTradedQty;
         }
 
         // Track local-minus-exchange time from the exchange stamp only (the last-trade time
@@ -146,7 +172,7 @@ export class CandleAggregator extends EventEmitter {
         // delay), larger ones only drift in, so one late packet cannot hold candles open.
         const exchangeMs = toEpochMs(tick.exchangeTimestamp);
         if (exchangeMs) {
-            const offset = Date.now() - exchangeMs;
+            const offset = receivedAt - exchangeMs;
             if (Math.abs(offset) < 3_600_000) {
                 if (!this.clockOffsetSeen || offset < this.clockOffsetMs) this.clockOffsetMs = offset;
                 else this.clockOffsetMs += (offset - this.clockOffsetMs) * 0.1;
@@ -156,25 +182,19 @@ export class CandleAggregator extends EventEmitter {
 
         // Aggregate for each supported interval
         for (const interval of SUPPORTED_INTERVALS) {
-            this.aggregateInterval(symbol, interval, ltp, incrementalVolume, tickTime);
+            this.aggregateInterval(symbol, interval, ltp, incrementalVolume, tickTime, receivedAt);
         }
     }
 
-    aggregateInterval(symbol, interval, price, incrementalVolume, tickTime) {
+    aggregateInterval(symbol, interval, price, incrementalVolume, tickTime, receivedAt = Date.now()) {
         const bucketTime = getBucketTimestamp(tickTime, interval);
         const key = `${symbol}:${interval}`;
         const active = this.activeCandles.get(key);
 
-        if (!active && bucketTime <= (this.lastFinalizedTime.get(key) ?? -Infinity)) {
-            // A late tick for a candle the clock already closed: fold it into history
-            // without re-signalling, so the closed bar stays the one rules acted on.
-            const bar = this.candleHistory.get(key)?.find((c) => c.time === bucketTime);
-            if (bar) {
-                bar.high = Math.max(bar.high, price);
-                bar.low = Math.min(bar.low, price);
-                bar.close = price;
-                bar.volume += incrementalVolume;
-            }
+        if (bucketTime <= (this.lastFinalizedTime.get(key) ?? -Infinity) && (!active || bucketTime < active.time)) {
+            // A late tick for a candle that is already closed. Closed candles never change:
+            // the rules acted on them and the chart drew them, so the tick is dropped.
+            this.lateTicksDropped += 1;
             return;
         }
 
@@ -188,10 +208,11 @@ export class CandleAggregator extends EventEmitter {
                 close: price,
                 volume: incrementalVolume,
                 status: 'provisional',
-                lastUpdated: Date.now()
+                live: true,
+                lastUpdated: receivedAt
             };
             this.activeCandles.set(key, newCandle);
-            this.emit('candle:update', { symbol, interval, candle: newCandle });
+            this.emit('candle:update', { symbol, interval, candle: newCandle, receivedAt });
             return;
         }
 
@@ -205,7 +226,8 @@ export class CandleAggregator extends EventEmitter {
             active.low = Math.min(active.low, price);
             active.close = price;
             active.volume += incrementalVolume;
-            active.lastUpdated = Date.now();
+            active.lastUpdated = receivedAt;
+            active.live = true; // a bar seeded from a broker snapshot is live-built from here on
 
             if (
                 active.high === prevHigh
@@ -216,12 +238,15 @@ export class CandleAggregator extends EventEmitter {
                 return;
             }
 
-            this.emit('candle:update', { symbol, interval, candle: active });
+            this.emit('candle:update', { symbol, interval, candle: active, receivedAt });
         } else if (bucketTime > active.time) {
             // Bucket boundary crossed: finalize previous candle
             active.status = 'finalized';
+            this.lastFinalizedTime.set(key, active.time);
             this.commitFinalizedCandle(symbol, interval, { ...active });
-            this.emit('candle:final', { symbol, interval, candle: { ...active } });
+            this.emit('candle:final', {
+                symbol, interval, candle: { ...active }, receivedAt, boundaryMs: this.bucketEndMs(active, interval), closedBy: 'tick'
+            });
 
             // Initialize new provisional candle
             const nextCandle = {
@@ -232,10 +257,11 @@ export class CandleAggregator extends EventEmitter {
                 close: price,
                 volume: incrementalVolume,
                 status: 'provisional',
-                lastUpdated: Date.now()
+                live: true,
+                lastUpdated: receivedAt
             };
             this.activeCandles.set(key, nextCandle);
-            this.emit('candle:update', { symbol, interval, candle: nextCandle });
+            this.emit('candle:update', { symbol, interval, candle: nextCandle, receivedAt });
         }
         // If bucketTime < active.time (out of order older tick), ignore to preserve strictly forward monotonic series
     }
@@ -251,18 +277,19 @@ export class CandleAggregator extends EventEmitter {
      * next candle's first tick (which can come seconds or minutes later on a quiet
      * contract). Candle-close rules then act at the exact close.
      */
-    flushDueCandles(nowMs = Date.now(), graceMs = 250) {
+    flushDueCandles(nowMs = Date.now(), graceMs = CLOSE_GRACE_MS) {
         const exchangeNow = nowMs - this.clockOffsetMs;
         for (const [key, active] of this.activeCandles) {
             const split = key.lastIndexOf(':');
             const symbol = key.slice(0, split);
             const interval = key.slice(split + 1);
-            if (exchangeNow < this.bucketEndMs(active, interval) + graceMs) continue;
+            const boundaryMs = this.bucketEndMs(active, interval);
+            if (exchangeNow < boundaryMs + graceMs) continue;
             this.activeCandles.delete(key);
             active.status = 'finalized';
             this.lastFinalizedTime.set(key, active.time);
             this.commitFinalizedCandle(symbol, interval, { ...active });
-            this.emit('candle:final', { symbol, interval, candle: { ...active } });
+            this.emit('candle:final', { symbol, interval, candle: { ...active }, boundaryMs, closedBy: 'clock' });
         }
     }
 
@@ -289,15 +316,19 @@ export class CandleAggregator extends EventEmitter {
         const existingIdx = history.findIndex((c) => c.time === candle.time);
         if (existingIdx >= 0) {
             history[existingIdx] = candle;
+            this.bumpHistoryRevision(key);
         } else {
+            const appended = !history.length || candle.time > history[history.length - 1].time;
             history.push(candle);
             // Keep history sorted ascending
             history.sort((a, b) => a.time - b.time);
+            if (!appended) this.bumpHistoryRevision(key);
         }
 
         // Keep enough bars for several sessions. One-minute history is about 375 bars per day.
         if (history.length > 2500) {
             history.splice(0, history.length - 2500);
+            this.bumpHistoryRevision(key);
         }
         void this.persistLiveCandle(symbol, interval, candle);
     }
@@ -316,6 +347,15 @@ export class CandleAggregator extends EventEmitter {
         return this.candleHistory.get(`${symbol}:${interval}`) || [];
     }
 
+    bumpHistoryRevision(key) {
+        this.historyRevisions.set(key, (this.historyRevisions.get(key) || 0) + 1);
+    }
+
+    /** Changes to this history other than a new last bar; see historyRevisions. */
+    historyRevision(symbol, interval) {
+        return this.historyRevisions.get(`${symbol}:${interval}`) || 0;
+    }
+
     /**
      * Reconcile local candles with broker historical data.
      * Replaces local candles for matching timestamps with broker-verified values.
@@ -326,10 +366,22 @@ export class CandleAggregator extends EventEmitter {
      * bar wipes the real high / low mid-candle and fakes candle signals (e.g. a stale
      * open = high = low snapshot turns the next down tick into a "no-wick red" candle).
      */
-    isLiveOwnedBar(key, time) {
+    liveBarTimes(key) {
+        return new Set((this.candleHistory.get(key) || []).filter((c) => c.live).map((c) => Number(c.time)));
+    }
+
+    isLiveOwnedBar(key, time, liveTimes = null) {
+        if (liveTimes?.has(Number(time))) return true;
         const active = this.activeCandles.get(key);
         if (active && Number(active.time) === Number(time)) return true;
-        return Number(this.lastFinalizedTime.get(key)) === Number(time);
+        if (Number(this.lastFinalizedTime.get(key)) === Number(time)) return true;
+        // Any bar this builder closed from ticks stays as it was closed. Broker history is
+        // often fetched mid-minute and cached, so its copy of such a minute can be a partial
+        // snapshot; overwriting the live bar with it would change a candle the rules already
+        // acted on and the chart already drew. Broker bars only fill minutes with no live bar.
+        if (liveTimes) return false;
+        const bar = this.candleHistory.get(key)?.find((c) => Number(c.time) === Number(time));
+        return Boolean(bar?.live);
     }
 
     reconcileWithBroker(symbol, interval, brokerCandles) {
@@ -347,8 +399,9 @@ export class CandleAggregator extends EventEmitter {
         const historyMap = new Map(history.map((c) => [c.time, c]));
 
         let updatedCount = 0;
+        const liveTimes = this.liveBarTimes(key);
         for (const bc of brokerCandles) {
-            if (this.isLiveOwnedBar(key, bc.time)) continue;
+            if (this.isLiveOwnedBar(key, bc.time, liveTimes)) continue;
             const reconciledCandle = {
                 time: bc.time,
                 open: bc.open,
@@ -365,6 +418,7 @@ export class CandleAggregator extends EventEmitter {
         // Reconstruct sorted history
         const merged = Array.from(historyMap.values()).sort((a, b) => a.time - b.time);
         this.candleHistory.set(key, merged.slice(-2500));
+        this.bumpHistoryRevision(key);
 
         this.emit('reconciled', { symbol, interval, count: updatedCount });
     }
@@ -376,20 +430,23 @@ export class CandleAggregator extends EventEmitter {
         const merged = new Map(history.map((candle) => [candle.time, candle]));
         const nowSec = Math.floor(Date.now() / 1000);
         const bucket = getBucketTimestamp(nowSec * 1000, interval);
+        const liveTimes = this.liveBarTimes(key);
         for (const candle of brokerCandles) {
             if (!candle?.time || candle.open == null) continue;
-            if (this.isLiveOwnedBar(key, candle.time)) continue; // ticks own the forming bar
+            if (this.isLiveOwnedBar(key, candle.time, liveTimes)) continue; // ticks own the forming bar and closed live bars
             if (candle.time === bucket) continue; // the forming bar is never history
             merged.set(candle.time, { ...candle, status: candle.status || 'reconciled' });
         }
         history = Array.from(merged.values()).sort((a, b) => a.time - b.time).slice(-2500);
         this.candleHistory.set(key, history);
+        this.bumpHistoryRevision(key);
 
         // Started mid-candle with no ticks yet: seed the forming bar from the broker once,
         // so its open is the real open. After that only ticks change it.
         const current = brokerCandles.find((c) => c?.time === bucket && c.open != null);
         if (current && !this.activeCandles.has(key) && !this.isLiveOwnedBar(key, bucket)) {
-            this.activeCandles.set(key, { ...current, status: 'provisional', lastUpdated: Date.now() });
+            // Not marked live yet: it becomes live-built with its first tick.
+            this.activeCandles.set(key, { ...current, status: 'provisional', live: false, lastUpdated: Date.now() });
         }
     }
 

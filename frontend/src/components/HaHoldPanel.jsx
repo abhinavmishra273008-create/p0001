@@ -1,0 +1,1131 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { apiDelete, apiGet, apiPost } from '../lib/api';
+import { CandleChart } from './CandleChart';
+import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
+import { evaluateHaHoldFromOriginal } from '../lib/haHoldChartState';
+
+const NO_INDICATORS_OVERRIDE = {
+    enabled: {
+        sma: false,
+        ema: false,
+        bb: false,
+        vwap: false,
+        supertrend: false,
+        hma: false,
+        tema: false,
+        psar: false,
+        ichimoku: false,
+        volume: false,
+        rsi: false,
+        macd: false,
+        stoch: false,
+        atr: false,
+        obv: false,
+        stochRsi: false
+    }
+};
+
+const DEFAULT_RULE = {
+    id: 'ha-hold-default',
+    enabled: false,
+    lots: 1,
+    signalSource: 'CONTRACT',
+    chartType: 'heikin',
+    symboltoken: '',
+    exchange: 'NSE',
+    tradingsymbol: '',
+    timeframe: 'ONE_MINUTE',
+    maxEntriesPerDay: 0,
+    allowSameCandleReentry: false,
+    reentryDelaySec: 0,
+    entryFilters: [],
+    filterBar: 'auto',
+    strikeSelection: {
+        enabled: false,
+        underlying: 'NIFTY',
+        expiry: '',
+        optionType: 'BOTH',
+        mode: 'ATM_OFFSET',
+        moneyness: 'ATM',
+        targetDelta: 0.5,
+        strikePrice: 0
+    },
+    schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
+    entryTrigger: { mode: 'HA_GREEN_TICK', tickBufferPoints: 0 },
+    haHold: {
+        costBufferPts: 1.0,
+        armPts: 5.0,
+        preArmExit: 'HA_RED_TICK',
+        postCostExit: 'HA_RED_TICK',
+        postCostSLPts: 10.0,
+        holdDisplayMode: 'REAL_WITH_SHADING',
+        targetPts: 10,
+        universalProfit: 2000
+    }
+};
+
+const DEFAULT_STRATEGY_RISK = {
+    sl_enabled: false,
+    sl_points: 10,
+    ctc_enabled: false,
+    ctc_trigger_points: 10,
+    ctc_lock_points: 0,
+    pl_enabled: false,
+    pl_trigger_amount: 1000,
+    pl_lock_amount: 500
+};
+
+const FALLBACK_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
+const MONEYNESS_OPTIONS = ['ITM5', 'ITM4', 'ITM3', 'ITM2', 'ITM1', 'ATM', 'OTM1', 'OTM2', 'OTM3', 'OTM4', 'OTM5'];
+
+const PHASE_BADGE = {
+    PRE_ARM: { label: 'PHASE A · PRE_ARM', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' },
+    HOLD: { label: 'PHASE B · HOLD (ARMED)', cls: 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300' },
+    NORMAL: { label: 'PHASE C · NORMAL (POST-COST)', cls: 'border-rose-500/40 bg-rose-500/15 text-rose-300' }
+};
+
+const REASON_LABELS = {
+    HA_GREEN_TICK: 'HA Green Tick',
+    HA_GREEN_CLOSE: 'HA Green Close',
+    HA_PREARM_RED: 'Pre-Arm HA Red',
+    SL_HIT: 'Stop Loss',
+    HA_HOLD_COST_RED: 'Cost Hit (HA Red)',
+    HA_HOLD_RED_AFTER_COST: 'Post-Cost HA Red',
+    HA_POSTCOST_SL: 'Post-Cost Hard SL',
+    PROFIT_LOCK_EXIT: 'Profit Lock',
+    SQUARE_OFF_TIME: 'Square-Off',
+    UNIVERSAL_EXIT: 'Universal Exit',
+    MANUAL_RISK_EXIT: 'Exit All'
+};
+
+const sameSym = (a, b) => String(a || '').toUpperCase() === String(b || '').toUpperCase();
+const formatTime = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' });
+
+function makeRuleId(prefix = 'ha-hold') {
+    const clean = String(prefix || 'ha-hold').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'ha-hold';
+    return `${clean}-${Date.now().toString(36).slice(-4)}`;
+}
+
+function describeRule(item) {
+    if (item?.strikeSelection?.enabled) {
+        const s = item.strikeSelection;
+        const strikePart = s.mode === 'DELTA'
+            ? `Δ${s.targetDelta}`
+            : (s.mode === 'EXACT_STRIKE' && s.strikePrice ? `${s.strikePrice}` : s.moneyness);
+        const optLabel = s.optionType === 'BOTH' ? 'CE+PE' : s.optionType;
+        return `${s.underlying} ${optLabel} (${strikePart})`;
+    }
+    return item?.tradingsymbol || item?.id || 'Unconfigured HA Hold Rule';
+}
+
+function HaHoldLiveChart({
+    symbol,
+    token,
+    exchange,
+    feedState,
+    ticks,
+    subscribeChart,
+    unsubscribeChart,
+    addCandleListener
+}) {
+    const [candles, setCandles] = useState([]);
+    const [liveCandle, setLiveCandle] = useState(null);
+    const [notice, setNotice] = useState('');
+    const [originalChartType, setOriginalChartType] = useState('candle');
+    const prevSymbolRef = useRef(null);
+    const symbolTick = symbol ? ticks?.[symbol] ?? null : null;
+
+    useEffect(() => {
+        if (!symbol || !subscribeChart || !addCandleListener) {
+            prevSymbolRef.current = null;
+            setCandles([]);
+            setLiveCandle(null);
+            setNotice('');
+            return undefined;
+        }
+        const same = sameSym(prevSymbolRef.current, symbol);
+        prevSymbolRef.current = symbol;
+        subscribeChart(symbol, 'ONE_MINUTE', { exchange: exchange || undefined, symboltoken: token || undefined });
+        if (!same) {
+            setCandles([]);
+            setLiveCandle(null);
+            setNotice(`Loading 1m Heikin-Ashi candles for ${symbol}…`);
+        }
+
+        let alive = true;
+        const removeListener = addCandleListener((event) => {
+            if (!sameSym(event.symbol, symbol) || event.interval !== 'ONE_MINUTE') return;
+            if (event.type === 'candle:update' || event.type === 'candle:final' || event.type === 'chart:update') {
+                setNotice('');
+                if (event.type === 'candle:final') {
+                    setCandles((prev) => mergeLiveCandle(prev, event.candle, 60));
+                }
+                if (event.candle) setLiveCandle(event.candle);
+            } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
+                if (!alive) return;
+                if (Array.isArray(event.candles) && event.candles.length > 0) {
+                    setCandles(sanitizeCandles(event.candles));
+                    setLiveCandle(null);
+                    setNotice('');
+                } else {
+                    setNotice(event.message || '');
+                }
+            }
+        });
+        return () => {
+            alive = false;
+            unsubscribeChart?.(symbol, 'ONE_MINUTE');
+            removeListener();
+        };
+    }, [symbol, token, exchange, subscribeChart, unsubscribeChart, addCandleListener]);
+
+    useEffect(() => {
+        if (!symbol) return;
+        const raw = symbolTick?.tick || symbolTick;
+        const ltp = Number(raw?.ltp || 0);
+        if (!(ltp > 0) || symbolTick?.stale) return;
+        const bucket = bucketTime(raw.exchangeTimestamp || Date.now(), 'ONE_MINUTE');
+        setLiveCandle((prev) => {
+            if (prev && bucket > prev.time) {
+                const closed = prev;
+                queueMicrotask(() => setCandles((rows) => mergeLiveCandle(rows, closed, INTERVAL_SECONDS.ONE_MINUTE)));
+            }
+            return applyTickToBar(prev, ltp, bucket);
+        });
+    }, [symbolTick, symbol]);
+
+    // Evaluate trade & price action strictly from the Original Chart bars
+    const originalBars = useMemo(
+        () => mergeLiveCandle(candles, liveCandle, INTERVAL_SECONDS.ONE_MINUTE),
+        [candles, liveCandle]
+    );
+
+    const haHoldEval = useMemo(
+        () => evaluateHaHoldFromOriginal(originalBars),
+        [originalBars]
+    );
+
+    const priceLines = useMemo(() => {
+        if (haHoldEval.state === 'GREEN' && Number(haHoldEval.entryLevel) > 0) {
+            return [{
+                price: Number(haHoldEval.entryLevel),
+                color: '#10b981',
+                lineWidth: 2,
+                lineStyle: 'dashed',
+                title: `Entry Level ₹${Number(haHoldEval.entryLevel).toFixed(2)}`
+            }];
+        }
+        return [];
+    }, [haHoldEval.state, haHoldEval.entryLevel]);
+
+    const ltp = Number(symbolTick?.tick?.ltp ?? symbolTick?.ltp ?? liveCandle?.close ?? 0);
+
+    if (!symbol) {
+        return (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-6 text-center text-xs text-slate-400">
+                Select a symbol or option strike below to view the HA Hold &amp; Original charts.
+            </div>
+        );
+    }
+
+    return (
+        <div className="space-y-2 rounded-lg border border-cyan-500/25 bg-slate-950/60 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-bold text-cyan-300">Algo 2 · HA Hold</span>
+                    <strong className="text-slate-100">{symbol}</strong>
+                    {haHoldEval.state === 'GREEN' ? (
+                        <span className="rounded-full border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                            GREEN · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                        </span>
+                    ) : haHoldEval.state === 'RED' ? (
+                        <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-300">
+                            RED · Entry Touched
+                        </span>
+                    ) : (
+                        <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
+                            WAITING FOR GREEN TRADE
+                        </span>
+                    )}
+                    {ltp > 0 && <span className="text-[11px] font-mono text-slate-300">LTP ₹{ltp.toFixed(2)}</span>}
+                </div>
+            </div>
+
+            <div className="grid gap-3 xl:grid-cols-2">
+                {/* Chart 1: HA Hold Chart (Colored strictly from Original Chart trade & entry level) */}
+                <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-slate-950/70 p-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
+                        <span className="font-bold text-cyan-300">
+                            1. HA Hold Chart <span className="font-normal text-slate-400">(1m Heikin-Ashi · Original Signal Applied)</span>
+                        </span>
+                    </div>
+                    <CandleChart
+                        candles={candles}
+                        liveCandle={liveCandle}
+                        interval="ONE_MINUTE"
+                        feedState={feedState}
+                        symbol={symbol}
+                        notice={notice}
+                        priceLines={priceLines}
+                        chartTypeOverride="heikin"
+                        indicatorOverride={NO_INDICATORS_OVERRIDE}
+                        barColorOverrides={haHoldEval.colorByTime}
+                    />
+                </div>
+
+                {/* Chart 2: Original Chart (Unmodified — untouched) */}
+                <div className="space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/70 p-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
+                        <span className="font-bold text-slate-200">
+                            2. Original Chart <span className="font-normal text-slate-400">(Unmodified)</span>
+                        </span>
+                        <div className="flex items-center gap-1 text-[10px]">
+                            <button
+                                type="button"
+                                onClick={() => setOriginalChartType('candle')}
+                                className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'candle' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                            >
+                                Candles
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setOriginalChartType('heikin')}
+                                className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'heikin' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                            >
+                                Raw HA
+                            </button>
+                        </div>
+                    </div>
+                    <CandleChart
+                        candles={candles}
+                        liveCandle={liveCandle}
+                        interval="ONE_MINUTE"
+                        feedState={feedState}
+                        symbol={symbol}
+                        notice={notice}
+                        chartTypeOverride={originalChartType}
+                    />
+                </div>
+            </div>
+        </div>
+    );
+}
+
+export function HaHoldPanel({
+    selectedSymbol = '',
+    feedState = null,
+    ticks = {},
+    subscribeChart,
+    unsubscribeChart,
+    addCandleListener
+}) {
+    const [status, setStatus] = useState({
+        strategyId: 'haHold',
+        enabled: false,
+        masterEnabled: false,
+        activeRuleCount: 0,
+        stopAll: false,
+        ruleStates: {},
+        legContracts: {},
+        spotInstruments: {},
+        entriesToday: {},
+        tradeLog: [],
+        holdRanges: [],
+        activeEntries: {},
+        settings: { allowSameContractAcrossStrategies: false, risk: DEFAULT_STRATEGY_RISK },
+        rules: [],
+        risk: null
+    });
+    const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
+    const [strategySettings, setStrategySettings] = useState({
+        allowSameContractAcrossStrategies: false,
+        risk: { ...DEFAULT_STRATEGY_RISK }
+    });
+    const [underlyings, setUnderlyings] = useState(FALLBACK_UNDERLYINGS);
+    const [expiries, setExpiries] = useState([]);
+    const [suggestions, setSuggestions] = useState([]);
+    const [resolvedContracts, setResolvedContracts] = useState(null);
+    const [resolvedStrike, setResolvedStrike] = useState(null);
+    const [chainData, setChainData] = useState(null);
+    const [chainLoading, setChainLoading] = useState(false);
+    const [showOptionChain, setShowOptionChain] = useState(true);
+    const [selectedChartLeg, setSelectedChartLeg] = useState('CE');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [savedMsg, setSavedMsg] = useState('');
+    const dirtyRef = useRef(false);
+    const settingsDirtyRef = useRef(false);
+    const initializedRef = useRef(false);
+
+    const applyStoredRule = (stored) => {
+        if (!stored) return;
+        setRule({
+            ...DEFAULT_RULE,
+            ...stored,
+            chartType: 'heikin',
+            timeframe: 'ONE_MINUTE',
+            strikeSelection: { ...DEFAULT_RULE.strikeSelection, ...(stored.strikeSelection || {}) },
+            schedule: { ...DEFAULT_RULE.schedule, ...(stored.schedule || {}) },
+            entryTrigger: { ...DEFAULT_RULE.entryTrigger, ...(stored.entryTrigger || {}) },
+            haHold: { ...DEFAULT_RULE.haHold, ...(stored.haHold || {}) }
+        });
+    };
+
+    const refresh = async (forceSyncRuleId = null) => {
+        try {
+            const next = await apiGet('/api/ha-hold/status');
+            setStatus(next);
+            if (!settingsDirtyRef.current && next?.settings) {
+                setStrategySettings({
+                    allowSameContractAcrossStrategies: Boolean(next.settings.allowSameContractAcrossStrategies),
+                    risk: { ...DEFAULT_STRATEGY_RISK, ...(next.settings.risk || {}) }
+                });
+            }
+            const list = Array.isArray(next.rules) ? next.rules : [];
+            if (forceSyncRuleId) {
+                const match = list.find((r) => r.id === forceSyncRuleId);
+                if (match) {
+                    applyStoredRule(match);
+                    initializedRef.current = true;
+                    dirtyRef.current = false;
+                }
+            } else if (!initializedRef.current && !dirtyRef.current && list.length > 0) {
+                applyStoredRule(list.find((r) => r.enabled) || list[0]);
+                initializedRef.current = true;
+            }
+        } catch {
+            // keep last known status
+        }
+    };
+
+    useEffect(() => {
+        void apiGet('/api/options/underlyings')
+            .then((res) => { if (res?.ok && Array.isArray(res.data) && res.data.length) setUnderlyings(res.data); })
+            .catch(() => {});
+        void refresh();
+        const timer = setInterval(() => void refresh(null), 3000);
+        return () => clearInterval(timer);
+    }, []);
+
+    useEffect(() => {
+        if (!addCandleListener) return undefined;
+        return addCandleListener((event) => {
+            if (event?.type !== 'haHold:status') return;
+            setStatus((prev) => ({ ...prev, ...event }));
+        });
+    }, [addCandleListener]);
+
+    useEffect(() => {
+        const target = rule.strikeSelection?.underlying;
+        if (!rule.strikeSelection?.enabled || !target) {
+            setExpiries([]);
+            return undefined;
+        }
+        let active = true;
+        void apiGet(`/api/options/expiries?underlying=${encodeURIComponent(target)}`)
+            .then((res) => { if (active) setExpiries(Array.isArray(res?.data) ? res.data : []); })
+            .catch(() => { if (active) setExpiries([]); });
+        return () => { active = false; };
+    }, [rule.strikeSelection?.enabled, rule.strikeSelection?.underlying]);
+
+    useEffect(() => {
+        if (!rule.strikeSelection?.enabled) {
+            setResolvedContracts(null);
+            setResolvedStrike(null);
+            return undefined;
+        }
+        const timer = setTimeout(async () => {
+            try {
+                const s = rule.strikeSelection;
+                const res = await apiPost('/api/algo/resolve-strike', {
+                    underlying: s.underlying,
+                    expiry: s.expiry || undefined,
+                    optionType: s.optionType,
+                    mode: s.mode,
+                    moneyness: s.moneyness,
+                    targetDelta: Number(s.targetDelta || 0.5),
+                    strikePrice: Number(s.strikePrice || 0)
+                });
+                setResolvedStrike(res?.contract || null);
+                setResolvedContracts(res?.contracts || null);
+            } catch {
+                // ignore preview error
+            }
+        }, 250);
+        return () => clearTimeout(timer);
+    }, [
+        rule.strikeSelection?.enabled,
+        rule.strikeSelection?.underlying,
+        rule.strikeSelection?.expiry,
+        rule.strikeSelection?.optionType,
+        rule.strikeSelection?.mode,
+        rule.strikeSelection?.moneyness,
+        rule.strikeSelection?.targetDelta,
+        rule.strikeSelection?.strikePrice
+    ]);
+
+    const effectiveChainExpiry = rule.strikeSelection?.expiry || expiries[0] || '';
+    useEffect(() => {
+        const underlying = rule.strikeSelection?.underlying;
+        if (!rule.strikeSelection?.enabled || !underlying || !effectiveChainExpiry) {
+            setChainData(null);
+            setChainLoading(false);
+            return undefined;
+        }
+        let active = true;
+        const loadChain = async (silent = false) => {
+            try {
+                if (!silent) setChainLoading(true);
+                const res = await apiGet(`/api/options/chain?underlying=${encodeURIComponent(underlying)}&expiry=${encodeURIComponent(effectiveChainExpiry)}`);
+                if (active && res?.ok) setChainData(res);
+            } catch {
+                // keep last chain snapshot
+            } finally {
+                if (active && !silent) setChainLoading(false);
+            }
+        };
+        void loadChain(false);
+        const timer = setInterval(() => void loadChain(true), 15000);
+        return () => {
+            active = false;
+            clearInterval(timer);
+        };
+    }, [rule.strikeSelection?.enabled, rule.strikeSelection?.underlying, effectiveChainExpiry]);
+
+    const liveChainRows = useMemo(() => {
+        if (!Array.isArray(chainData?.strikes)) return [];
+        return chainData.strikes.map((row) => {
+            const mergeSide = (contract) => {
+                if (!contract) return null;
+                const pkt = ticks?.[contract.symbol];
+                const raw = pkt?.tick || pkt;
+                const liveLtp = Number(raw?.ltp || 0);
+                return {
+                    ...contract,
+                    ltp: liveLtp > 0 && !pkt?.stale ? liveLtp : Number(contract.ltp || 0),
+                    oi: Number(raw?.openInterest || contract.oi || 0)
+                };
+            };
+            return {
+                ...row,
+                call: mergeSide(row.call),
+                put: mergeSide(row.put)
+            };
+        });
+    }, [chainData, ticks]);
+
+    useEffect(() => {
+        if (rule.strikeSelection?.enabled) {
+            setSuggestions([]);
+            return undefined;
+        }
+        const q = rule.tradingsymbol.trim();
+        if (!dirtyRef.current || q.length < 2) {
+            setSuggestions([]);
+            return undefined;
+        }
+        const timer = setTimeout(async () => {
+            try {
+                const res = await apiGet(`/api/instruments/search?q=${encodeURIComponent(q)}`);
+                setSuggestions(Array.isArray(res?.data) ? res.data.slice(0, 8) : []);
+            } catch {
+                setSuggestions([]);
+            }
+        }, 250);
+        return () => clearTimeout(timer);
+    }, [rule.tradingsymbol, rule.strikeSelection?.enabled]);
+
+    const updateRule = (updater) => {
+        dirtyRef.current = true;
+        setSavedMsg('');
+        setRule(updater);
+    };
+
+    const updateHaHold = (patch) => {
+        updateRule((curr) => ({ ...curr, haHold: { ...DEFAULT_RULE.haHold, ...(curr.haHold || {}), ...patch } }));
+    };
+
+    const updateStrike = (patch) => {
+        updateRule((curr) => ({ ...curr, strikeSelection: { ...DEFAULT_RULE.strikeSelection, ...(curr.strikeSelection || {}), ...patch } }));
+    };
+
+    const saveStrategySettings = async (silent = false) => {
+        setBusy(true);
+        if (!silent) { setError(''); setSavedMsg(''); }
+        try {
+            await apiPost('/api/ha-hold/settings', strategySettings);
+            settingsDirtyRef.current = false;
+            if (!silent) {
+                setSavedMsg('HA Hold strategy settings & risk limits saved.');
+                await refresh(null);
+            }
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to save HA Hold settings');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const saveRule = async (overrideEnabled = null) => {
+        setBusy(true);
+        setError('');
+        setSavedMsg('');
+        try {
+            if (settingsDirtyRef.current) await saveStrategySettings(true);
+            const armPts = Number(rule.haHold?.armPts || 0);
+            const costBufferPts = Number(rule.haHold?.costBufferPts || 0);
+            if (!(armPts > costBufferPts)) {
+                throw new Error(`armPts (${armPts}) must be greater than costBufferPts (${costBufferPts}).`);
+            }
+            const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean(rule.enabled);
+            const res = await apiPost('/api/ha-hold/rules', { ...rule, enabled: shouldEnable, chartType: 'heikin' });
+            if (res?.rule) applyStoredRule(res.rule);
+            dirtyRef.current = false;
+            initializedRef.current = true;
+            setSavedMsg(`HA Hold rule saved (${describeRule(res?.rule || rule)})`);
+            await refresh(res?.rule?.id || rule.id);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to save HA Hold rule');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const toggleMaster = async () => {
+        const nextEnabled = !(status.masterEnabled ?? status.enabled);
+        setBusy(true);
+        setError('');
+        setSavedMsg('');
+        try {
+            if (settingsDirtyRef.current) await saveStrategySettings(true);
+            if (nextEnabled && ((status.rules || []).length === 0 || dirtyRef.current)) {
+                await apiPost('/api/ha-hold/rules', { ...rule, enabled: true, chartType: 'heikin' });
+                dirtyRef.current = false;
+            }
+            await apiPost('/api/ha-hold/master', { enabled: nextEnabled });
+            setSavedMsg(nextEnabled ? 'Algo 2 (HA Hold) ON' : 'Algo 2 (HA Hold) OFF');
+            await refresh(rule.id);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to toggle HA Hold');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const deleteRule = async (id) => {
+        setBusy(true);
+        setError('');
+        try {
+            await apiDelete(`/api/ha-hold/rules/${encodeURIComponent(id)}`);
+            if (rule.id === id) {
+                dirtyRef.current = false;
+                setRule({ ...DEFAULT_RULE, id: makeRuleId(), tradingsymbol: selectedSymbol });
+            }
+            await refresh(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to delete HA Hold rule');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    // Resolve active chart instrument for HA Hold chart
+    const chartTarget = useMemo(() => {
+        const entries = status.activeEntries || {};
+        if (rule.strikeSelection?.enabled) {
+            const legs = status.legContracts?.[rule.id] || {};
+            const isBoth = rule.strikeSelection.optionType === 'BOTH';
+            const optType = isBoth ? (selectedChartLeg === 'PE' ? 'PE' : 'CE') : rule.strikeSelection.optionType;
+            const legKey = isBoth ? `${rule.id}:${optType}` : rule.id;
+            const entry = entries[legKey] || null;
+            const contract = resolvedContracts?.[optType] || (optType === resolvedStrike?.optionType ? resolvedStrike : null) || legs[optType] || null;
+            return {
+                symbol: entry?.symbol || contract?.symbol || '',
+                token: String(entry?.token || contract?.token || ''),
+                exchange: entry?.exchange || contract?.exchange || 'NFO',
+                entry
+            };
+        }
+        const entry = entries[rule.id] || null;
+        return {
+            symbol: entry?.symbol || rule.tradingsymbol || '',
+            token: String(entry?.token || rule.symboltoken || ''),
+            exchange: entry?.exchange || rule.exchange || 'NSE',
+            entry
+        };
+    }, [rule, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike, selectedChartLeg]);
+
+    const masterOn = Boolean(status.masterEnabled ?? status.enabled);
+    const savedRules = Array.isArray(status.rules) ? status.rules : [];
+
+    return (
+        <section className="panel space-y-4">
+            {/* Header */}
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
+                <div>
+                    <h2 className="text-sm font-bold text-slate-100">Algo 2 – HA Hold</h2>
+                    <p className="text-[11px] text-slate-400">
+                        Evaluates trade &amp; price action from the Original Chart and colors the HA Hold Chart Green until price touches the initial trade entry level, then Red until a new Green trade triggers.
+                    </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={() => {
+                            dirtyRef.current = true;
+                            setRule({ ...DEFAULT_RULE, id: makeRuleId(), tradingsymbol: '' });
+                        }}
+                        className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-2 text-xs font-bold text-cyan-300"
+                    >
+                        + New HA Hold Rule
+                    </button>
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={toggleMaster}
+                        className={`rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 ${masterOn ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                    >
+                        {masterOn ? `HA Hold ON · ${Number(status.activeRuleCount || 0)} running` : 'HA Hold OFF'}
+                    </button>
+                </div>
+            </div>
+
+            {status.risk?.halted && (
+                <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+                    Global Risk Halt Active ({status.risk.haltReason}) — BOTH Algo 1 and Algo 2 (HA Hold) are halted until unlocked.
+                </div>
+            )}
+            {error && <p className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">{error}</p>}
+            {savedMsg && <p className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-300">{savedMsg}</p>}
+
+            {/* Saved HA Hold Rules */}
+            {savedRules.length > 0 && (
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {savedRules.map((item) => {
+                        const isDual = Boolean(item.strikeSelection?.enabled && item.strikeSelection.optionType === 'BOTH');
+                        const ceEntry = status.activeEntries?.[`${item.id}:CE`];
+                        const peEntry = status.activeEntries?.[`${item.id}:PE`];
+                        const singleEntry = status.activeEntries?.[item.id];
+                        return (
+                            <div
+                                key={item.id}
+                                className={`flex items-center justify-between gap-2 rounded-lg border p-2.5 text-xs ${
+                                    item.id === rule.id ? 'border-cyan-500/60 bg-cyan-950/25' : 'border-slate-800 bg-slate-900/60'
+                                }`}
+                            >
+                                <button
+                                    type="button"
+                                    onClick={() => { dirtyRef.current = false; applyStoredRule(item); }}
+                                    className="min-w-0 flex-1 text-left"
+                                >
+                                    <div className="truncate font-bold text-slate-100">{describeRule(item)}</div>
+                                    <div className="mt-0.5 truncate text-[10px] text-slate-400">
+                                        1m HA Hold · Lots: {item.lots || 1}
+                                    </div>
+                                </button>
+                                <div className="flex items-center gap-1">
+                                    <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={async () => {
+                                            await apiPost('/api/ha-hold/rules', { ...item, enabled: !item.enabled, chartType: 'heikin' });
+                                            await refresh(null);
+                                        }}
+                                        className={`rounded px-2 py-1 text-[10px] font-bold ${item.enabled ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-400'}`}
+                                    >
+                                        {item.enabled ? 'ON' : 'OFF'}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void deleteRule(item.id)}
+                                        className="rounded bg-slate-800 hover:bg-rose-950 px-1.5 py-1 text-[10px] text-rose-300"
+                                    >
+                                        ✕
+                                    </button>
+                                </div>
+                            </div>
+                        );
+                    })}
+                </div>
+            )}
+
+            {/* Chart leg switcher for BOTH mode */}
+            {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' && (
+                <div className="flex items-center gap-2 text-xs">
+                    <span className="text-slate-400">Chart Leg:</span>
+                    {['CE', 'PE'].map((leg) => (
+                        <button
+                            key={leg}
+                            type="button"
+                            onClick={() => setSelectedChartLeg(leg)}
+                            className={`rounded px-2.5 py-1 font-bold ${selectedChartLeg === leg ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                        >
+                            {leg === 'CE' ? 'CALL (CE)' : 'PUT (PE)'}
+                        </button>
+                    ))}
+                </div>
+            )}
+
+            {/* Live HA Hold Chart + Original Chart */}
+            <HaHoldLiveChart
+                symbol={chartTarget.symbol}
+                token={chartTarget.token}
+                exchange={chartTarget.exchange}
+                feedState={feedState}
+                ticks={ticks}
+                subscribeChart={subscribeChart}
+                unsubscribeChart={unsubscribeChart}
+                addCandleListener={addCandleListener}
+            />
+
+            {/* Instrument / Strike Selection */}
+            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-slate-200">Instrument &amp; Strike — {describeRule(rule)}</span>
+                    <div className="flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
+                        <button
+                            type="button"
+                            onClick={() => updateStrike({ enabled: false })}
+                            className={`rounded-md px-2.5 py-1 font-semibold ${!rule.strikeSelection?.enabled ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
+                        >
+                            Direct Symbol
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => updateStrike({ enabled: true })}
+                            className={`rounded-md px-2.5 py-1 font-semibold ${rule.strikeSelection?.enabled ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
+                        >
+                            Option Strike (CE / PE / BOTH)
+                        </button>
+                    </div>
+                </div>
+
+                {rule.strikeSelection?.enabled ? (
+                    <>
+                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+                        <label className="block text-[11px] text-slate-400">Underlying
+                            <select
+                                value={rule.strikeSelection.underlying}
+                                onChange={(e) => updateStrike({ underlying: e.target.value, expiry: '' })}
+                                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                            >
+                                {underlyings.map((u) => <option key={u} value={u}>{u}</option>)}
+                            </select>
+                        </label>
+                        <label className="block text-[11px] text-slate-400">Expiry
+                            <select
+                                value={rule.strikeSelection.expiry || ''}
+                                onChange={(e) => updateStrike({ expiry: e.target.value })}
+                                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                            >
+                                <option value="">Nearest Active</option>
+                                {expiries.map((exp) => <option key={exp} value={exp}>{exp}</option>)}
+                            </select>
+                        </label>
+                        <label className="block text-[11px] text-slate-400">Option Type
+                            <select
+                                value={rule.strikeSelection.optionType}
+                                onChange={(e) => updateStrike({ optionType: e.target.value })}
+                                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                            >
+                                <option value="BOTH">BOTH (CE + PE)</option>
+                                <option value="CE">CE (Call)</option>
+                                <option value="PE">PE (Put)</option>
+                            </select>
+                        </label>
+                        <label className="block text-[11px] text-slate-400">Strike Mode
+                            <select
+                                value={rule.strikeSelection.mode}
+                                onChange={(e) => updateStrike({ mode: e.target.value })}
+                                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                            >
+                                <option value="ATM_OFFSET">ATM / ITM / OTM</option>
+                                <option value="DELTA">By Delta</option>
+                                <option value="EXACT_STRIKE">Exact Strike</option>
+                            </select>
+                        </label>
+                        {rule.strikeSelection.mode === 'ATM_OFFSET' && (
+                            <label className="block text-[11px] text-slate-400">Step
+                                <select
+                                    value={rule.strikeSelection.moneyness}
+                                    onChange={(e) => updateStrike({ moneyness: e.target.value })}
+                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                                >
+                                    {MONEYNESS_OPTIONS.map((m) => <option key={m} value={m}>{m}</option>)}
+                                </select>
+                            </label>
+                        )}
+                        {rule.strikeSelection.mode === 'DELTA' && (
+                            <label className="block text-[11px] text-slate-400">Target Delta
+                                <input
+                                    type="number" min="0.05" max="0.95" step="0.05"
+                                    value={rule.strikeSelection.targetDelta}
+                                    onChange={(e) => updateStrike({ targetDelta: Math.min(0.95, Math.max(0.05, Number(e.target.value) || 0.5)) })}
+                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                                />
+                            </label>
+                        )}
+                        {rule.strikeSelection.mode === 'EXACT_STRIKE' && (
+                            <label className="block text-[11px] text-slate-400">Strike Price
+                                <input
+                                    type="number" min="1" step="any"
+                                    value={rule.strikeSelection.strikePrice || ''}
+                                    onChange={(e) => updateStrike({ strikePrice: Math.max(0, Number(e.target.value) || 0) })}
+                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                                />
+                            </label>
+                        )}
+                    </div>
+
+                    {/* Side-by-side Option Chain (CALL + PUT together by Strike Price) */}
+                    <div className="mt-3 space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-bold text-cyan-300">
+                                    Option Chain · {rule.strikeSelection.underlying} ({effectiveChainExpiry || '—'})
+                                </span>
+                                {Number(chainData?.spotPrice) > 0 && (
+                                    <span className="font-mono text-slate-300">
+                                        Spot: <strong className="text-slate-100">₹{Number(chainData.spotPrice).toFixed(2)}</strong>
+                                    </span>
+                                )}
+                                {Number(chainData?.atmStrike) > 0 && (
+                                    <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                                        ATM {chainData.atmStrike}
+                                    </span>
+                                )}
+                                {(resolvedContracts?.CE?.symbol || resolvedStrike?.symbol) && (
+                                    <span className="font-mono text-[10px] text-emerald-300">
+                                        CE: {resolvedContracts?.CE?.symbol || (resolvedStrike?.optionType === 'CE' ? resolvedStrike.symbol : '—')}
+                                    </span>
+                                )}
+                                {(resolvedContracts?.PE?.symbol || resolvedStrike?.symbol) && (
+                                    <span className="font-mono text-[10px] text-rose-300">
+                                        PE: {resolvedContracts?.PE?.symbol || (resolvedStrike?.optionType === 'PE' ? resolvedStrike.symbol : '—')}
+                                    </span>
+                                )}
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowOptionChain((v) => !v)}
+                                className="rounded bg-slate-800 hover:bg-slate-700 px-2 py-0.5 text-[10px] font-semibold text-slate-300"
+                            >
+                                {showOptionChain ? 'Hide Chain' : 'Show Chain'}
+                            </button>
+                        </div>
+
+                        {showOptionChain && (
+                            chainLoading && liveChainRows.length === 0 ? (
+                                <p className="py-4 text-center text-[11px] text-slate-400">Loading option chain…</p>
+                            ) : liveChainRows.length === 0 ? (
+                                <p className="py-3 text-center text-[11px] text-slate-500">No option chain strikes available for {rule.strikeSelection.underlying}.</p>
+                            ) : (
+                                <div className="max-h-72 overflow-y-auto rounded border border-slate-800/80">
+                                    <table className="w-full text-[11px] border-collapse">
+                                        <thead className="sticky top-0 z-10 bg-slate-900 text-[10px] uppercase tracking-wide">
+                                            <tr className="border-b border-slate-800">
+                                                <th colSpan={4} className="py-1.5 text-center text-emerald-400 bg-emerald-950/20">CALL (CE)</th>
+                                                <th className="py-1.5 text-center text-amber-300 bg-slate-900">STRIKE</th>
+                                                <th colSpan={4} className="py-1.5 text-center text-rose-400 bg-rose-950/20">PUT (PE)</th>
+                                            </tr>
+                                            <tr className="border-b border-slate-800 text-slate-400">
+                                                <th className="py-1 px-2 text-right">OI</th>
+                                                <th className="py-1 px-2 text-right">Delta</th>
+                                                <th className="py-1 px-2 text-right">CE LTP</th>
+                                                <th className="py-1 px-1.5 text-center">Pick</th>
+                                                <th className="py-1 px-2 text-center">Strike · Both</th>
+                                                <th className="py-1 px-1.5 text-center">Pick</th>
+                                                <th className="py-1 px-2 text-left">PE LTP</th>
+                                                <th className="py-1 px-2 text-left">Delta</th>
+                                                <th className="py-1 px-2 text-left">OI</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {liveChainRows.map((row) => {
+                                                const ceSelected = Boolean(
+                                                    (resolvedContracts?.CE?.symbol && row.call?.symbol === resolvedContracts.CE.symbol)
+                                                    || (resolvedStrike?.symbol && row.call?.symbol === resolvedStrike.symbol)
+                                                );
+                                                const peSelected = Boolean(
+                                                    (resolvedContracts?.PE?.symbol && row.put?.symbol === resolvedContracts.PE.symbol)
+                                                    || (resolvedStrike?.symbol && row.put?.symbol === resolvedStrike.symbol)
+                                                );
+                                                const isAtm = Boolean(row.isAtm || (chainData?.atmStrike && row.strikePrice === chainData.atmStrike));
+                                                return (
+                                                    <tr
+                                                        key={row.strikePrice}
+                                                        className={`border-b border-slate-800/60 hover:bg-slate-900/80 ${isAtm ? 'bg-amber-500/10' : ''}`}
+                                                    >
+                                                        {/* CALL SIDE */}
+                                                        <td className={`py-1 px-2 text-right font-mono text-slate-400 ${ceSelected ? 'bg-emerald-500/15' : ''}`}>
+                                                            {row.call?.oi ? Number(row.call.oi).toLocaleString('en-IN') : '—'}
+                                                        </td>
+                                                        <td className={`py-1 px-2 text-right font-mono text-slate-400 ${ceSelected ? 'bg-emerald-500/15' : ''}`}>
+                                                            {row.call?.delta != null ? Number(row.call.delta).toFixed(2) : '—'}
+                                                        </td>
+                                                        <td className={`py-1 px-2 text-right font-mono font-semibold text-emerald-300 ${ceSelected ? 'bg-emerald-500/15' : ''}`}>
+                                                            {row.call?.ltp > 0 ? `₹${Number(row.call.ltp).toFixed(2)}` : '—'}
+                                                        </td>
+                                                        <td className={`py-1 px-1.5 text-center ${ceSelected ? 'bg-emerald-500/15' : ''}`}>
+                                                            {row.call && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => {
+                                                                        updateStrike({ mode: 'EXACT_STRIKE', strikePrice: row.strikePrice, optionType: 'CE' });
+                                                                        setSelectedChartLeg('CE');
+                                                                    }}
+                                                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${ceSelected ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-emerald-300 hover:bg-emerald-500/30'}`}
+                                                                    title={`Select ${row.call.symbol} (CE)`}
+                                                                >
+                                                                    CE
+                                                                </button>
+                                                            )}
+                                                        </td>
+
+                                                        {/* STRIKE (CENTER) */}
+                                                        <td className="py-1 px-2 text-center bg-slate-900/70">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => updateStrike({ mode: 'EXACT_STRIKE', strikePrice: row.strikePrice, optionType: 'BOTH' })}
+                                                                className={`rounded px-2 py-0.5 font-mono font-bold ${
+                                                                    ceSelected && peSelected
+                                                                        ? 'bg-cyan-500 text-slate-950'
+                                                                        : isAtm
+                                                                            ? 'border border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-cyan-500/20'
+                                                                            : 'text-slate-100 hover:bg-slate-800'
+                                                                }`}
+                                                                title={`Select BOTH CE + PE at strike ${row.strikePrice}`}
+                                                            >
+                                                                {row.strikePrice}{isAtm ? ' · ATM' : ''}
+                                                            </button>
+                                                        </td>
+
+                                                        {/* PUT SIDE */}
+                                                        <td className={`py-1 px-1.5 text-center ${peSelected ? 'bg-rose-500/15' : ''}`}>
+                                                            {row.put && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => {
+                                                                        updateStrike({ mode: 'EXACT_STRIKE', strikePrice: row.strikePrice, optionType: 'PE' });
+                                                                        setSelectedChartLeg('PE');
+                                                                    }}
+                                                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${peSelected ? 'bg-rose-500 text-slate-950' : 'bg-slate-800 text-rose-300 hover:bg-rose-500/30'}`}
+                                                                    title={`Select ${row.put.symbol} (PE)`}
+                                                                >
+                                                                    PE
+                                                                </button>
+                                                            )}
+                                                        </td>
+                                                        <td className={`py-1 px-2 text-left font-mono font-semibold text-rose-300 ${peSelected ? 'bg-rose-500/15' : ''}`}>
+                                                            {row.put?.ltp > 0 ? `₹${Number(row.put.ltp).toFixed(2)}` : '—'}
+                                                        </td>
+                                                        <td className={`py-1 px-2 text-left font-mono text-slate-400 ${peSelected ? 'bg-rose-500/15' : ''}`}>
+                                                            {row.put?.delta != null ? Number(row.put.delta).toFixed(2) : '—'}
+                                                        </td>
+                                                        <td className={`py-1 px-2 text-left font-mono text-slate-400 ${peSelected ? 'bg-rose-500/15' : ''}`}>
+                                                            {row.put?.oi ? Number(row.put.oi).toLocaleString('en-IN') : '—'}
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            )
+                        )}
+                    </div>
+                    </>
+                ) : (
+                    <div className="relative">
+                        <input
+                            value={rule.tradingsymbol}
+                            onChange={(e) => updateRule((c) => ({ ...c, tradingsymbol: e.target.value.toUpperCase(), symboltoken: '' }))}
+                            placeholder="Search symbol e.g. SBIN-EQ, RELIANCE-EQ..."
+                            className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
+                        />
+                        {suggestions.length > 0 && (
+                            <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-44 overflow-y-auto rounded border border-slate-700 bg-slate-900">
+                                {suggestions.map((item, idx) => (
+                                    <button
+                                        key={`${item.exchange}-${item.token}-${idx}`}
+                                        type="button"
+                                        onClick={() => {
+                                            updateRule((c) => ({ ...c, tradingsymbol: item.symbol, symboltoken: item.token || '', exchange: item.exchange || c.exchange }));
+                                            setSuggestions([]);
+                                        }}
+                                        className="flex w-full justify-between px-2.5 py-1.5 text-left text-[11px] text-slate-200 hover:bg-slate-800"
+                                    >
+                                        <strong>{item.symbol}</strong>
+                                        <span className="text-cyan-400">{item.exchange}</span>
+                                    </button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                )}
+            </div>
+
+            {/* Simple Lots, Profit Target & Universal Profit */}
+            <div className="flex flex-wrap items-end justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3 text-xs">
+                <div className="flex flex-wrap items-end gap-3">
+                    <label className="block text-[11px] text-slate-400">Start Time (IST)
+                        <input
+                            type="time"
+                            value={rule.schedule.startTime}
+                            onChange={(e) => updateRule((c) => ({ ...c, schedule: { ...c.schedule, startTime: e.target.value } }))}
+                            className="mt-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                        />
+                    </label>
+                    <label className="block text-[11px] text-slate-400">Lots
+                        <input
+                            type="number"
+                            min="1"
+                            value={rule.lots}
+                            onChange={(e) => updateRule((c) => ({ ...c, lots: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
+                            className="mt-1 w-20 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                        />
+                    </label>
+                    <label className="block text-[11px] text-slate-400">Profit Target (pts)
+                        <input
+                            type="number"
+                            min="0"
+                            step="0.5"
+                            value={rule.haHold?.targetPts ?? 10}
+                            onChange={(e) => updateHaHold({ targetPts: Math.max(0, Number(e.target.value) || 0) })}
+                            className="mt-1 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                        />
+                    </label>
+                    <label className="block text-[11px] text-slate-400">Universal Profit (₹)
+                        <input
+                            type="number"
+                            min="0"
+                            step="100"
+                            value={rule.haHold?.universalProfit ?? 2000}
+                            onChange={(e) => updateHaHold({ universalProfit: Math.max(0, Number(e.target.value) || 0) })}
+                            className="mt-1 w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                        />
+                    </label>
+                </div>
+                <div className="flex gap-2">
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void saveRule(true)}
+                        className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
+                    >
+                        {busy ? 'Saving...' : 'Save & Enable Rule'}
+                    </button>
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void saveRule(null)}
+                        className="rounded-lg bg-cyan-500 hover:bg-cyan-400 px-4 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
+                    >
+                        {busy ? 'Saving...' : 'Save Rule'}
+                    </button>
+                </div>
+            </div>
+        </section>
+    );
+}

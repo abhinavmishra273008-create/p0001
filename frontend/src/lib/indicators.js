@@ -18,6 +18,7 @@ import {
     temaValues,
     vwapValues
 } from '../../../shared/indicators/studies.js';
+import { heikinAshiBars } from '../../../shared/indicators/chartTypes.js';
 
 export const INTERVAL_SECONDS = {
     ONE_MINUTE: 60,
@@ -161,6 +162,41 @@ export function sameBar(prev, next) {
         && prev.volume === next.volume;
 }
 
+/**
+ * A candle the server closed replaces the chart's bar of that minute exactly (no max/min
+ * merging with the bar the browser built from throttled ticks): the chart then shows the
+ * closed candle the automation judged. Returns { rows, mismatch } where mismatch lists
+ * the fields in which the browser's bar differed (null when it matched or was absent).
+ */
+export function applyClosedCandle(candles, closed) {
+    const base = SANITIZED.has(candles) ? candles.slice() : sanitizeCandles(candles);
+    SANITIZED.add(base);
+    const bar = closed ? sanitizeCandles([closed])[0] : null;
+    if (!bar) return { rows: base, mismatch: null };
+    bar.volume = Number(closed.volume) || 0;
+    bar.status = 'finalized';
+    let index = -1;
+    for (let i = base.length - 1; i >= 0 && i >= base.length - 5; i -= 1) {
+        if (base[i].time === bar.time) {
+            index = i;
+            break;
+        }
+    }
+    let mismatch = null;
+    if (index >= 0) {
+        const prev = base[index];
+        const fields = ['open', 'high', 'low', 'close'].filter((f) => Math.abs(Number(prev[f]) - Number(bar[f])) > 1e-6);
+        if (fields.length) mismatch = { time: bar.time, fields, browser: prev, server: bar };
+        base[index] = bar;
+    } else if (!base.length || bar.time > base[base.length - 1].time) {
+        base.push(bar);
+    } else {
+        base.push(bar);
+        base.sort((a, b) => a.time - b.time);
+    }
+    return { rows: base, mismatch };
+}
+
 export function mergeLiveCandle(candles, live, intervalSeconds = 60) {
     // Bars are never mutated in place below (the last one is replaced), so a
     // shallow copy of an already-sanitized history is safe to share.
@@ -198,25 +234,9 @@ export function mergeLiveCandle(candles, live, intervalSeconds = 60) {
     return base;
 }
 
+/** Heikin Ashi: the shared implementation the automation uses, so both read the same bars. */
 export function heikinAshi(candles) {
-    const out = [];
-    let prevOpen = 0;
-    let prevClose = 0;
-    candles.forEach((candle, index) => {
-        const close = (candle.open + candle.high + candle.low + candle.close) / 4;
-        const open = index === 0 ? (candle.open + candle.close) / 2 : (prevOpen + prevClose) / 2;
-        out.push({
-            time: candle.time,
-            open,
-            high: Math.max(candle.high, open, close),
-            low: Math.min(candle.low, open, close),
-            close,
-            volume: candle.volume
-        });
-        prevOpen = open;
-        prevClose = close;
-    });
-    return out;
+    return heikinAshiBars(candles);
 }
 
 export function sma(candles, period) {

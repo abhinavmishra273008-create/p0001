@@ -14,6 +14,8 @@ import { OptionChain } from './components/OptionChain';
 import { MultiAccountPanel } from './components/MultiAccountPanel';
 import { ProfileSettings } from './components/ProfileSettings';
 import { AlgoAutomationPanel } from './components/AlgoAutomationPanel';
+import { HaHoldPanel } from './components/HaHoldPanel';
+import { ReplayDashboard } from './components/ReplayDashboard';
 
 const NAV_TABS = [
     { id: 'terminal', label: 'Live Terminal', icon: '◧' },
@@ -21,6 +23,8 @@ const NAV_TABS = [
     { id: 'positions', label: 'Positions', icon: '▤' },
     { id: 'accounts', label: 'Accounts', icon: '◎' },
     { id: 'automation', label: 'Algo Automation', icon: '⚡' },
+    { id: 'ha-hold', label: 'Algo 2 – HA Hold', icon: '◈' },
+    { id: 'replay', label: 'Replay Lab', icon: '⏺' },
     { id: 'orders', label: 'Order History', icon: '☰' },
     { id: 'profile', label: 'Settings', icon: '⚙' }
 ];
@@ -526,6 +530,27 @@ export default function App() {
                             selectedSymbol={selectedSymbol || ''}
                             preset={automationPreset}
                             feedState={feedState}
+                            ticks={ticks}
+                            subscribeChart={subscribeChart}
+                            unsubscribeChart={unsubscribeChart}
+                            addCandleListener={addCandleListener}
+                        />
+                    )}
+
+                    {activeNav === 'ha-hold' && (
+                        <HaHoldPanel
+                            selectedSymbol={selectedSymbol || ''}
+                            feedState={feedState}
+                            ticks={ticks}
+                            subscribeChart={subscribeChart}
+                            unsubscribeChart={unsubscribeChart}
+                            addCandleListener={addCandleListener}
+                        />
+                    )}
+
+                    {activeNav === 'replay' && (
+                        <ReplayDashboard
+                            selectedSymbol={selectedSymbol || ''}
                             ticks={ticks}
                             subscribeChart={subscribeChart}
                             unsubscribeChart={unsubscribeChart}

@@ -1,15 +1,68 @@
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { FILTER_INDICATORS } from './indicatorEvaluator.js';
+import { CONFIRM_INDICATORS, FILTER_INDICATORS, VOLUME_INDICATORS } from './indicatorEvaluator.js';
 import { sanitizeChartParams } from '../../../shared/indicators/chartTypes.js';
 
 // v4: candle entry/exit modes are back. `timeframe` is fixed to ONE_MINUTE so it
 // never changes how a rule trades; the chart has its own view switch. IMMEDIATE entry (buy at start time)
 // and RISK_ONLY exit (hold until SL / CTC / profit lock / square-off) stay as options.
-const STORE_VERSION = 4;
+// v5: re-entry gaps are settings for every mode: reentryDelaySec (default 0 for candle rules,
+// 30 s for start-time rules), allowSameCandleReentry, and filterBar (which bar filters judge).
+// v4 files kept candle rules' saved delay unused, so it migrates to 0 to trade as before.
+// INDICATOR_CANDLE_CONFIRM (entry and exit mode) adds confirmIndicator and exitLogic; older
+// files simply get their defaults, so the version stays 5.
+const STORE_VERSION = 5;
 
-export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR', 'IMMEDIATE'];
-export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR', 'RISK_ONLY'];
+export const FILTER_BARS = ['auto', 'forming', 'closed'];
+
+/** Re-entry delay when a rule does not set one: candle rules none, start-time rules 30 s. */
+export function defaultReentryDelaySec(entryMode) {
+    return entryMode === 'IMMEDIATE' ? 30 : 0;
+}
+
+export const CONFIRM_MODE = 'INDICATOR_CANDLE_CONFIRM';
+export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR', CONFIRM_MODE, 'IMMEDIATE'];
+export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR', CONFIRM_MODE, 'RISK_ONLY'];
+// How INDICATOR_CANDLE_CONFIRM exits combine (for a CE / buy; a spot-read PE uses the mirror):
+//   AND            indicator bearish AND candle red (default)
+//   OR             either one
+//   INDICATOR_ONLY indicator bearish, whatever the candle
+//   CANDLE_ONLY    candle red, whatever the indicator
+export const EXIT_LOGICS = ['AND', 'OR', 'INDICATOR_ONLY', 'CANDLE_ONLY'];
+
+/** A rule whose signal candles are the index (spot), which has no volume. */
+export function readsSpotCandles(rule) {
+    return Boolean(rule?.strikeSelection?.enabled) && rule?.signalSource === 'SPOT';
+}
+
+export function usesConfirmMode(rule) {
+    return rule?.entryTrigger?.mode === CONFIRM_MODE || rule?.exitTrigger?.mode === CONFIRM_MODE;
+}
+
+/**
+ * Settings that would make a rule impossible or silently never trade. Returns readable
+ * messages (empty when the rule is fine). Checked on the rule as sent, before defaults
+ * fill gaps, so a wrong value is reported instead of being replaced.
+ */
+export function validateRule(rule = {}) {
+    const errors = [];
+    const indicator = rule.confirmIndicator;
+    if (indicator !== undefined && indicator !== null && indicator !== '' && !CONFIRM_INDICATORS.includes(indicator)) {
+        errors.push(['atr', 'volume'].includes(indicator)
+            ? `${indicator === 'atr' ? 'ATR' : 'Volume'} has no bullish or bearish side, so it cannot confirm an entry or exit. Choose a directional indicator such as Supertrend (ATR and Volume still work as entry filters).`
+            : `Unknown confirm indicator "${indicator}". Choose one of: ${CONFIRM_INDICATORS.join(', ')}.`);
+    }
+    const logic = rule.exitLogic;
+    if (logic !== undefined && logic !== null && logic !== '' && !EXIT_LOGICS.includes(logic)) {
+        errors.push(`Unknown exit logic "${logic}". Choose one of: ${EXIT_LOGICS.join(', ')}.`);
+    }
+    const chosen = CONFIRM_INDICATORS.includes(indicator) ? indicator : DEFAULT_ALGO_RULE.confirmIndicator;
+    const entryMode = rule.entryTrigger?.mode;
+    if (usesConfirmMode(rule) && readsSpotCandles(rule) && entryMode !== 'IMMEDIATE' && VOLUME_INDICATORS.includes(chosen)) {
+        errors.push(`${chosen === 'vwap' ? 'VWAP' : 'OBV'} needs volume, and index (spot) candles have none, so this rule would never trade. Read the option contract candles instead, or pick another confirm indicator.`);
+    }
+    return errors;
+}
 
 export const DEFAULT_ALGO_RULE = {
     id: 'default',
@@ -22,7 +75,13 @@ export const DEFAULT_ALGO_RULE = {
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
     maxEntriesPerDay: 0,
-    reentryDelaySec: 30,
+    reentryDelaySec: 0,
+    allowSameCandleReentry: false,
+    filterBar: 'auto',
+    // INDICATOR_CANDLE_CONFIRM: the indicator whose state must agree with the candle colour,
+    // and how its exit combines the two (see EXIT_LOGICS).
+    confirmIndicator: 'supertrend',
+    exitLogic: 'AND',
     strikeSelection: {
         enabled: false,
         underlying: 'NIFTY',
@@ -89,8 +148,10 @@ export class AlgoRuleStore {
         normalized.enabled = Boolean(normalized.enabled);
         normalized.lots = Math.max(1, Math.floor(Number(normalized.lots) || 1));
         normalized.maxEntriesPerDay = Math.max(0, Math.floor(Number(normalized.maxEntriesPerDay) || 0));
-        const delay = Number(normalized.reentryDelaySec);
-        normalized.reentryDelaySec = Number.isFinite(delay) ? Math.min(3600, Math.max(0, Math.floor(delay))) : 30;
+        normalized.allowSameCandleReentry = rule.allowSameCandleReentry === true;
+        normalized.filterBar = FILTER_BARS.includes(rule.filterBar) ? rule.filterBar : 'auto';
+        normalized.confirmIndicator = CONFIRM_INDICATORS.includes(rule.confirmIndicator) ? rule.confirmIndicator : DEFAULT_ALGO_RULE.confirmIndicator;
+        normalized.exitLogic = EXIT_LOGICS.includes(rule.exitLogic) ? rule.exitLogic : DEFAULT_ALGO_RULE.exitLogic;
         normalized.signalSource = normalized.signalSource === 'SPOT' ? 'SPOT' : 'CONTRACT';
         normalized.chartType = ALLOWED_CHART_TYPES.includes(String(normalized.chartType || '').toLowerCase())
             ? String(normalized.chartType).toLowerCase()
@@ -108,6 +169,12 @@ export class AlgoRuleStore {
         if (!EXIT_MODES.includes(normalized.exitTrigger.mode)) normalized.exitTrigger.mode = DEFAULT_ALGO_RULE.exitTrigger.mode;
         // Spot-candle CE/PE flipping needs a candle entry; a start-time entry trades the contracts.
         if (normalized.entryTrigger.mode === 'IMMEDIATE') normalized.signalSource = 'CONTRACT';
+        // After the entry mode is final: the delay's default depends on it.
+        const rawDelay = rule.reentryDelaySec;
+        const delay = rawDelay === null || rawDelay === undefined || rawDelay === '' ? NaN : Number(rawDelay);
+        normalized.reentryDelaySec = Number.isFinite(delay)
+            ? Math.min(3600, Math.max(0, Math.floor(delay)))
+            : defaultReentryDelaySec(normalized.entryTrigger.mode);
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
         normalized.entryTrigger.wickTolerancePoints = Math.max(0, Number(normalized.entryTrigger.wickTolerancePoints) || 0);
         normalized.exitTrigger.wickTolerancePoints = Math.max(0, Number(normalized.exitTrigger.wickTolerancePoints) || 0);
@@ -145,7 +212,12 @@ export class AlgoRuleStore {
         try {
             const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
             const rawRules = Array.isArray(parsed?.rules) ? parsed.rules : [];
-            this.rules = rawRules.map((rule) => this.normalizeRule(rule));
+            const version = Number(parsed?.version) || 0;
+            this.rules = rawRules.map((rule) => {
+                // Before v5 the delay only applied to start-time rules: candle rules keep trading with none.
+                const candleRule = String(rule?.entryTrigger?.mode || DEFAULT_ALGO_RULE.entryTrigger.mode) !== 'IMMEDIATE';
+                return this.normalizeRule(version < 5 && candleRule ? { ...rule, reentryDelaySec: 0 } : rule);
+            });
             this.masterEnabled = typeof parsed?.masterEnabled === 'boolean' ? parsed.masterEnabled : true;
         } catch (error) {
             if (error?.code !== 'ENOENT') throw error;
@@ -181,6 +253,13 @@ export class AlgoRuleStore {
 
     async saveRule(rule) {
         await this.load();
+        const errors = validateRule(rule);
+        if (errors.length) {
+            const error = new Error(errors.join(' '));
+            error.statusCode = 400;
+            error.validation = errors;
+            throw error;
+        }
         const normalized = this.normalizeRule(rule);
         const index = this.rules.findIndex((item) => item.id === normalized.id);
         if (index >= 0) this.rules[index] = normalized;

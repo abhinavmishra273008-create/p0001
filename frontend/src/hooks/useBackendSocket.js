@@ -137,6 +137,7 @@ export function useBackendSocket(enabled) {
                         || payload.type === 'chart:update'
                         || payload.type === 'chart:reconciled'
                         || payload.type === 'algo:status'
+                        || payload.type === 'haHold:status'
                     ) {
                         for (const listener of candleListenersRef.current) {
                             listener(payload);

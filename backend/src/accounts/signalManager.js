@@ -1,10 +1,21 @@
 import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { env } from '../config.js';
 import { EventEmitter } from 'node:events';
-import { evaluateIndicatorCondition, evaluateIndicatorState } from './indicatorEvaluator.js';
-import { priceChartBars } from '../../../shared/indicators/chartTypes.js';
+import {
+    evaluateIndicatorCondition,
+    evaluateIndicatorState,
+    IndicatorTracker,
+    indicatorReading,
+    indicatorSpec,
+    sameReading,
+    VOLUME_INDICATORS
+} from './indicatorEvaluator.js';
+import { heikinAshiBars, priceChartBars } from '../../../shared/indicators/chartTypes.js';
+import { candleDirection, isNoWickBar } from '../../../shared/indicators/candleColor.js';
+import { isDebugEnabled, logDebug, logInfo, logWarn } from '../logger.js';
 import {
     resolveOptionContract,
     resolveOptionContractByDelta,
@@ -18,8 +29,12 @@ const POSITION_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING']);
 // States a risk halt replaces: the ones that could still lead to a new entry.
 const LOCKABLE_STATES = new Set(['WAITING_FOR_START_TIME', 'SCANNING_GREEN_ENTRY', 'NO_NEW_ENTRIES']);
 
-const CANDLE_ENTRY_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR']);
-const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR']);
+// Indicator state + candle colour on the same bar, read live on every tick and on the close.
+export const CONFIRM_MODE = 'INDICATOR_CANDLE_CONFIRM';
+const CANDLE_ENTRY_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR', CONFIRM_MODE]);
+const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR', CONFIRM_MODE]);
+// Per-rule, per-tick evaluation budget for INDICATOR_CANDLE_CONFIRM (logged when exceeded).
+const CONFIRM_BUDGET_MS = 5;
 // Modes that act only once the candle has closed (a wick can still form while it is live).
 const CLOSE_ENTRY_MODES = new Set(['CANDLE_GREEN_CLOSE']);
 const CLOSE_EXIT_MODES = new Set(['CANDLE_RED_CLOSE']);
@@ -71,6 +86,39 @@ function waitAtMost(promise, ms) {
     ]).finally(() => clearTimeout(timer));
 }
 
+/** IST wall-clock time with milliseconds, e.g. 10:15:23.456. */
+function istClockMs(ms) {
+    return new Date(Number(ms) + 19_800_000).toISOString().slice(11, 23);
+}
+
+const fmtNum = (v) => (v == null || !Number.isFinite(Number(v)) ? '-' : String(Number(Number(v).toFixed(4))));
+
+/** One log line for an INDICATOR_CANDLE_CONFIRM decision: what it saw and why. */
+export function confirmLogLine(event) {
+    const t = event.trigger || {};
+    const bar = t.bar || event.candle || {};
+    const ind = t.indicator || {};
+    const reading = ind.trend != null
+        ? `trend ${ind.trend > 0 ? 'up' : 'down'}${ind.line != null ? ` line ${fmtNum(ind.line)}` : ''}`
+        : ind.cloud !== undefined
+            ? (ind.cloud ? `cloud ${fmtNum(ind.cloud.bottom)}-${fmtNum(ind.cloud.top)}` : 'no cloud yet')
+            : `value ${fmtNum(ind.value)} vs ${fmtNum(ind.ref)}`;
+    return [
+        `${istClockMs(event.at)} IST`,
+        `${event.action} ${event.legKey} ${event.symbol || ''}`.trim(),
+        `price ${fmtNum(bar.close)}`,
+        `candle O${fmtNum(bar.open)} H${fmtNum(bar.high)} L${fmtNum(bar.low)} C${fmtNum(bar.close)} ${t.colour || '?'}`,
+        `${ind.name || '?'} ${ind.state || '?'} (${reading})`,
+        t.side === 'EXIT' ? `exitLogic ${t.exitLogic}` : null,
+        `-> ${event.reason}${event.result ? ` ${event.result}` : ''}`
+    ].filter(Boolean).join(' | ');
+}
+
+/** Real time from the start of handling an event to now (the order call), in ms. */
+function processingMs(eventMeta) {
+    return eventMeta?.startedPerf != null ? Number((performance.now() - eventMeta.startedPerf).toFixed(2)) : null;
+}
+
 function istDayKey(date = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit'
@@ -91,9 +139,15 @@ export class CentralSignalManager extends EventEmitter {
         candleAggregator = null,
         historicalCandleService = null,
         optionChainService = null,
-        subscribeSymbol = null
+        subscribeSymbol = null,
+        strategyId = 'algo1',
+        allowSameContractAcrossStrategies = () => false
     }) {
         super();
+        this.strategyId = String(strategyId || 'algo1');
+        this.allowSameContractAcrossStrategies = typeof allowSameContractAcrossStrategies === 'function'
+            ? allowSameContractAcrossStrategies
+            : () => Boolean(allowSameContractAcrossStrategies);
         this.accountManager = accountManager;
         this.primaryRouter = primaryRouter;
         this.instrumentService = instrumentService;
@@ -112,7 +166,20 @@ export class CentralSignalManager extends EventEmitter {
         // Candle-close checks that arrived while that leg had an order in flight; run on release.
         this.deferredCloseChecks = new Map();
         this.lastExitedCandleTime = new Map();
+        // legKey -> arrival time of the tick its last exit happened on (no entry on that tick).
+        this.exitTickAt = new Map();
         this.lastFilterBlock = new Map();
+        // `${legKey}:ENTRY|EXIT` -> candle time of the indicator cross already traded, so one
+        // cross on one candle is one trade (live-candle crosses stay true on later ticks).
+        this.consumedCross = new Map();
+        // legKey -> last SKIP decision key, so a skip is reported once per candle, not per tick.
+        this.lastSkipDecision = new Map();
+        // INDICATOR_CANDLE_CONFIRM: incremental indicator state per series and settings, and
+        // how long each evaluation took (target under CONFIRM_BUDGET_MS per rule per tick).
+        this.confirmTrackers = new Map();
+        this.confirmStats = { evals: 0, totalMs: 0, maxMs: 0, overBudget: 0, rebuilds: 0, mismatches: 0, recent: [] };
+        this.confirmWarned = new Set();
+        this.pendingConfirmChecks = [];
         // `${symbol}:${timeframe}` -> { at, day, ok, promise }: past-candle loads for signal series.
         this.historyWarmState = new Map();
         this.lastExitAt = new Map();
@@ -131,6 +198,41 @@ export class CentralSignalManager extends EventEmitter {
         this.fingerprintTtlMs = 3000;
         this.lastStatusBroadcast = 0;
         this.statusThrottleMs = 500;
+    }
+
+    /** Change a leg's state and report the transition (with why) for logs and replays. */
+    setLegState(legKey, state, reason = '') {
+        const from = this.ruleStates.get(legKey);
+        this.ruleStates.set(legKey, state);
+        if (from !== state) {
+            this.emit('algo:transition', { at: Date.now(), legKey, from: from ?? null, to: state, reason: reason || 'UNSPECIFIED' });
+        }
+    }
+
+    /** Report an entry / exit / skip decision with the candle and values it was based on. */
+    emitDecision(decision) {
+        const event = { at: Date.now(), ...decision };
+        this.emit('algo:decision', event);
+        if (process.env.NODE_ENV !== 'test') {
+            if (event.trigger?.mode === CONFIRM_MODE && (event.action === 'ENTRY' || event.action === 'EXIT')) {
+                logInfo(`ALGO ${confirmLogLine(event)}`, { latencyMs: event.latencyMs, processingMs: event.processingMs, evalMs: event.trigger.evalMs });
+            } else if (event.action === 'ENTRY' || event.action === 'EXIT') {
+                logInfo(`ALGO ${event.action} ${event.legKey} ${event.symbol || ''}`, {
+                    reason: event.reason, result: event.result, latencyMs: event.latencyMs, candleTime: event.candle?.time ?? null
+                });
+            } else if (event.reason === 'HISTORY_NOT_LOADED') {
+                logWarn(`ALGO entry skipped: past candles not loaded yet for ${event.symbol || event.legKey}`, { legKey: event.legKey });
+            }
+        }
+        return event;
+    }
+
+    /** A SKIP is reported once per leg, reason and candle (ticks would repeat it many times). */
+    emitSkipOnce(decision) {
+        const key = `${decision.reason}:${decision.candle?.time ?? ''}`;
+        if (this.lastSkipDecision.get(decision.legKey) === key) return;
+        this.lastSkipDecision.set(decision.legKey, key);
+        this.emitDecision({ action: 'SKIP', ...decision });
     }
 
     setStopAll(value) {
@@ -174,6 +276,8 @@ export class CentralSignalManager extends EventEmitter {
     needsMultiBarHistory(rule) {
         return rule?.entryTrigger?.mode === 'INDICATOR'
             || rule?.exitTrigger?.mode === 'INDICATOR'
+            || rule?.entryTrigger?.mode === CONFIRM_MODE
+            || rule?.exitTrigger?.mode === CONFIRM_MODE
             || this.hasEntryFilters(rule)
             || ['heikin', 'renko', 'linebreak', 'pnf'].includes(rule?.chartType);
     }
@@ -182,16 +286,17 @@ export class CentralSignalManager extends EventEmitter {
      * Make sure the signal series for this symbol / timeframe holds the same past candles
      * the chart shows (broker history + live bars). Without it the indicators are computed
      * on only the bars built since the server started, so their values differ from the
-     * chart and crossovers the chart shows are never seen. A failed or short load (e.g.
-     * before the broker login) is retried every HISTORY_RETRY_MS instead of never again.
+     * chart and crossovers the chart shows are never seen. A failed load (e.g. before the
+     * broker login) is retried every HISTORY_RETRY_MS instead of never again. A complete load
+     * counts for the whole day even when short (a new contract has few bars): it is not
+     * refetched on every close. Candle events never wait on this; see historyReady().
      */
     async ensureSignalHistory(instrument, timeframe, { allowBroker = true, waitMs = 5_000 } = {}) {
         if (!instrument?.symbol || !timeframe || !this.historicalCandleService?.getCandles) return;
         const key = `${instrument.symbol}:${timeframe}`;
         const day = istDayKey();
         const state = this.historyWarmState.get(key);
-        const existing = this.candleAggregator?.getHistory?.(instrument.symbol, timeframe) || [];
-        if (state?.ok && state.day === day && existing.length >= HISTORY_MIN_BARS) return;
+        if (state?.ok && state.day === day) return;
         if (state?.promise) {
             await waitAtMost(state.promise, waitMs);
             return;
@@ -223,6 +328,59 @@ export class CentralSignalManager extends EventEmitter {
         await waitAtMost(promise, waitMs);
     }
 
+    /** Past candles for this symbol / timeframe were loaded today (always true without a history service). */
+    historyReady(symbol, timeframe) {
+        if (!this.historicalCandleService?.getCandles) return true;
+        const state = this.historyWarmState.get(`${symbol}:${timeframe}`);
+        return Boolean(state?.ok && state.day === this.dayKey);
+    }
+
+    /** Entry decisions that read many past bars (indicator entry, filters, brick / Heikin charts). */
+    entryNeedsHistory(rule) {
+        return rule?.entryTrigger?.mode === 'INDICATOR'
+            || rule?.entryTrigger?.mode === CONFIRM_MODE
+            || this.hasEntryFilters(rule)
+            || ['heikin', 'renko', 'linebreak', 'pnf'].includes(rule?.chartType);
+    }
+
+    /** Symbol whose candles a rule's signal (and filters) are computed on. */
+    signalSymbolFor(rule, candle = null, symbolOverride = null) {
+        return symbolOverride || this.getSignalSourceInstrument(rule)?.symbol || rule?.tradingsymbol || candle?.symbol || '';
+    }
+
+    /** The bar a decision was made on, for logs and replays. */
+    decisionCandle(candle) {
+        if (!candle) return null;
+        const pick = ({ time, open, high, low, close, volume }) => ({ time, open, high, low, close, volume: volume ?? 0 });
+        return pick(candle);
+    }
+
+    /** Re-entry delay after an exit: the rule's setting, else 0 for candle rules and 30 s for start-time rules. */
+    reentryDelayMs(rule) {
+        const raw = rule?.reentryDelaySec;
+        const explicit = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+        const sec = Number.isFinite(explicit) ? explicit : (this.isImmediateEntry(rule) ? 30 : 0);
+        return Math.max(0, sec) * 1000;
+    }
+
+    /**
+     * Why this leg may not enter now, or null. MAX_ENTRIES: daily limit; REENTRY_DELAY: the
+     * rule's delay since the last exit; SAME_CANDLE: the last exit was on this signal candle and
+     * allowSameCandleReentry is off; CROSS_ALREADY_TRADED: this indicator cross on this candle
+     * already made a trade (with "use live candle" it stays true on later ticks).
+     */
+    reentryBlockReason(rule, legKey, candleTime = null, nowMs = Date.now()) {
+        if (this.maxEntriesReached(rule, legKey)) return 'MAX_ENTRIES';
+        const last = this.lastExitAt.get(legKey);
+        const delayMs = this.reentryDelayMs(rule);
+        if (last && delayMs > 0 && nowMs - last < delayMs) return 'REENTRY_DELAY';
+        if (candleTime != null && this.usesCandleEntry(rule)) {
+            if (!rule?.allowSameCandleReentry && this.lastExitedCandleTime.get(legKey) === candleTime) return 'SAME_CANDLE';
+            if (rule?.entryTrigger?.mode === 'INDICATOR' && this.consumedCross.get(`${legKey}:ENTRY`) === candleTime) return 'CROSS_ALREADY_TRADED';
+        }
+        return null;
+    }
+
     /** Symbol reference (exchange + token) for a candle event's symbol. */
     instrumentForSymbol(symbol, rules = []) {
         const wanted = String(symbol || '').trim().toUpperCase();
@@ -233,6 +391,13 @@ export class CentralSignalManager extends EventEmitter {
         }
         const found = this.instrumentService?.getBySymbol?.(symbol);
         return found?.token ? found : null;
+    }
+
+    /** Candle intervals any saved rule listens to (events of other intervals change nothing). */
+    signalIntervalsInUse() {
+        const out = new Set([TICK_CARRIER_INTERVAL]);
+        for (const rule of this.ruleStore?.rules || []) out.add(this.signalInterval(rule));
+        return out;
     }
 
     /** The candle stream a rule listens to. Time-independent rules use the tick carrier only. */
@@ -254,13 +419,7 @@ export class CentralSignalManager extends EventEmitter {
     }
 
     canEnterNow(rule, legKey, nowMs = Date.now()) {
-        if (this.maxEntriesReached(rule, legKey)) return false;
-        if (this.isImmediateEntry(rule)) {
-            const last = this.lastExitAt.get(legKey);
-            const delayMs = Math.max(0, Number(rule?.reentryDelaySec ?? 30)) * 1000;
-            if (last && nowMs - last < delayMs) return false;
-        }
-        return true;
+        return this.reentryBlockReason(rule, legKey, null, nowMs) === null;
     }
 
     /** State for a leg that is not holding a position. */
@@ -351,11 +510,29 @@ export class CentralSignalManager extends EventEmitter {
     }
 
     /** The leg's position was closed elsewhere (risk exit, manual square-off). */
-    markLegFlat(rule, legKey, reason = '', exitPrice = 0, candleTime = null) {
-        this.recordLegExit(legKey, reason || 'POSITION_CLOSED', exitPrice, candleTime);
+    markLegFlat(rule, legKey, reason = '', exitPrice = 0, candleTime = null, exitTickAt = Date.now()) {
+        // Same-candle block: the signal candle the exit happened on, whichever event saw it first
+        // (risk exit event, the leg noticing its position is gone, or its own exit order).
+        const exitCandleTime = candleTime ?? this.activeSignalCandleTime(rule, legKey);
+        if (exitCandleTime != null) this.lastExitedCandleTime.set(legKey, exitCandleTime);
+        this.recordLegExit(legKey, reason || 'POSITION_CLOSED', exitPrice, exitCandleTime);
         this.activeEntries.delete(legKey);
         this.lastExitAt.set(legKey, Date.now());
-        this.ruleStates.set(legKey, this.postExitState(rule, legKey, reason));
+        // Arrival time of the tick the exit happened on (now, for exits made elsewhere such as a
+        // stop loss): an entry is only judged on a tick that arrived after it.
+        this.exitTickAt.set(legKey, exitTickAt);
+        this.setLegState(legKey, this.postExitState(rule, legKey, reason), `POSITION_CLOSED:${reason || 'ELSEWHERE'}`);
+    }
+
+    /** Time of the forming signal candle for a leg (the candle a rule is judging right now). */
+    activeSignalCandleTime(rule, legKey) {
+        if (!rule || !this.candleAggregator?.getActiveCandle) return null;
+        const held = this.activeEntries.get(legKey)?.symbol;
+        const symbol = rule.signalSource === 'SPOT' && rule.strikeSelection?.enabled
+            ? this.getSignalSourceInstrument(rule)?.symbol
+            : (held || this.getSignalSourceInstrument(rule)?.symbol || rule.tradingsymbol);
+        if (!symbol) return null;
+        return this.candleAggregator.getActiveCandle(symbol, rule.timeframe)?.time ?? null;
     }
 
     legPositionVanished(legKey, fallbackSymbol = '') {
@@ -368,7 +545,7 @@ export class CentralSignalManager extends EventEmitter {
         for (const key of this.getLegKeys(rule)) {
             this.lastExitedCandleTime.delete(key);
             if (!POSITION_STATES.has(this.ruleStates.get(key))) {
-                this.ruleStates.set(key, this.initialLegState(rule, key));
+                this.setLegState(key, this.initialLegState(rule, key), 'RULE_RESET');
             }
         }
         this.syncAggregateRuleState(rule);
@@ -380,7 +557,7 @@ export class CentralSignalManager extends EventEmitter {
         const rules = this.ruleStore ? await this.ruleStore.list() : [];
         for (const rule of rules) {
             for (const key of this.getLegKeys(rule)) {
-                this.ruleStates.set(key, this.initialLegState(rule, key));
+                this.setLegState(key, this.initialLegState(rule, key), 'INIT');
             }
             if (this.isDualLegRule(rule)) {
                 if (rule.resolvedContracts) {
@@ -553,7 +730,7 @@ export class CentralSignalManager extends EventEmitter {
         else if (states.includes('NO_NEW_ENTRIES')) agg = 'NO_NEW_ENTRIES';
         else if (states.every((s) => s === 'MAX_TRADES_DONE')) agg = 'MAX_TRADES_DONE';
         else if (states.every((s) => s === 'DISABLED')) agg = 'DISABLED';
-        this.ruleStates.set(rule.id, agg);
+        this.setLegState(rule.id, agg, 'AGGREGATE');
     }
 
     async resolveBothStrikesForRule(rule, force = false) {
@@ -802,6 +979,11 @@ export class CentralSignalManager extends EventEmitter {
         if (currentDay === this.dayKey) return;
         this.dayKey = currentDay;
         this.lastExitedCandleTime.clear();
+        this.consumedCross.clear();
+        this.lastSkipDecision.clear();
+        this.confirmTrackers.clear();
+        this.confirmWarned.clear();
+        this.exitTickAt.clear();
         this.lastExitAt.clear();
         this.entriesToday.clear();
         this.tradeLog = [];
@@ -811,7 +993,7 @@ export class CentralSignalManager extends EventEmitter {
             for (const key of this.getLegKeys(rule)) {
                 const state = this.ruleStates.get(key);
                 if (state === 'SQUARED_OFF' || state === 'RISK_LOCKED' || state === 'MAX_TRADES_DONE') {
-                    this.ruleStates.set(key, this.initialLegState(rule, key));
+                    this.setLegState(key, this.initialLegState(rule, key), 'NEW_DAY');
                 }
             }
             this.syncAggregateRuleState(rule);
@@ -904,7 +1086,7 @@ export class CentralSignalManager extends EventEmitter {
         // Open legs stay IN_POSITION: they are still protected by stop loss and
         // still need the square-off time. Only new entries are locked.
         for (const [id, state] of this.ruleStates.entries()) {
-            if (LOCKABLE_STATES.has(state)) this.ruleStates.set(id, 'RISK_LOCKED');
+            if (LOCKABLE_STATES.has(state)) this.setLegState(id, 'RISK_LOCKED', `RISK_HALT:${event?.reason || 'RISK_LOCKED'}`);
         }
         for (const rule of this.ruleStore?.rules || []) this.syncAggregateRuleState(rule);
         this.emitStatus(null, event?.reason || 'RISK_LOCKED');
@@ -916,7 +1098,7 @@ export class CentralSignalManager extends EventEmitter {
             for (const key of this.getLegKeys(rule)) {
                 const current = this.ruleStates.get(key);
                 if (current === 'RISK_LOCKED' || !current) {
-                    this.ruleStates.set(key, this.initialLegState(rule, key));
+                    this.setLegState(key, this.initialLegState(rule, key), 'RISK_UNLOCKED');
                 }
             }
             this.syncAggregateRuleState(rule);
@@ -968,30 +1150,23 @@ export class CentralSignalManager extends EventEmitter {
         const history = this.candleAggregator?.getHistory?.(symbol, timeframe) || [];
         if (!candle || candle.time == null) return history;
         if (!history.length) return [candle];
+        // History is kept sorted with one bar per time, so the usual cases (a new forming bar,
+        // or the bar that just closed) need no map and sort: same result, a tick costs less.
+        const last = history[history.length - 1];
+        if (candle.time > last.time) return history.concat([candle]);
+        if (candle.time === last.time) {
+            const out = history.slice(0, -1);
+            out.push(candle);
+            return out;
+        }
         const map = new Map(history.map((bar) => [bar.time, bar]));
         map.set(candle.time, candle);
         return Array.from(map.values()).sort((a, b) => a.time - b.time);
     }
 
+    /** Heikin Ashi bars: the shared implementation the chart draws, so both see the same colours. */
     toHeikinAshiSeries(candles) {
-        const out = [];
-        let prevOpen = 0;
-        let prevClose = 0;
-        candles.forEach((c, index) => {
-            const close = (Number(c.open) + Number(c.high) + Number(c.low) + Number(c.close)) / 4;
-            const open = index === 0 ? (Number(c.open) + Number(c.close)) / 2 : (prevOpen + prevClose) / 2;
-            out.push({
-                time: c.time,
-                open,
-                high: Math.max(Number(c.high ?? close), open, close),
-                low: Math.min(Number(c.low ?? close), open, close),
-                close,
-                volume: c.volume || 0
-            });
-            prevOpen = open;
-            prevClose = close;
-        });
-        return out;
+        return heikinAshiBars(candles);
     }
 
     getChartSeriesAndBar(rule, candle, symbolOverride = null) {
@@ -1027,7 +1202,7 @@ export class CentralSignalManager extends EventEmitter {
         };
     }
 
-    evaluateIndicator(rule, candle, mode, isClose = true, symbolOverride = null, conditionOverride = undefined) {
+    evaluateIndicator(rule, candle, mode, isClose = true, symbolOverride = null, conditionOverride = undefined, trace = null) {
         const indicator = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
         if (!indicator.useLiveCandle && !isClose) return false;
         const trigger = mode === 'ENTRY' ? rule.entryTrigger : rule.exitTrigger;
@@ -1036,7 +1211,8 @@ export class CentralSignalManager extends EventEmitter {
             condition: conditionOverride ?? trigger?.indicatorCondition,
             candles: series,
             indicatorSettings: indicator,
-            mode
+            mode,
+            trace
         });
     }
 
@@ -1045,42 +1221,61 @@ export class CentralSignalManager extends EventEmitter {
      * (BULLISH for a normal / CE entry, BEARISH for the PE side of a Spot flip) on the same
      * symbol, timeframe and chart type the rule trades on. Otherwise the entry is skipped
      * and the rule keeps scanning.
+     *
+     * rule.filterBar picks the bar the filters judge:
+     *   auto    - the bar the signal uses (the forming candle on ticks, the closed one on a close)
+     *   forming - the forming candle (on a close event that is the candle that just closed)
+     *   closed  - only completed candles, also on tick events
      */
-    passesEntryFilters(rule, candle, legKey, symbolOverride = null, direction = 'BULLISH') {
+    entryFilterResult(rule, candle, legKey, symbolOverride = null, direction = 'BULLISH', { tickMode = true } = {}) {
         const filters = (Array.isArray(rule?.entryFilters) ? rule.entryFilters : []).filter((f) => f?.indicator && f.enabled !== false);
-        if (!filters.length) return true;
+        if (!filters.length) return { ok: true, blocked: [], values: {}, bar: null };
         const indicator = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
-        const { series } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
-        const blocked = filters.filter((f) => !evaluateIndicatorState({
-            indicator: f.indicator,
-            candles: series,
-            indicatorSettings: indicator,
-            direction
-        })).map((f) => f.indicator);
+        const filterBar = ['forming', 'closed'].includes(rule?.filterBar) ? rule.filterBar : 'auto';
+        const closedOnly = tickMode && filterBar === 'closed';
+        const { series } = this.getChartSeriesAndBar(rule, closedOnly ? null : candle, symbolOverride);
+        // The series ends with the forming candle only on a tick event that reads it.
+        const formingBar = tickMode && !closedOnly && candle != null;
+        const values = {};
+        const blocked = filters.filter((f) => {
+            const trace = {};
+            const ok = evaluateIndicatorState({
+                indicator: f.indicator,
+                candles: series,
+                indicatorSettings: indicator,
+                direction,
+                formingBar,
+                trace
+            });
+            values[f.indicator] = { ok, ...trace };
+            return !ok;
+        }).map((f) => f.indicator);
         const reason = blocked.length ? `${blocked.join(', ')} not ${direction.toLowerCase()}` : null;
         // Tell the UI once per change, not on every tick.
         if (this.lastFilterBlock.get(legKey) !== reason) {
             this.lastFilterBlock.set(legKey, reason);
             if (reason) this.emitStatus({ type: 'FILTER_BLOCKED', ruleId: rule.id, legKey, symbol: symbolOverride || rule.tradingsymbol }, `Entry skipped: ${reason}`);
         }
-        return blocked.length === 0;
+        const last = series[series.length - 1];
+        return { ok: blocked.length === 0, blocked, values, bar: filterBar, barTime: last?.time ?? null };
     }
 
+    passesEntryFilters(rule, candle, legKey, symbolOverride = null, direction = 'BULLISH', options = {}) {
+        return this.entryFilterResult(rule, candle, legKey, symbolOverride, direction, options).ok;
+    }
+
+    /**
+     * Green / red come from shared/indicators/candleColor.js, the function the chart colours
+     * bars with: green = close > open + buffer, red = close < open - buffer, anything in
+     * between is neutral and fires neither side. Line charts compare with the previous close.
+     * No bar yet (e.g. price has not moved one Renko box): nothing to act on.
+     */
     isBullishBar(chartType, activeBar, prevBar, buffer) {
-        // No bar yet (e.g. price has not moved one Renko box): nothing to act on.
-        if (!activeBar) return false;
-        const close = Number(activeBar.close);
-        const isLineCurve = ['line', 'area', 'baseline', 'histogram', 'mountain', 'step'].includes(chartType);
-        const ref = isLineCurve && prevBar ? Number(prevBar.close) : Number(activeBar.open);
-        return buffer > 0 ? close >= ref + buffer : close > ref;
+        return candleDirection(activeBar, { prevBar, chartType, buffer }) === 'green';
     }
 
     isBearishBar(chartType, activeBar, prevBar, buffer) {
-        if (!activeBar) return false;
-        const close = Number(activeBar.close);
-        const isLineCurve = ['line', 'area', 'baseline', 'histogram', 'mountain', 'step'].includes(chartType);
-        const ref = isLineCurve && prevBar ? Number(prevBar.close) : Number(activeBar.open);
-        return buffer > 0 ? close <= ref - buffer : close < ref;
+        return candleDirection(activeBar, { prevBar, chartType, buffer }) === 'red';
     }
 
     /** Lower wick (body bottom - low) is within the tolerance: e.g. a green candle with open = low. */
@@ -1107,17 +1302,25 @@ export class CentralSignalManager extends EventEmitter {
      * A candle trigger fires on a bar of the given direction: BULLISH = green (no-wick: open = low),
      * BEARISH = red (no-wick: open = high). Close modes act only on the closed bar, the rest on ticks.
      */
-    candleTriggerFires(rule, trigger, closeModes, noWickMode, candle, tickMode, symbolOverride, direction) {
+    candleTriggerFires(rule, trigger, closeModes, noWickMode, candle, tickMode, symbolOverride, direction, trace = null) {
         if (closeModes.has(trigger.mode) !== !tickMode) return false;
         const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
         const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
-        const bullish = direction !== 'BEARISH';
-        if (!(bullish ? this.isBullishBar(chartType, activeBar, prevBar, buffer) : this.isBearishBar(chartType, activeBar, prevBar, buffer))) return false;
+        const want = direction !== 'BEARISH' ? 'green' : 'red';
+        const colour = candleDirection(activeBar, { prevBar, chartType, buffer });
+        if (trace) {
+            Object.assign(trace, {
+                mode: trigger.mode, chartType, buffer, colour, want,
+                bar: activeBar ? { time: activeBar.time, open: activeBar.open, high: activeBar.high, low: activeBar.low, close: activeBar.close } : null
+            });
+        }
+        if (colour !== want) return false;
         if (trigger.mode === noWickMode) {
             // No-wick (marubozu): no shadow on either side. Green: open = low and close = high;
             // red: open = high and close = low. Live, the price must be at the candle's extreme now.
-            return this.hasNoLowerWick(activeBar, trigger.wickTolerancePoints)
-                && this.hasNoUpperWick(activeBar, trigger.wickTolerancePoints);
+            const noWick = isNoWickBar(activeBar, want, trigger.wickTolerancePoints);
+            if (trace) trace.noWick = noWick;
+            return noWick;
         }
         return true;
     }
@@ -1126,38 +1329,230 @@ export class CentralSignalManager extends EventEmitter {
      * Entry signal. direction BULLISH is the rule as written (CE / stock buy on a green bar);
      * BEARISH is its mirror for a PE bought on spot candles (red bar, open = high, cross down...).
      */
-    evaluateEntry(rule, candle, tickMode, legKey = rule.id, symbolOverride = null, direction = 'BULLISH') {
-        const trigger = rule.entryTrigger || {};
+    evaluateEntry(rule, candle, tickMode, legKey = rule.id, symbolOverride = null, direction = 'BULLISH', trace = null) {
         if (this.isImmediateEntry(rule)) return true;
         if (!this.isValidCandle(candle)) return false;
-        if (candle.time != null && this.lastExitedCandleTime.get(legKey ?? rule.id) === candle.time) {
-            return false;
+        const block = this.reentryBlockReason(rule, legKey ?? rule.id, candle.time);
+        if (block === 'SAME_CANDLE' || block === 'CROSS_ALREADY_TRADED') return false;
+        return this.entrySignal(rule, candle, tickMode, symbolOverride, direction, trace);
+    }
+
+    /** Does the entry rule fire on this candle? (No re-entry checks: see reentryBlockReason.) */
+    entrySignal(rule, candle, tickMode, symbolOverride = null, direction = 'BULLISH', trace = null) {
+        const trigger = rule.entryTrigger || {};
+        if (this.isImmediateEntry(rule)) {
+            if (trace) trace.mode = trigger.mode || 'IMMEDIATE';
+            return true;
+        }
+        if (!this.isValidCandle(candle)) return false;
+        if (trigger.mode === CONFIRM_MODE) {
+            return this.confirmSignal(rule, candle, tickMode, symbolOverride, 'ENTRY', direction, trace);
         }
         if (trigger.mode === 'INDICATOR') {
             const condition = direction === 'BEARISH'
                 ? mirrorIndicatorCondition(trigger.indicatorCondition || 'SMA_CROSS_UP')
                 : trigger.indicatorCondition;
-            return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode, symbolOverride, condition);
+            if (trace) trace.mode = 'INDICATOR';
+            return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode, symbolOverride, condition, trace);
         }
-        return this.candleTriggerFires(rule, trigger, CLOSE_ENTRY_MODES, 'NOWICK_GREEN_TICK', candle, tickMode, symbolOverride, direction);
+        return this.candleTriggerFires(rule, trigger, CLOSE_ENTRY_MODES, 'NOWICK_GREEN_TICK', candle, tickMode, symbolOverride, direction, trace);
     }
 
     /**
      * Exit signal for a position taken in `positionDirection`: a BULLISH position (CE / stock)
      * exits on the rule as written (red bar...), a BEARISH one (PE on spot) on its mirror.
      */
-    evaluateExit(rule, candle, tickMode, symbolOverride = null, positionDirection = 'BULLISH') {
+    evaluateExit(rule, candle, tickMode, symbolOverride = null, positionDirection = 'BULLISH', trace = null) {
         if (!this.usesCandleExit(rule)) return false;
         if (!this.isValidCandle(candle)) return false;
         const trigger = rule.exitTrigger || {};
+        if (trigger.mode === CONFIRM_MODE) {
+            return this.confirmSignal(rule, candle, tickMode, symbolOverride, 'EXIT', positionDirection, trace);
+        }
         if (trigger.mode === 'INDICATOR') {
             const condition = positionDirection === 'BEARISH'
                 ? mirrorIndicatorCondition(trigger.indicatorCondition || 'SMA_CROSS_DOWN')
                 : trigger.indicatorCondition;
-            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride, condition);
+            if (trace) trace.mode = 'INDICATOR';
+            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride, condition, trace);
         }
         const barDirection = positionDirection === 'BEARISH' ? 'BULLISH' : 'BEARISH';
-        return this.candleTriggerFires(rule, trigger, CLOSE_EXIT_MODES, 'NOWICK_RED_TICK', candle, tickMode, symbolOverride, barDirection);
+        return this.candleTriggerFires(rule, trigger, CLOSE_EXIT_MODES, 'NOWICK_RED_TICK', candle, tickMode, symbolOverride, barDirection, trace);
+    }
+
+    /** Incremental tracker for one indicator (with its settings) on one signal series. */
+    confirmTracker(symbol, rule, indicator, settings) {
+        const spec = indicatorSpec(indicator, settings);
+        const key = JSON.stringify([
+            symbol, rule.timeframe, String(rule.chartType || 'candle'), rule.chartParams || null, indicator, spec ? Object.values(spec.studies) : null
+        ]);
+        let tracker = this.confirmTrackers.get(key);
+        if (!tracker) {
+            if (this.confirmTrackers.size >= 200) this.confirmTrackers.clear();
+            tracker = new IndicatorTracker(indicator, settings);
+            this.confirmTrackers.set(key, tracker);
+        }
+        return { key, tracker };
+    }
+
+    /**
+     * INDICATOR_CANDLE_CONFIRM on this event, read on the bar it carries (the forming candle on
+     * a tick, the closed one on a close) of the rule's chart type, with the indicator computed
+     * including that bar. State based: no waiting for a cross or for the candle to close.
+     *   ENTRY, direction BULLISH (CE / buy): indicator bullish AND candle green.
+     *   ENTRY, direction BEARISH (a PE read from spot candles): indicator bearish AND candle red.
+     *   EXIT of a BULLISH position: indicator bearish / candle red, combined by rule.exitLogic;
+     *   EXIT of a BEARISH position: indicator bullish / candle green (the mirror).
+     * Neutral (equal values, no value yet, doji candle) satisfies neither side. `trace` gets
+     * everything it read, for the decision log and replays.
+     */
+    confirmSignal(rule, candle, tickMode, symbolOverride, side, direction, trace = null) {
+        const started = performance.now();
+        const out = trace || {};
+        const settings = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
+        const indicator = rule.confirmIndicator || 'supertrend';
+        const symbol = this.signalSymbolFor(rule, candle, symbolOverride);
+        Object.assign(out, { mode: CONFIRM_MODE, side });
+        if (VOLUME_INDICATORS.includes(indicator) && rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT') {
+            // Refused when saving; a rule file edited by hand still says why it never trades.
+            const warnKey = `${rule.id}:VOLUME_ON_SPOT`;
+            if (!this.confirmWarned.has(warnKey)) {
+                this.confirmWarned.add(warnKey);
+                const text = `${indicator.toUpperCase()} needs volume and index candles have none: rule ${rule.id} cannot trade. Pick another confirm indicator or read the option contract candles.`;
+                logWarn(text);
+                this.emitStatus({ type: 'RULE_INVALID', ruleId: rule.id }, text);
+            }
+            Object.assign(out, { indicator: { name: indicator, state: 'neutral', reason: 'NO_VOLUME_ON_SPOT' }, indicatorOk: false, candleOk: false, fires: false });
+            return false;
+        }
+
+        const { chartType, series, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
+        const { key, tracker } = this.confirmTracker(symbol, rule, indicator, settings);
+        const revision = this.candleAggregator?.historyRevision?.(symbol, rule.timeframe) ?? null;
+        const { state, reading, rebuilt } = tracker.evaluate(series, revision);
+        if (rebuilt) this.confirmStats.rebuilds += 1;
+        if (!tickMode && series.length >= 2) {
+            // Once per candle, on its close, the incremental state is checked against a full
+            // recompute. The check runs after this event's orders (runConfirmChecks), so it never
+            // delays a decision; a difference is logged loudly and the tracker rebuilt.
+            this.pendingConfirmChecks.push({ ruleId: rule.id, symbol, indicator, settings, series, key, state, reading });
+        }
+
+        const trigger = side === 'EXIT' ? rule.exitTrigger : rule.entryTrigger;
+        const buffer = Math.max(0, Number(trigger?.tickBufferPoints || 0));
+        const colour = candleDirection(activeBar, { prevBar, chartType, buffer });
+        // The bullish pair is wanted to enter a bullish trade or to leave a bearish one.
+        const bullishPair = side === 'ENTRY' ? direction !== 'BEARISH' : direction === 'BEARISH';
+        const wantState = bullishPair ? 'bullish' : 'bearish';
+        const wantColour = bullishPair ? 'green' : 'red';
+        const indicatorOk = state === wantState;
+        const candleOk = colour === wantColour;
+        const exitLogic = rule.exitLogic || 'AND';
+        let fires = indicatorOk && candleOk;
+        if (side === 'EXIT') {
+            if (exitLogic === 'OR') fires = indicatorOk || candleOk;
+            else if (exitLogic === 'INDICATOR_ONLY') fires = indicatorOk;
+            else if (exitLogic === 'CANDLE_ONLY') fires = candleOk;
+        }
+        const indicatorInfo = { name: indicator, state };
+        if (reading?.kind === 'trend') Object.assign(indicatorInfo, { trend: reading.trend, line: reading.line });
+        else if (reading?.kind === 'cloud') indicatorInfo.cloud = reading.cloud;
+        else if (reading) Object.assign(indicatorInfo, { value: reading.value, ref: reading.ref });
+        else indicatorInfo.reason = 'TOO_FEW_BARS';
+        const evalMs = Number((performance.now() - started).toFixed(3));
+        Object.assign(out, {
+            chartType,
+            buffer,
+            colour,
+            want: wantColour,
+            wantState,
+            bar: activeBar ? { time: activeBar.time, open: activeBar.open, high: activeBar.high, low: activeBar.low, close: activeBar.close } : null,
+            indicator: indicatorInfo,
+            indicatorOk,
+            candleOk,
+            ...(side === 'EXIT' ? { exitLogic } : {}),
+            incremental: !rebuilt,
+            evalMs,
+            fires
+        });
+        this.recordConfirmEval(evalMs, rule, symbol);
+        return fires;
+    }
+
+    /** The close-time checks queued by confirmSignal: incremental state vs a full recompute. */
+    runConfirmChecks() {
+        const checks = this.pendingConfirmChecks.splice(0);
+        for (const check of checks) {
+            const full = indicatorReading({ indicator: check.indicator, candles: check.series, indicatorSettings: check.settings });
+            if (full.state === check.state && sameReading(full.reading, check.reading)) continue;
+            this.confirmStats.mismatches += 1;
+            logWarn(`ALGO CONFIRM MISMATCH ${check.ruleId} ${check.symbol} ${check.indicator}: incremental ${check.state} vs full recompute ${full.state}; tracker rebuilt`, {
+                incremental: check.reading, full: full.reading, barTime: check.series[check.series.length - 1]?.time ?? null
+            });
+            this.emit('confirm:mismatch', { ruleId: check.ruleId, symbol: check.symbol, indicator: check.indicator, incremental: { state: check.state, reading: check.reading }, full });
+            this.confirmTrackers.delete(check.key);
+        }
+    }
+
+    recordConfirmEval(evalMs, rule, symbol) {
+        const stats = this.confirmStats;
+        stats.evals += 1;
+        stats.totalMs += evalMs;
+        if (evalMs > stats.maxMs) stats.maxMs = evalMs;
+        stats.recent.push(evalMs);
+        if (stats.recent.length > 2000) stats.recent.splice(0, stats.recent.length - 2000);
+        if (evalMs > CONFIRM_BUDGET_MS) {
+            stats.overBudget += 1;
+            const warnKey = `budget:${Math.floor(Date.now() / 60_000)}`; // at most one warning a minute
+            if (!this.confirmWarned.has(warnKey)) {
+                this.confirmWarned.add(warnKey);
+                logWarn(`ALGO confirm check took ${evalMs} ms (budget ${CONFIRM_BUDGET_MS} ms) for rule ${rule.id} on ${symbol}`);
+            }
+        }
+    }
+
+    resetConfirmStats() {
+        this.confirmStats = { evals: 0, totalMs: 0, maxMs: 0, overBudget: 0, rebuilds: 0, mismatches: 0, recent: [] };
+    }
+
+    /** INDICATOR_CANDLE_CONFIRM evaluation times (ms): count, mean, p50, p99, max, over budget. */
+    getConfirmStats() {
+        const s = this.confirmStats;
+        const sorted = s.recent.slice().sort((a, b) => a - b);
+        const at = (q) => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] : null);
+        return {
+            evals: s.evals,
+            meanMs: s.evals ? Number((s.totalMs / s.evals).toFixed(4)) : null,
+            p50Ms: at(0.5),
+            p99Ms: at(0.99),
+            maxMs: s.maxMs,
+            budgetMs: CONFIRM_BUDGET_MS,
+            overBudget: s.overBudget,
+            rebuilds: s.rebuilds,
+            mismatches: s.mismatches
+        };
+    }
+
+    /**
+     * An INDICATOR_CANDLE_CONFIRM entry / AND-exit not taken while one of its two conditions
+     * holds: log why at debug level on every such tick, and report a SKIP once per candle.
+     */
+    reportConfirmWait({ rule, legKey, candle, tickMode, symbolOverride = null, eventMeta = null, trigger }) {
+        if (trigger?.mode !== CONFIRM_MODE || trigger.fires || trigger.indicatorOk === undefined) return;
+        const logic = trigger.side === 'EXIT' ? trigger.exitLogic : 'AND';
+        if (logic !== 'AND' || trigger.indicatorOk === trigger.candleOk) return;
+        const decision = {
+            ruleId: rule.id,
+            legKey,
+            symbol: this.signalSymbolFor(rule, candle, symbolOverride),
+            eventKind: eventMeta?.kind || (tickMode ? 'tick' : 'close'),
+            candle: this.decisionCandle(candle),
+            side: trigger.side,
+            reason: trigger.indicatorOk ? 'WAITING_FOR_CANDLE' : 'WAITING_FOR_INDICATOR',
+            trigger
+        };
+        if (isDebugEnabled()) logDebug(`ALGO ${confirmLogLine({ ...decision, at: Date.now(), action: `NO_${trigger.side}` })}`);
+        this.emitSkipOnce(decision);
     }
 
     /** PE entry signal on spot candles: the entry rule mirrored. */
@@ -1206,7 +1601,7 @@ export class CentralSignalManager extends EventEmitter {
         };
     }
 
-    async dispatchAlgoEntry(rule, candle, { legKey = rule.id, optionTypeOverride = null, preResolvedContract = null } = {}) {
+    async dispatchAlgoEntry(rule, candle, { legKey = rule.id, optionTypeOverride = null, preResolvedContract = null, eventMeta = null, trace = null } = {}) {
         // Claim the leg before any await so a tick and the clock cannot both enter.
         if (this.inFlightRules.has(legKey)) {
             return { status: 'SKIPPED', error: 'Order already in flight' };
@@ -1216,6 +1611,7 @@ export class CentralSignalManager extends EventEmitter {
             return { status: 'SKIPPED', error: 'Re-entry delay or daily trade limit' };
         }
         this.inFlightRules.add(legKey);
+        let trackedInFlightSymbol = null;
         try {
             let instrument = null;
             if (preResolvedContract?.symbol && preResolvedContract?.token) {
@@ -1251,6 +1647,32 @@ export class CentralSignalManager extends EventEmitter {
                 return { status: 'REJECTED', error: 'Instrument not found' };
             }
 
+            // Cross-strategy ownership guard: block if another strategy holds or has an in-flight order on this contract.
+            if (!this.allowSameContractAcrossStrategies()) {
+                const conflict = this.riskService?.hasOtherStrategyExposure?.(instrument.symbol, this.strategyId);
+                if (conflict?.blocked) {
+                    logInfo(`ALGO ${this.strategyId} ENTRY BLOCKED on ${instrument.symbol}: ${conflict.reason} (owner: ${conflict.otherStrategyId})`, {
+                        strategyId: this.strategyId,
+                        otherStrategyId: conflict.otherStrategyId,
+                        ruleId: rule.id,
+                        legId: legKey,
+                        symbol: instrument.symbol,
+                        reason: conflict.reason
+                    });
+                    this.emitSkipOnce({
+                        ruleId: rule.id,
+                        legKey,
+                        symbol: instrument.symbol,
+                        action: 'BLOCKED',
+                        reason: 'OTHER_STRATEGY_HOLDS_CONTRACT',
+                        otherStrategyId: conflict.otherStrategyId
+                    });
+                    return { status: 'BLOCKED', error: `OTHER_STRATEGY_HOLDS_CONTRACT:${conflict.otherStrategyId}` };
+                }
+            }
+            this.riskService?.acquireStrategyInFlight?.(instrument.symbol, this.strategyId);
+            trackedInFlightSymbol = instrument.symbol;
+
             const latestTick = this.getLatestTicks?.()?.[instrument.symbol]?.tick;
             const isSpotCandle = rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT';
             const entryPrice = Number(
@@ -1273,13 +1695,13 @@ export class CentralSignalManager extends EventEmitter {
                 : { allowed: entryPrice > 0, units: requestedLots * Math.max(1, Number(instrument.lotSize || 1)), stopLoss: null };
 
             if (!sizing?.allowed) {
-                this.ruleStates.set(legKey, this.riskService?.canTrade?.() === false ? 'RISK_LOCKED' : 'SCANNING_GREEN_ENTRY');
+                this.setLegState(legKey, this.riskService?.canTrade?.() === false ? 'RISK_LOCKED' : 'SCANNING_GREEN_ENTRY', `ENTRY_BLOCKED:${sizing?.reason || 'RISK'}`);
                 this.syncAggregateRuleState(rule);
                 this.emitStatus({ type: 'RISK_BLOCKED', symbol: instrument.symbol }, sizing?.reason || 'RISK_BLOCKED');
                 return { status: 'RISK_BLOCKED', error: sizing?.reason };
             }
 
-            this.ruleStates.set(legKey, 'ENTERING');
+            this.setLegState(legKey, 'ENTERING', 'ENTRY_ORDER_SENT');
             this.syncAggregateRuleState(rule);
             const isPaper = this.isPaperTarget(targetAccountId);
             const params = {
@@ -1299,6 +1721,8 @@ export class CentralSignalManager extends EventEmitter {
                 ...(isPaper ? this.orderMeta(instrument) : {})
             };
 
+            // Tick arrival -> order call, for every entry (logged with the decision below).
+            const latencyMs = eventMeta?.receivedAt != null ? Math.max(0, Date.now() - Number(eventMeta.receivedAt)) : null;
             let executed;
             try {
                 executed = typeof this.accountManager?.executeOrder === 'function'
@@ -1306,15 +1730,43 @@ export class CentralSignalManager extends EventEmitter {
                         accountId: targetAccountId,
                         primaryRouter: this.primaryRouter,
                         riskService: this.riskService,
+                        // The price the signal saw (LTP / candle close). Live LIMIT orders carry a
+                        // protected price above it; risk must not take that as the entry price.
+                        entryPrice,
+                        strategyId: this.strategyId,
+                        ruleId: rule.id,
+                        legId: legKey,
                         params
                     })
                     : await this.placeViaRouter(params);
             } catch (error) {
                 executed = { status: 'REJECTED', error: error instanceof Error ? error.message : String(error) };
             }
+            this.emitDecision({
+                action: 'ENTRY',
+                ruleId: rule.id,
+                legKey,
+                symbol: instrument.symbol,
+                reason: rule.entryTrigger?.mode || 'IMMEDIATE',
+                eventKind: eventMeta?.kind || (candle ? 'tick' : 'clock'),
+                candle: this.decisionCandle(candle),
+                trigger: trace?.trigger || null,
+                filters: trace?.filters || null,
+                price: entryPrice,
+                quantity: sizing.units,
+                result: executed.status,
+                error: executed.error || null,
+                latencyMs,
+                // Candle closes: how long after the minute ended the order went out.
+                afterBoundaryMs: eventMeta?.boundaryMs != null ? Date.now() - Number(eventMeta.boundaryMs) : null,
+                processingMs: processingMs(eventMeta)
+            });
 
             if (executed.status === 'SUBMITTED') {
-                this.ruleStates.set(legKey, 'IN_POSITION');
+                if (rule.entryTrigger?.mode === 'INDICATOR' && candle?.time != null) {
+                    this.consumedCross.set(`${legKey}:ENTRY`, candle.time);
+                }
+                this.setLegState(legKey, 'IN_POSITION', 'ENTRY_SUBMITTED');
                 this.entriesToday.set(legKey, (this.entriesToday.get(legKey) || 0) + 1);
                 this.activeEntries.set(legKey, {
                     symbol: instrument.symbol,
@@ -1353,11 +1805,14 @@ export class CentralSignalManager extends EventEmitter {
                         exchange: instrument.exchange,
                         token: instrument.token,
                         productType: 'INTRADAY',
-                        accountId: targetAccountId || 'PRIMARY'
+                        accountId: targetAccountId || 'PRIMARY',
+                        strategyId: this.strategyId,
+                        ruleId: rule.id,
+                        legId: legKey
                     });
                 }
             } else {
-                this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
+                this.setLegState(legKey, 'SCANNING_GREEN_ENTRY', `ENTRY_REJECTED:${executed.error || executed.status}`);
             }
             this.syncAggregateRuleState(rule);
             this.emitStatus({
@@ -1370,6 +1825,7 @@ export class CentralSignalManager extends EventEmitter {
             });
             return executed;
         } finally {
+            if (trackedInFlightSymbol) this.riskService?.releaseStrategyInFlight?.(trackedInFlightSymbol, this.strategyId);
             this.releaseLeg(legKey);
         }
     }
@@ -1389,7 +1845,7 @@ export class CentralSignalManager extends EventEmitter {
         }
     }
 
-    async dispatchAlgoExit(ruleOrSymbol, reason = 'ALGO_EXIT', accountId = null, candle = null, { legKey = null } = {}) {
+    async dispatchAlgoExit(ruleOrSymbol, reason = 'ALGO_EXIT', accountId = null, candle = null, { legKey = null, eventMeta = null, trace = null } = {}) {
         const rule = typeof ruleOrSymbol === 'object' && ruleOrSymbol !== null ? ruleOrSymbol : null;
         const effectiveLegKey = legKey || rule?.id || null;
         const activeEntry = effectiveLegKey ? this.activeEntries.get(effectiveLegKey) : null;
@@ -1439,10 +1895,11 @@ export class CentralSignalManager extends EventEmitter {
             return { status: 'SKIPPED', error: 'Risk exit already in flight' };
         }
 
-        const quantity = Math.max(1, Number(position?.quantity || instrument.lotSize || 1));
+        const strategyOwnedQty = this.riskService?.getStrategyQuantity?.(symbolKey, this.strategyId) || 0;
+        const quantity = Math.max(1, Number(activeEntry?.quantity || strategyOwnedQty || position?.quantity || instrument.lotSize || 1));
         if (effectiveLegKey) {
             this.inFlightRules.add(effectiveLegKey);
-            this.ruleStates.set(effectiveLegKey, 'EXITING');
+            this.setLegState(effectiveLegKey, 'EXITING', `EXIT_ORDER_SENT:${reason}`);
             if (rule) this.syncAggregateRuleState(rule);
         }
 
@@ -1464,6 +1921,7 @@ export class CentralSignalManager extends EventEmitter {
                 ...(isPaper ? this.orderMeta(instrument) : {})
             };
 
+            const latencyMs = eventMeta?.receivedAt != null ? Math.max(0, Date.now() - Number(eventMeta.receivedAt)) : null;
             let executed;
             try {
                 executed = typeof this.accountManager?.executeOrder === 'function'
@@ -1473,11 +1931,35 @@ export class CentralSignalManager extends EventEmitter {
                         riskService: this.riskService,
                         bypassRisk: true,
                         isExit: true,
+                        strategyId: this.strategyId,
+                        ruleId: rule?.id || null,
+                        legId: effectiveLegKey,
                         params
                     })
                     : await this.placeViaRouter(params);
             } catch (error) {
                 executed = { status: 'REJECTED', error: error instanceof Error ? error.message : String(error) };
+            }
+            this.emitDecision({
+                action: 'EXIT',
+                ruleId: rule?.id ?? null,
+                legKey: effectiveLegKey,
+                symbol: instrument.symbol,
+                reason,
+                eventKind: eventMeta?.kind || (candle ? 'tick' : 'clock'),
+                candle: this.decisionCandle(candle),
+                trigger: trace?.trigger || null,
+                price: exitPrice,
+                quantity,
+                result: executed.status,
+                error: executed.error || null,
+                latencyMs,
+                afterBoundaryMs: eventMeta?.boundaryMs != null ? Date.now() - Number(eventMeta.boundaryMs) : null,
+                processingMs: processingMs(eventMeta)
+            });
+            if (executed.status === 'SUBMITTED' && effectiveLegKey && reason === 'ALGO_EXIT_TRIGGER'
+                && rule?.exitTrigger?.mode === 'INDICATOR' && candle?.time != null) {
+                this.consumedCross.set(`${effectiveLegKey}:EXIT`, candle.time);
             }
 
             const rules = this.ruleStore ? await this.ruleStore.list() : (rule ? [rule] : []);
@@ -1495,15 +1977,19 @@ export class CentralSignalManager extends EventEmitter {
                         const exitCandleTime = candle?.time
                             ?? this.candleAggregator?.getActiveCandle?.(instrument.symbol, item.timeframe)?.time
                             ?? null;
-                        this.markLegFlat(item, k, reason, exitPrice, exitCandleTime);
+                        this.markLegFlat(item, k, reason, exitPrice, exitCandleTime, eventMeta?.receivedAt ?? Date.now());
                     } else {
-                        this.ruleStates.set(k, 'IN_POSITION');
+                        this.setLegState(k, 'IN_POSITION', `EXIT_REJECTED:${executed.error || executed.status}`);
                     }
                 }
                 if (touched) this.syncAggregateRuleState(item);
             }
             if (executed.status === 'SUBMITTED') {
-                this.riskService?.removePosition?.(instrument.symbol, reason, exitPrice);
+                if (typeof this.riskService?.removeStrategyPosition === 'function') {
+                    this.riskService.removeStrategyPosition(instrument.symbol, this.strategyId, quantity, reason, exitPrice);
+                } else {
+                    this.riskService?.removePosition?.(instrument.symbol, reason, exitPrice);
+                }
             }
             this.emitStatus(
                 { type: 'EXIT', symbol: instrument.symbol, reason, price: exitPrice, result: executed.status, error: executed.error || null },
@@ -1536,7 +2022,7 @@ export class CentralSignalManager extends EventEmitter {
         else if (nowMinutes >= noEntry) next = 'NO_NEW_ENTRIES';
         else if (state === 'WAITING_FOR_START_TIME' || state === 'NO_NEW_ENTRIES') next = 'SCANNING_GREEN_ENTRY';
         if (next === state) return false;
-        this.ruleStates.set(legKey, next);
+        this.setLegState(legKey, next, 'SCHEDULE_CLOCK');
         return true;
     }
 
@@ -1585,10 +2071,30 @@ export class CentralSignalManager extends EventEmitter {
                 continue;
             }
             const optType = legKey.endsWith(':PE') ? 'PE' : legKey.endsWith(':CE') ? 'CE' : (rule.strikeSelection?.optionType || null);
+            // Filters judge the rule's own signal candles: spot for a Spot-signal rule, the leg's
+            // contract for a CE+PE rule, otherwise the rule's instrument. The bar is the forming
+            // candle if one exists (filterBar decides), else the last closed ones.
+            const filterSymbol = rule.signalSource === 'SPOT' && rule.strikeSelection?.enabled
+                ? this.getSignalSourceInstrument(rule)?.symbol
+                : (this.isDualLegRule(rule) ? contract.symbol : this.signalSymbolFor(rule));
+            const direction = this.legDirection(rule, optType);
+            const forming = this.candleAggregator?.getActiveCandle?.(filterSymbol, rule.timeframe) || null;
+            const base = { ruleId: rule.id, legKey, symbol: contract.symbol, eventKind: 'clock', candle: this.decisionCandle(forming) };
+            if (this.entryNeedsHistory(rule) && !this.historyReady(filterSymbol, rule.timeframe)) {
+                this.emitSkipOnce({ ...base, reason: 'HISTORY_NOT_LOADED' });
+                continue;
+            }
+            const filters = this.entryFilterResult(rule, forming, legKey, filterSymbol, direction, { tickMode: true });
+            if (!filters.ok) {
+                this.emitSkipOnce({ ...base, action: 'BLOCKED', reason: 'FILTER_BLOCKED', filters: filters.values });
+                continue;
+            }
             await this.dispatchAlgoEntry(rule, null, {
                 legKey,
                 optionTypeOverride: rule.strikeSelection?.enabled ? optType : null,
-                preResolvedContract: contract.token ? contract : null
+                preResolvedContract: contract.token ? contract : null,
+                eventMeta: { kind: 'clock', receivedAt: Date.now(), boundaryMs: null, startedPerf: performance.now() },
+                trace: { trigger: { mode: rule.entryTrigger?.mode || 'IMMEDIATE' }, filters: filters.values }
             });
             placed = true;
         }
@@ -1620,7 +2126,7 @@ export class CentralSignalManager extends EventEmitter {
                         const result = await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, null, { legKey });
                         if (result?.status === 'SKIPPED' && result.error === 'Position already closed') {
                             this.activeEntries.delete(legKey);
-                            this.ruleStates.set(legKey, 'SQUARED_OFF');
+                            this.setLegState(legKey, 'SQUARED_OFF', 'SQUARE_OFF_TIME');
                         }
                         changed = true;
                     }
@@ -1632,7 +2138,7 @@ export class CentralSignalManager extends EventEmitter {
                 if (halted) {
                     for (const legKey of this.getLegKeys(rule)) {
                         if (LOCKABLE_STATES.has(this.ruleStates.get(legKey) || 'WAITING_FOR_START_TIME')) {
-                            this.ruleStates.set(legKey, 'RISK_LOCKED');
+                            this.setLegState(legKey, 'RISK_LOCKED', 'RISK_HALTED');
                             changed = true;
                         }
                     }
@@ -1676,7 +2182,8 @@ export class CentralSignalManager extends EventEmitter {
             signalSymbolOverride = null,
             candle,
             nowMinutes,
-            tickMode
+            tickMode,
+            eventMeta = null
         } = args;
         if (this.inFlightRules.has(legKey)) {
             // A closed candle happens once: check it as soon as the order finishes, never skip it.
@@ -1697,57 +2204,128 @@ export class CentralSignalManager extends EventEmitter {
         const direction = this.legDirection(rule, optionType);
         if (state === 'IN_POSITION') {
             if (nowMinutes >= squareOff) {
-                await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey });
-            } else if (this.evaluateExit(rule, candle, tickMode, signalSymbolOverride, direction)) {
-                await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey });
+                await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey, eventMeta });
+                this.syncAggregateRuleState(rule);
+                return;
             }
+            await this.tryLegExit({ rule, legKey, candle, tickMode, symbolOverride: signalSymbolOverride, direction, eventMeta });
             this.syncAggregateRuleState(rule);
+            // Never exit and enter on the same tick. After an exit the leg is already back to
+            // scanning; the next event (tick, candle close or the 1 s schedule clock) may enter,
+            // subject to the re-entry settings.
             return;
         }
 
         if (this.riskService?.canTrade?.() === false) {
-            if (LOCKABLE_STATES.has(state)) this.ruleStates.set(legKey, 'RISK_LOCKED');
+            if (LOCKABLE_STATES.has(state)) this.setLegState(legKey, 'RISK_LOCKED', 'RISK_HALTED');
             this.syncAggregateRuleState(rule);
             return;
         }
 
         if (nowMinutes >= squareOff) {
-            this.ruleStates.set(legKey, 'SQUARED_OFF');
+            this.setLegState(legKey, 'SQUARED_OFF', 'SQUARE_OFF_TIME');
             this.syncAggregateRuleState(rule);
             return;
         }
         if (nowMinutes < start) {
-            this.ruleStates.set(legKey, 'WAITING_FOR_START_TIME');
+            this.setLegState(legKey, 'WAITING_FOR_START_TIME', 'BEFORE_START_TIME');
             this.syncAggregateRuleState(rule);
             return;
         }
         if (nowMinutes >= noEntry) {
-            if (state !== 'MAX_TRADES_DONE') this.ruleStates.set(legKey, 'NO_NEW_ENTRIES');
+            if (state !== 'MAX_TRADES_DONE') this.setLegState(legKey, 'NO_NEW_ENTRIES', 'NO_NEW_ENTRY_TIME');
             this.syncAggregateRuleState(rule);
             return;
         }
         if (state === 'WAITING_FOR_START_TIME' || state === 'NO_NEW_ENTRIES') {
             state = this.maxEntriesReached(rule, legKey) ? 'MAX_TRADES_DONE' : 'SCANNING_GREEN_ENTRY';
-            this.ruleStates.set(legKey, state);
+            this.setLegState(legKey, state, 'START_TIME');
         }
 
-        if (state === 'SCANNING_GREEN_ENTRY' && this.canEnterNow(rule, legKey)) {
-            if (this.evaluateEntry(rule, candle, tickMode, legKey, signalSymbolOverride, direction)
-                && this.passesEntryFilters(rule, candle, legKey, signalSymbolOverride, direction)) {
-                await this.dispatchAlgoEntry(rule, candle, {
-                    legKey,
-                    optionTypeOverride: optionType,
-                    preResolvedContract
-                });
-            }
-        } else if (state === 'SCANNING_GREEN_ENTRY' && this.maxEntriesReached(rule, legKey)) {
-            this.ruleStates.set(legKey, 'MAX_TRADES_DONE');
-        }
+        await this.tryLegEntry({
+            rule, legKey, candle, tickMode, symbolOverride: signalSymbolOverride, direction,
+            optionType, preResolvedContract, eventMeta
+        });
         this.syncAggregateRuleState(rule);
     }
 
+    /**
+     * Check one scanning leg for an entry on this event and place it. Order of checks:
+     * history loaded -> entry rule fires -> re-entry settings -> entry filters -> order.
+     * Every skip after the rule fired is reported once per candle as an algo:decision.
+     */
+    async tryLegEntry({ rule, legKey, candle, tickMode, symbolOverride = null, direction = 'BULLISH', optionType = null, preResolvedContract = null, eventMeta = null }) {
+        if (this.ruleStates.get(legKey) !== 'SCANNING_GREEN_ENTRY' || this.inFlightRules.has(legKey)) return null;
+        if (this.maxEntriesReached(rule, legKey)) {
+            this.setLegState(legKey, 'MAX_TRADES_DONE', 'MAX_ENTRIES_REACHED');
+            return null;
+        }
+        const signalSymbol = this.signalSymbolFor(rule, candle, symbolOverride);
+        const base = {
+            ruleId: rule.id, legKey, symbol: preResolvedContract?.symbol || signalSymbol,
+            eventKind: eventMeta?.kind || (tickMode ? 'tick' : 'close'), candle: this.decisionCandle(candle)
+        };
+        if (this.entryNeedsHistory(rule) && !this.historyReady(signalSymbol, rule.timeframe)) {
+            this.emitSkipOnce({ ...base, reason: 'HISTORY_NOT_LOADED' });
+            return null;
+        }
+        const trigger = {};
+        if (!this.entrySignal(rule, candle, tickMode, symbolOverride, direction, trigger)) {
+            this.reportConfirmWait({ rule, legKey, candle, tickMode, symbolOverride, eventMeta, trigger });
+            return null;
+        }
+        // Never exit and enter on the same tick: an exit done while this tick was being handled
+        // (e.g. a stop loss on it) means the entry waits for a tick that arrives after the exit.
+        const exitTick = this.exitTickAt.get(legKey);
+        if (exitTick != null && eventMeta?.receivedAt != null && exitTick >= Number(eventMeta.receivedAt)) {
+            this.emitSkipOnce({ ...base, action: 'BLOCKED', reason: 'EXITED_THIS_TICK', trigger });
+            return null;
+        }
+        const block = this.reentryBlockReason(rule, legKey, this.isImmediateEntry(rule) ? null : candle?.time);
+        if (block) {
+            this.emitSkipOnce({ ...base, action: 'BLOCKED', reason: block, trigger });
+            return null;
+        }
+        const filters = this.entryFilterResult(rule, candle, legKey, symbolOverride, direction, { tickMode });
+        if (!filters.ok) {
+            this.emitSkipOnce({ ...base, action: 'BLOCKED', reason: 'FILTER_BLOCKED', trigger, filters: filters.values });
+            return null;
+        }
+        return this.dispatchAlgoEntry(rule, candle, {
+            legKey,
+            optionTypeOverride: optionType,
+            preResolvedContract,
+            eventMeta,
+            trace: { trigger, filters: filters.values }
+        });
+    }
+
+    /** Check one open leg for a rule exit on this event and place it. */
+    async tryLegExit({ rule, legKey, candle, tickMode, symbolOverride = null, direction = 'BULLISH', eventMeta = null }) {
+        if (this.ruleStates.get(legKey) !== 'IN_POSITION' || this.inFlightRules.has(legKey)) return null;
+        const trigger = {};
+        if (!this.evaluateExit(rule, candle, tickMode, symbolOverride, direction, trigger)) {
+            this.reportConfirmWait({ rule, legKey, candle, tickMode, symbolOverride, eventMeta, trigger });
+            return null;
+        }
+        if (rule.exitTrigger?.mode === 'INDICATOR' && candle?.time != null
+            && this.consumedCross.get(`${legKey}:EXIT`) === candle.time) {
+            this.emitSkipOnce({
+                ruleId: rule.id, legKey, symbol: this.signalSymbolFor(rule, candle, symbolOverride),
+                eventKind: eventMeta?.kind || (tickMode ? 'tick' : 'close'), candle: this.decisionCandle(candle),
+                action: 'BLOCKED', reason: 'CROSS_ALREADY_TRADED', trigger
+            });
+            return null;
+        }
+        if (this.needsMultiBarHistory(rule) && !this.historyReady(this.signalSymbolFor(rule, candle, symbolOverride), rule.timeframe)) {
+            // Exits still act (a missed exit is worse than one judged on fewer bars); say so.
+            trigger.historyLoaded = false;
+        }
+        return this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey, eventMeta, trace: { trigger } });
+    }
+
     async processSpotDualLeg(args) {
-        const { rule, pair, candle, nowMinutes, tickMode, eventSymbol, eventToken } = args;
+        const { rule, pair, candle, nowMinutes, tickMode, eventSymbol, eventToken, eventMeta = null } = args;
         const spotInst = this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
         const spotSym = String(spotInst?.symbol || '').trim().toUpperCase();
         const spotTok = String(spotInst?.token || '').trim();
@@ -1769,8 +2347,8 @@ export class CentralSignalManager extends EventEmitter {
 
         if (nowMinutes >= squareOff) {
             for (const k of [ceKey, peKey]) {
-                if (this.ruleStates.get(k) === 'IN_POSITION') await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey: k });
-                else this.ruleStates.set(k, 'SQUARED_OFF');
+                if (this.ruleStates.get(k) === 'IN_POSITION') await this.dispatchAlgoExit(rule, 'SQUARE_OFF_TIME', null, candle, { legKey: k, eventMeta });
+                else this.setLegState(k, 'SQUARED_OFF', 'SQUARE_OFF_TIME');
             }
             this.syncAggregateRuleState(rule);
             return;
@@ -1778,7 +2356,7 @@ export class CentralSignalManager extends EventEmitter {
 
         if (this.riskService?.canTrade?.() === false) {
             for (const k of [ceKey, peKey]) {
-                if (LOCKABLE_STATES.has(this.ruleStates.get(k) || 'WAITING_FOR_START_TIME')) this.ruleStates.set(k, 'RISK_LOCKED');
+                if (LOCKABLE_STATES.has(this.ruleStates.get(k) || 'WAITING_FOR_START_TIME')) this.setLegState(k, 'RISK_LOCKED', 'RISK_HALTED');
             }
             this.syncAggregateRuleState(rule);
             return;
@@ -1787,50 +2365,32 @@ export class CentralSignalManager extends EventEmitter {
         for (const k of [ceKey, peKey]) {
             const st = this.ruleStates.get(k) || 'WAITING_FOR_START_TIME';
             if (POSITION_STATES.has(st)) continue;
-            if (nowMinutes < start) this.ruleStates.set(k, 'WAITING_FOR_START_TIME');
-            else if (nowMinutes >= noEntry) this.ruleStates.set(k, 'NO_NEW_ENTRIES');
+            if (nowMinutes < start) this.setLegState(k, 'WAITING_FOR_START_TIME', 'BEFORE_START_TIME');
+            else if (nowMinutes >= noEntry) this.setLegState(k, 'NO_NEW_ENTRIES', 'NO_NEW_ENTRY_TIME');
             else if (st === 'WAITING_FOR_START_TIME' || st === 'NO_NEW_ENTRIES') {
-                this.ruleStates.set(k, this.maxEntriesReached(rule, k) ? 'MAX_TRADES_DONE' : 'SCANNING_GREEN_ENTRY');
+                this.setLegState(k, this.maxEntriesReached(rule, k) ? 'MAX_TRADES_DONE' : 'SCANNING_GREEN_ENTRY', 'START_TIME');
             }
-        }
-
-        const canScan = (k, optType) => this.ruleStates.get(k) === 'SCANNING_GREEN_ENTRY'
-            && this.canEnterNow(rule, k)
-            && (this.isImmediateEntry(rule) || this.lastExitedCandleTime.get(k) !== candle?.time)
-            && Boolean(pair[optType]);
-
-        if (this.isImmediateEntry(rule)) {
-            if (canScan(ceKey, 'CE') && this.passesEntryFilters(rule, candle, ceKey, spotInst?.symbol, 'BULLISH')) {
-                await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
-            }
-            if (canScan(peKey, 'PE') && this.passesEntryFilters(rule, candle, peKey, spotInst?.symbol, 'BEARISH')) {
-                await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
-            }
-            this.syncAggregateRuleState(rule);
-            return;
         }
 
         // Each leg follows the rule exactly: CE exits on the exit rule and enters on the entry
         // rule; PE uses both rules mirrored (red for green, open = high for open = low,
-        // cross down for cross up). Exits are checked first so a flip frees the other side.
+        // cross down for cross up). Exits are checked first so a flip frees the other side
+        // and the freed leg is checked for a new entry on this same event.
         const spotSymbol = spotInst?.symbol;
+        // A leg never exits and enters on the same tick; the other leg may (a CE -> PE flip).
+        const exitedNow = new Set();
         if (this.usesCandleExit(rule)) {
-            if (this.ruleStates.get(ceKey) === 'IN_POSITION' && this.evaluateExit(rule, candle, tickMode, spotSymbol, 'BULLISH')) {
-                await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: ceKey });
-            }
-            if (this.ruleStates.get(peKey) === 'IN_POSITION' && this.evaluateExit(rule, candle, tickMode, spotSymbol, 'BEARISH')) {
-                await this.dispatchAlgoExit(rule, 'ALGO_EXIT_TRIGGER', null, candle, { legKey: peKey });
+            for (const [k, direction] of [[ceKey, 'BULLISH'], [peKey, 'BEARISH']]) {
+                const res = await this.tryLegExit({ rule, legKey: k, candle, tickMode, symbolOverride: spotSymbol, direction, eventMeta });
+                if (res?.status === 'SUBMITTED') exitedNow.add(k);
             }
         }
-        if (canScan(ceKey, 'CE')
-            && this.evaluateEntry(rule, candle, tickMode, ceKey, spotSymbol, 'BULLISH')
-            && this.passesEntryFilters(rule, candle, ceKey, spotSymbol, 'BULLISH')) {
-            await this.dispatchAlgoEntry(rule, candle, { legKey: ceKey, optionTypeOverride: 'CE', preResolvedContract: pair.CE });
-        }
-        if (canScan(peKey, 'PE')
-            && this.evaluateEntry(rule, candle, tickMode, peKey, spotSymbol, 'BEARISH')
-            && this.passesEntryFilters(rule, candle, peKey, spotSymbol, 'BEARISH')) {
-            await this.dispatchAlgoEntry(rule, candle, { legKey: peKey, optionTypeOverride: 'PE', preResolvedContract: pair.PE });
+        for (const [k, optType, direction] of [[ceKey, 'CE', 'BULLISH'], [peKey, 'PE', 'BEARISH']]) {
+            if (!pair[optType] || exitedNow.has(k)) continue;
+            await this.tryLegEntry({
+                rule, legKey: k, candle, tickMode, symbolOverride: spotSymbol, direction,
+                optionType: optType, preResolvedContract: pair[optType], eventMeta
+            });
         }
         this.syncAggregateRuleState(rule);
     }
@@ -1847,16 +2407,30 @@ export class CentralSignalManager extends EventEmitter {
         const eventSymbol = String(event?.symbol || '').trim().toUpperCase();
         const eventToken = String(event?.symboltoken || '').trim();
         const candle = event?.candle;
+        // When the tick behind this event arrived (for tick -> order latency) and, for a close,
+        // the boundary it closed at.
+        const eventMeta = {
+            kind: isClose ? 'close' : 'tick',
+            receivedAt: event?.receivedAt ?? candle?.lastUpdated ?? Date.now(),
+            boundaryMs: event?.boundaryMs ?? null,
+            // Real (not simulated) clock, so a replay also measures processing time.
+            startedPerf: performance.now()
+        };
 
-        // Before a close is judged, make sure the series behind it holds the chart's past
-        // candles (a load that failed at startup, e.g. before the broker login, is retried here).
-        if (isClose && eventSymbol) {
+        // Past candles behind multi-bar rules: a missing load (e.g. it failed before the broker
+        // login) is restarted in the background. The decision never waits for it: an entry that
+        // needs history is skipped (and reported) until it is loaded; see tryLegEntry.
+        if (eventSymbol && this.historicalCandleService?.getCandles) {
             const historyRules = rules.filter((r) => this.isRuleActive(r)
                 && this.signalInterval(r) === event?.interval
                 && this.needsMultiBarHistory(r));
             if (historyRules.length > 0) {
                 const inst = this.instrumentForSymbol(event.symbol, historyRules);
-                if (inst) await this.ensureSignalHistory(inst, event.interval);
+                for (const tf of new Set(historyRules.map((r) => r.timeframe || event.interval))) {
+                    if (inst && !this.historyReady(inst.symbol, tf)) {
+                        void this.ensureSignalHistory(inst, tf).catch(() => {});
+                    }
+                }
             }
         }
 
@@ -1864,7 +2438,7 @@ export class CentralSignalManager extends EventEmitter {
             if (!this.isRuleActive(rule)) {
                 for (const k of this.getLegKeys(rule)) {
                     if (!POSITION_STATES.has(this.ruleStates.get(k))) {
-                        this.ruleStates.set(k, 'DISABLED');
+                        this.setLegState(k, 'DISABLED', 'RULE_DISABLED');
                     }
                 }
                 this.syncAggregateRuleState(rule);
@@ -1877,7 +2451,7 @@ export class CentralSignalManager extends EventEmitter {
                 const pair = await this.resolveBothStrikesForRule(rule, false);
 
                 if (rule.signalSource === 'SPOT') {
-                    await this.processSpotDualLeg({ rule, pair, candle, nowMinutes, tickMode, eventSymbol, eventToken });
+                    await this.processSpotDualLeg({ rule, pair, candle, nowMinutes, tickMode, eventSymbol, eventToken, eventMeta });
                     continue;
                 }
 
@@ -1912,7 +2486,8 @@ export class CentralSignalManager extends EventEmitter {
                         signalSymbolOverride: legContract.symbol,
                         candle,
                         nowMinutes,
-                        tickMode
+                        tickMode,
+                        eventMeta
                     });
                 }
                 continue;
@@ -1937,9 +2512,11 @@ export class CentralSignalManager extends EventEmitter {
                 optionType: rule.strikeSelection?.enabled ? rule.strikeSelection.optionType : null,
                 candle,
                 nowMinutes,
-                tickMode
+                tickMode,
+                eventMeta
             });
         }
+        if (isClose && this.pendingConfirmChecks.length) this.runConfirmChecks();
         this.emitStatusThrottled();
     }
 

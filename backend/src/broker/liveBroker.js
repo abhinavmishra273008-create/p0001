@@ -110,6 +110,14 @@ export class LiveBroker {
         return brokerCall('getOrderBook', () => sdk.getOrderBook(), { retryable: true, dedupeKey: key, cacheTtlMs: 5_000 });
     }
 
+    /** One order's status and average price (Angel "individual order details"), by unique order id. */
+    async getOrderStatus(uniqueOrderId) {
+        await this.sessionManager.getValidSession();
+        const sdk = this.sessionManager.getSdk();
+        if (typeof sdk?.indOrderDetails !== 'function') return { status: false, message: 'Order details unavailable' };
+        return brokerCall('orderStatus', () => sdk.indOrderDetails(String(uniqueOrderId)), { retryable: true });
+    }
+
     async getTradeBook() {
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();

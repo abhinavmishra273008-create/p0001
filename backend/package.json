@@ -8,6 +8,8 @@
     "build": "node -e \"process.exit(0)\"",
     "start": "node src/server.js",
     "test": "vitest run",
+    "replay": "node scripts/replayTicks.js",
+    "replay:verify": "node scripts/verifyReplay.js",
     "test:watch": "vitest"
   },
   "dependencies": {

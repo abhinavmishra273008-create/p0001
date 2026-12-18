@@ -22,14 +22,16 @@ describe('candles close on the clock', () => {
             expect(finals).toHaveLength(1);
             expect(finals[0]).toMatchObject({ time: T0 / 1000, open: 100, close: 104 });
 
-            // A late tick for the closed minute is folded into history and never re-signals.
+            // A late tick for the closed minute is dropped: the closed candle stays exactly as
+            // the rules saw it and the chart drew it, and it never re-signals.
             now.mockReturnValue(T0 + 60_400);
             agg.processTick({ symbol: 'NIFTY' }, { ltp: 99, exchangeTimestamp: T0 + 59_950 });
             agg.flushDueCandles(T0 + 70_000);
             expect(finals).toHaveLength(1);
             // The late packet (0.45s delay) did not push the close clock back.
             expect(agg.clockOffsetMs).toBeLessThan(100);
-            expect(agg.getHistory('NIFTY', 'ONE_MINUTE').at(-1)).toMatchObject({ low: 99 });
+            expect(agg.getHistory('NIFTY', 'ONE_MINUTE').at(-1)).toMatchObject({ low: 100, close: 104 });
+            expect(agg.lateTicksDropped).toBe(1);
             expect(agg.getActiveCandle('NIFTY', 'ONE_MINUTE')).toBeNull();
         } finally {
             now.mockRestore();

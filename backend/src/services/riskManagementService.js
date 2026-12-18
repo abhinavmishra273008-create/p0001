@@ -8,6 +8,9 @@ import { EventEmitter } from 'node:events';
 // re-checked against broker positions after their 5s cache has expired.
 const FAILED_EXIT_RETRY_MS = 2_000;
 const UNCERTAIN_EXIT_RECHECK_MS = 6_000;
+// A live entry's fill price normally arrives within a second or two (order stream or 1 s poll);
+// past this the interim price is kept so CTC / profit lock are never held back for long.
+const PENDING_FILL_MAX_MS = 20_000;
 
 function istDayKey(now = new Date()) {
     const parts = new Intl.DateTimeFormat('en-CA', {
@@ -33,6 +36,7 @@ export class RiskManagementService extends EventEmitter {
         this.positions = new Map();
         this.pendingExits = new Map();
         this.exitingSymbols = new Set();
+        this.inFlightByStrategy = new Map(); // symbol -> Set<strategyId>
         this.consecutiveSlHits = 0;
         this.halted = false;
         this.haltReason = null;
@@ -104,6 +108,64 @@ export class RiskManagementService extends EventEmitter {
 
     releaseExit(symbol) {
         this.exitingSymbols.delete(String(symbol || '').toUpperCase());
+    }
+
+    acquireStrategyInFlight(symbol, strategyId = 'algo1') {
+        const key = String(symbol || '').toUpperCase();
+        if (!key || !strategyId) return;
+        let set = this.inFlightByStrategy.get(key);
+        if (!set) {
+            set = new Set();
+            this.inFlightByStrategy.set(key, set);
+        }
+        set.add(String(strategyId));
+    }
+
+    releaseStrategyInFlight(symbol, strategyId = 'algo1') {
+        const key = String(symbol || '').toUpperCase();
+        const set = this.inFlightByStrategy.get(key);
+        if (!set) return;
+        set.delete(String(strategyId));
+        if (set.size === 0) this.inFlightByStrategy.delete(key);
+    }
+
+    getStrategyQuantity(symbol, strategyId = 'algo1') {
+        const key = String(symbol || '').toUpperCase();
+        const pos = this.positions.get(key);
+        if (!pos) return 0;
+        const owner = pos.strategyOwners?.[strategyId];
+        if (owner) return Math.max(0, Number(owner.quantity) || 0);
+        if (!pos.strategyOwners || Object.keys(pos.strategyOwners).length === 0) {
+            return strategyId === (pos.strategyId || 'algo1') ? Math.max(0, Number(pos.quantity) || 0) : 0;
+        }
+        return 0;
+    }
+
+    /**
+     * Checks whether any OTHER strategy already holds a position or has an in-flight order on `symbol`.
+     */
+    hasOtherStrategyExposure(symbol, strategyId = 'algo1') {
+        const key = String(symbol || '').toUpperCase();
+        if (!key) return { blocked: false, otherStrategyId: null, reason: null };
+        const pos = this.positions.get(key);
+        if (pos) {
+            const owners = pos.strategyOwners && Object.keys(pos.strategyOwners).length > 0
+                ? Object.values(pos.strategyOwners)
+                : [{ strategyId: pos.strategyId || 'algo1', quantity: pos.quantity }];
+            const other = owners.find((o) => o && o.strategyId && o.strategyId !== strategyId && Number(o.quantity) > 0);
+            if (other) {
+                return { blocked: true, otherStrategyId: other.strategyId, reason: 'OTHER_STRATEGY_HOLDS_POSITION' };
+            }
+        }
+        const inFlight = this.inFlightByStrategy.get(key);
+        if (inFlight) {
+            for (const otherId of inFlight) {
+                if (otherId !== strategyId) {
+                    return { blocked: true, otherStrategyId: otherId, reason: 'OTHER_STRATEGY_ORDER_IN_FLIGHT' };
+                }
+            }
+        }
+        return { blocked: false, otherStrategyId: null, reason: null };
     }
 
     /**
@@ -190,12 +252,28 @@ export class RiskManagementService extends EventEmitter {
      * an opposite-side order reduces it, closes it, or flips it to the other side with the
      * excess quantity. A manual SELL that closes a BUY must never be tracked as a new short.
      */
-    registerEntry({ symbol, side, quantity, entryPrice, exchange = 'NSE', token = '', productType = 'INTRADAY', accountId = 'PRIMARY' }) {
+    registerEntry({
+        symbol,
+        side,
+        quantity,
+        entryPrice,
+        exchange = 'NSE',
+        token = '',
+        productType = 'INTRADAY',
+        accountId = 'PRIMARY',
+        pendingFill = null,
+        entryPriceSource = null,
+        strategyId = 'algo1',
+        ruleId = null,
+        legId = null,
+        manageOwnStops = false
+    }) {
         this.resetDayIfNeeded();
         const key = String(symbol || '').toUpperCase();
         const normalizedSide = String(side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
         let qty = Math.abs(Number(quantity) || 0);
         const entry = Number(entryPrice) || 0;
+        const ownerKey = String(strategyId || 'algo1');
         if (!key || qty <= 0) return;
 
         const existing = this.positions.get(key);
@@ -203,7 +281,12 @@ export class RiskManagementService extends EventEmitter {
             const remaining = Number(existing.quantity) - qty;
             if (remaining > 0) {
                 existing.quantity = remaining;
-                this.record('POSITION_REDUCED', `${key} reduced by ${qty}; ${remaining} still open`, { symbol: key, quantity: remaining });
+                if (existing.strategyOwners?.[ownerKey]) {
+                    const nextOwnerQty = Math.max(0, Number(existing.strategyOwners[ownerKey].quantity || 0) - qty);
+                    if (nextOwnerQty > 0) existing.strategyOwners[ownerKey].quantity = nextOwnerQty;
+                    else delete existing.strategyOwners[ownerKey];
+                }
+                this.record('POSITION_REDUCED', `${key} reduced by ${qty}; ${remaining} still open`, { symbol: key, quantity: remaining, strategyId: ownerKey });
                 void this.persistNow();
                 return;
             }
@@ -216,11 +299,50 @@ export class RiskManagementService extends EventEmitter {
         }
         if (entry <= 0) return;
 
+        // A live entry whose fill price is not known yet starts at the interim price (the LTP the
+        // signal saw); applyFill() swaps in the broker's average price when the fill arrives.
+        const pending = pendingFill?.orderId
+            ? { orderId: String(pendingFill.orderId), uniqueOrderId: pendingFill.uniqueOrderId ? String(pendingFill.uniqueOrderId) : null, interimPrice: entry, quantity: qty, strategyId: ownerKey, at: Date.now() }
+            : null;
+        const source = pending ? 'INTERIM_LTP' : (entryPriceSource || 'ORDER_PRICE');
         const current = this.positions.get(key);
         if (current) {
             const totalQty = current.quantity + qty;
             current.entryPrice = ((current.entryPrice * current.quantity) + (entry * qty)) / totalQty;
             current.quantity = totalQty;
+            current.pendingFill = pending;
+            current.entryPriceSource = source;
+            if (!current.strategyOwners) {
+                const prevOwner = current.strategyId || 'algo1';
+                current.strategyOwners = {
+                    [prevOwner]: {
+                        strategyId: prevOwner,
+                        ruleId: current.ruleId || null,
+                        legId: current.legId || null,
+                        quantity: current.quantity - qty,
+                        entryPrice: current.entryPrice,
+                        manageOwnStops: Boolean(current.manageOwnStops)
+                    }
+                };
+            }
+            const prevSame = current.strategyOwners[ownerKey];
+            if (prevSame) {
+                const ownerTotal = Number(prevSame.quantity || 0) + qty;
+                prevSame.entryPrice = ((Number(prevSame.entryPrice || entry) * Number(prevSame.quantity || 0)) + (entry * qty)) / ownerTotal;
+                prevSame.quantity = ownerTotal;
+                if (ruleId) prevSame.ruleId = ruleId;
+                if (legId) prevSame.legId = legId;
+                prevSame.manageOwnStops = Boolean(manageOwnStops);
+            } else {
+                current.strategyOwners[ownerKey] = {
+                    strategyId: ownerKey,
+                    ruleId: ruleId || null,
+                    legId: legId || null,
+                    quantity: qty,
+                    entryPrice: entry,
+                    manageOwnStops: Boolean(manageOwnStops)
+                };
+            }
         } else {
             this.positions.set(key, {
                 symbol: key,
@@ -231,18 +353,91 @@ export class RiskManagementService extends EventEmitter {
                 token: String(token),
                 productType,
                 accountId: accountId || 'PRIMARY',
+                strategyId: ownerKey,
+                ruleId: ruleId || null,
+                legId: legId || null,
+                manageOwnStops: Boolean(manageOwnStops),
+                strategyOwners: {
+                    [ownerKey]: {
+                        strategyId: ownerKey,
+                        ruleId: ruleId || null,
+                        legId: legId || null,
+                        quantity: qty,
+                        entryPrice: entry,
+                        manageOwnStops: Boolean(manageOwnStops)
+                    }
+                },
                 registeredAt: Date.now(),
                 ctcArmed: false,
-                profitLockArmed: false
+                profitLockArmed: false,
+                pendingFill: pending,
+                entryPriceSource: source
             });
         }
 
         const position = this.positions.get(key);
-        if (!position.ctcArmed) position.stopLoss = this.initialStopLoss(position.side, position.entryPrice);
+        if (!position.ctcArmed && !manageOwnStops) position.stopLoss = this.initialStopLoss(position.side, position.entryPrice);
         this.record('POSITION_TRACKED', `${position.side} ${key} tracked for risk management`, {
-            symbol: key, entryPrice: position.entryPrice, quantity: position.quantity, stopLoss: position.stopLoss
+            symbol: key, entryPrice: position.entryPrice, quantity: position.quantity, stopLoss: position.stopLoss,
+            strategyId: ownerKey, ruleId: ruleId || null, legId: legId || null,
+            entryPriceSource: source,
+            ...(pending ? { note: `interim price (LTP at order time) until order ${pending.orderId} reports its fill; CTC and profit lock wait for the fill` } : {})
         });
         void this.persistNow();
+    }
+
+    /**
+     * The broker reported the average fill price of a pending live entry. The interim price is
+     * replaced (weighted by that order's quantity when the position was added to), the stop
+     * moves with it, and CTC / profit lock may arm from now on. False if no such order is pending.
+     */
+    applyFill({ symbol, orderId = null, uniqueOrderId = null, avgPrice }) {
+        const key = String(symbol || '').toUpperCase();
+        const position = this.positions.get(key);
+        const pending = position?.pendingFill;
+        const fill = Number(avgPrice);
+        if (!pending || !(fill > 0)) return false;
+        const matches = (orderId != null && String(orderId) === pending.orderId)
+            || (uniqueOrderId != null && pending.uniqueOrderId && String(uniqueOrderId) === pending.uniqueOrderId);
+        if (!matches) return false;
+        const interim = position.entryPrice;
+        const orderQty = Math.min(Number(pending.quantity) || position.quantity, position.quantity);
+        position.entryPrice = orderQty >= position.quantity
+            ? fill
+            : Number((((position.entryPrice * position.quantity) - (pending.interimPrice * orderQty) + (fill * orderQty)) / position.quantity).toFixed(4));
+        const pendingStrategyId = pending.strategyId || position.strategyId || 'algo1';
+        if (position.strategyOwners?.[pendingStrategyId]) {
+            position.strategyOwners[pendingStrategyId].entryPrice = fill;
+        }
+        position.pendingFill = null;
+        position.entryPriceSource = 'BROKER_FILL';
+        if (!position.ctcArmed && !position.manageOwnStops) position.stopLoss = this.initialStopLoss(position.side, position.entryPrice);
+        this.record('ENTRY_FILL_CONFIRMED', `${key} filled at ${fill} (interim ${interim}); stop ${position.stopLoss ?? 'off'}`, {
+            symbol: key, orderId: pending.orderId, interimPrice: interim, fillPrice: fill,
+            entryPrice: position.entryPrice, stopLoss: position.stopLoss, strategyId: pendingStrategyId, waitedMs: Date.now() - Number(pending.at || Date.now())
+        });
+        this.emit('risk:fill_confirmed', {
+            symbol: key,
+            orderId: pending.orderId,
+            uniqueOrderId: pending.uniqueOrderId,
+            avgPrice: fill,
+            strategyId: pendingStrategyId
+        });
+        void this.persistNow();
+        return true;
+    }
+
+    /** No fill price will come (gave up polling, rejected or cancelled): keep the interim price, unblock CTC / profit lock. */
+    abandonPendingFill({ symbol, orderId = null, reason = 'FILL_NOT_CONFIRMED' }) {
+        const key = String(symbol || '').toUpperCase();
+        const position = this.positions.get(key);
+        const pending = position?.pendingFill;
+        if (!pending || (orderId != null && String(orderId) !== pending.orderId)) return false;
+        position.pendingFill = null;
+        position.entryPriceSource = 'INTERIM_LTP_UNCONFIRMED';
+        logWarn(`RISK ${key}: ${reason}; entry price stays at the interim ${position.entryPrice}`, { symbol: key, orderId: pending.orderId });
+        this.record('ENTRY_FILL_UNCONFIRMED', `${key} ${reason}; using interim entry ${position.entryPrice}`, { symbol: key, orderId: pending.orderId, reason });
+        return true;
     }
 
     /**
@@ -255,6 +450,50 @@ export class RiskManagementService extends EventEmitter {
         const orderSide = String(side || '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
         const qty = Math.abs(Number(quantity) || 0);
         return position.side !== orderSide && qty > 0 && qty <= Number(position.quantity || 0);
+    }
+
+    removeStrategyPosition(symbol, strategyId = 'algo1', quantity = null, reason = 'ALGO_EXIT', exitPrice = null) {
+        const key = String(symbol || '').toUpperCase();
+        const position = this.positions.get(key);
+        if (!position) return;
+        const ownerKey = String(strategyId || 'algo1');
+        const owners = position.strategyOwners;
+        if (!owners || Object.keys(owners).length <= 1) {
+            if (!owners || owners[ownerKey] || (position.strategyId || 'algo1') === ownerKey) {
+                this.removePosition(key, reason, exitPrice);
+            }
+            return;
+        }
+        const owner = owners[ownerKey];
+        if (!owner) return;
+        const removeQty = quantity != null ? Math.min(Number(quantity) || 0, Number(owner.quantity) || 0) : Number(owner.quantity) || 0;
+        if (removeQty <= 0) return;
+        const refPrice = Number(exitPrice || position.lastLtp || 0);
+        if (reason !== 'SL_HIT' && refPrice > 0) {
+            const ownerPnl = position.side === 'BUY'
+                ? (refPrice - Number(owner.entryPrice || position.entryPrice)) * removeQty
+                : (Number(owner.entryPrice || position.entryPrice) - refPrice) * removeQty;
+            if (ownerPnl > 0) this.onProfitableExit();
+        }
+        owner.quantity = Math.max(0, Number(owner.quantity || 0) - removeQty);
+        if (owner.quantity <= 0) delete owners[ownerKey];
+        const remainingTotal = Object.values(owners).reduce((sum, o) => sum + Math.max(0, Number(o?.quantity || 0)), 0);
+        if (remainingTotal <= 0) {
+            this.removePosition(key, reason, exitPrice);
+            return;
+        }
+        position.quantity = remainingTotal;
+        const remainingOwners = Object.values(owners);
+        if (remainingOwners.length === 1) {
+            position.strategyId = remainingOwners[0].strategyId;
+            position.ruleId = remainingOwners[0].ruleId || null;
+            position.legId = remainingOwners[0].legId || null;
+            position.manageOwnStops = Boolean(remainingOwners[0].manageOwnStops);
+        }
+        this.record(reason, `${key} strategy ${ownerKey} closed (${removeQty}); ${remainingTotal} still held by other strategy`, {
+            symbol: key, strategyId: ownerKey, closedQty: removeQty, remainingQty: remainingTotal
+        });
+        void this.persistNow();
     }
 
     removePosition(symbol, reason, exitPrice = null) {
@@ -393,6 +632,33 @@ export class RiskManagementService extends EventEmitter {
         const price = Number(ltp);
         if (!Number.isFinite(price) || price <= 0) return;
         position.lastLtp = price;
+
+        // If every owner on this symbol manages its own per-strategy stops (e.g. haHold),
+        // let that strategy's state machine handle SL/phase exits. Global universal exit / Exit-All
+        // still close every position regardless of owner.
+        const owners = position.strategyOwners ? Object.values(position.strategyOwners).filter((o) => Number(o?.quantity) > 0) : [];
+        if (owners.length > 0 && owners.every((o) => o.manageOwnStops === true)) {
+            return;
+        }
+        // When both algo1 and a self-managed strategy (haHold) share this symbol,
+        // global SL/CTC/PL exits only algo1's quantity, never the other strategy's.
+        const managedOwners = owners.filter((o) => !o.manageOwnStops);
+        const selfManagedOwners = owners.filter((o) => o.manageOwnStops);
+        const exitTarget = (selfManagedOwners.length > 0 && managedOwners.length > 0)
+            ? {
+                ...position,
+                quantity: managedOwners.reduce((sum, o) => sum + Number(o.quantity || 0), 0),
+                entryPrice: managedOwners[0].entryPrice || position.entryPrice,
+                _partialStrategyId: managedOwners[0].strategyId
+            }
+            : position;
+        const placeScopedExit = async (reason) => {
+            if (exitTarget._partialStrategyId) {
+                const ok = await this.placeStrategyPartialExit(exitTarget, exitTarget._partialStrategyId, reason, price);
+                return ok;
+            }
+            return this.placeExit(position, reason, price);
+        };
         const settings = this.getSettings();
 
         // SL fires before CTC/profit lock (supports dynamic SL updates on already-open positions).
@@ -402,15 +668,15 @@ export class RiskManagementService extends EventEmitter {
             const effectiveSl = position.stopLoss != null
                 ? position.stopLoss
                 : (position.side === 'BUY'
-                    ? position.entryPrice - Number(settings.sl_points)
-                    : position.entryPrice + Number(settings.sl_points));
+                    ? exitTarget.entryPrice - Number(settings.sl_points)
+                    : exitTarget.entryPrice + Number(settings.sl_points));
             position.stopLoss = effectiveSl;
             const slHit = position.side === 'BUY'
                 ? price <= effectiveSl
                 : price >= effectiveSl;
             if (slHit) {
                 this.record('SL_HIT', `${key} stop loss hit`, { symbol: key, price, stopLoss: effectiveSl });
-                await this.placeExit(position, 'SL_HIT', price);
+                await placeScopedExit('SL_HIT');
                 return;
             }
         }
@@ -418,26 +684,34 @@ export class RiskManagementService extends EventEmitter {
         // Cost-to-cost: once price has moved `ctc_trigger_points` in favour, the stop moves
         // to entry ± `ctc_lock_points` (0 = exact cost). Never arm and exit on the same tick.
         // A trigger of 0 switches CTC off.
+        // Arming CTC / profit lock is measured from the entry price, so a live entry waits for
+        // its real fill price (the SL above keeps protecting on the interim price meanwhile).
+        // A fill that never reports within PENDING_FILL_MAX_MS keeps the interim price.
+        if (position.pendingFill && Date.now() - Number(position.pendingFill.at || 0) > PENDING_FILL_MAX_MS) {
+            this.abandonPendingFill({ symbol: key, reason: 'FILL_NOT_CONFIRMED_IN_TIME' });
+        }
+        if (position.pendingFill) return;
+
         const ctcTrigger = Number(settings.ctc_trigger_points || 0);
         if (settings.ctc_enabled && (ctcTrigger > 0 || position.ctcArmed)) {
             const trigger = ctcTrigger;
             const inProfitAtTrigger = position.side === 'BUY'
-                ? price >= position.entryPrice + trigger
-                : price <= position.entryPrice - trigger;
+                ? price >= exitTarget.entryPrice + trigger
+                : price <= exitTarget.entryPrice - trigger;
             if (!position.ctcArmed && inProfitAtTrigger) {
                 position.ctcArmed = true;
-                position.stopLoss = this.ctcStopPrice(position, settings);
+                position.stopLoss = this.ctcStopPrice(exitTarget, settings);
                 this.record('CTC_ACTIVE', `${key} cost-to-cost active; stop moved to ${position.stopLoss}`, {
-                    symbol: key, entryPrice: position.entryPrice, price, stopLoss: position.stopLoss
+                    symbol: key, entryPrice: exitTarget.entryPrice, price, stopLoss: position.stopLoss
                 });
             } else if (position.ctcArmed) {
-                const ctcStop = this.ctcStopPrice(position, settings);
+                const ctcStop = this.ctcStopPrice(exitTarget, settings);
                 position.stopLoss = ctcStop;
                 const backToStop = position.side === 'BUY'
                     ? price <= ctcStop
                     : price >= ctcStop;
                 if (backToStop) {
-                    await this.placeExit(position, 'CTC_COST_EXIT', price);
+                    await placeScopedExit('CTC_COST_EXIT');
                     return;
                 }
             }
@@ -447,14 +721,52 @@ export class RiskManagementService extends EventEmitter {
         // A trigger of 0 switches it off.
         const plTrigger = Number(settings.pl_trigger_amount || 0);
         if (settings.pl_enabled && (plTrigger > 0 || position.profitLockArmed)) {
-            const pnl = this.calculatePnl(position, price);
+            const pnl = this.calculatePnl(exitTarget, price);
             // Arms on one tick; any later tick at or below the lock amount exits at once.
             if (!position.profitLockArmed && pnl >= plTrigger) {
                 position.profitLockArmed = true;
                 this.record('LOCK_ARMED', `${key} profit lock armed`, { symbol: key, pnl, price });
             } else if (position.profitLockArmed && pnl <= Number(settings.pl_lock_amount || 0)) {
-                await this.placeExit(position, 'PROFIT_LOCK_EXIT', price);
+                await placeScopedExit('PROFIT_LOCK_EXIT');
             }
+        }
+    }
+
+    async placeStrategyPartialExit(exitTarget, strategyId, reason, ltp) {
+        const targetRouter = (exitTarget.accountId && exitTarget.accountId !== 'PRIMARY' && this.accountManager?.getAccount?.(exitTarget.accountId)?.brokerRouter)
+            || this.brokerRouter;
+        if (!targetRouter) return false;
+        const key = String(exitTarget.symbol || '').toUpperCase();
+        if (!this.tryAcquireExit(key)) return false;
+        const side = exitTarget.side === 'BUY' ? 'SELL' : 'BUY';
+        try {
+            const exitPrice = Number(ltp || exitTarget.lastLtp || exitTarget.entryPrice || 0);
+            const result = await targetRouter.placeOrder({
+                tradingsymbol: key,
+                symboltoken: exitTarget.token,
+                transactiontype: side,
+                exchange: exitTarget.exchange,
+                ordertype: 'MARKET',
+                producttype: exitTarget.productType,
+                quantity: exitTarget.quantity,
+                price: Number.isFinite(exitPrice) && exitPrice > 0 ? exitPrice : 0
+            }, { isExit: true });
+            const success = result && (result.status === true || result.status === 'success' || result.data?.orderid);
+            if (!success) return false;
+            this.removeStrategyPosition(key, strategyId, exitTarget.quantity, reason, exitPrice);
+            this.emit('risk:force_exit', {
+                symboltoken: exitTarget.token,
+                symbol: key,
+                accountId: exitTarget.accountId || 'PRIMARY',
+                strategyId,
+                reason,
+                exitPrice
+            });
+            if (reason === 'SL_HIT') this.onSlExit();
+            if (reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
+            return true;
+        } finally {
+            this.releaseExit(key);
         }
     }
 

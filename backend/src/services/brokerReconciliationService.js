@@ -49,6 +49,26 @@ export class BrokerReconciliationService {
             const keepExistingStop = existing?.stopLoss !== undefined && existing?.stopLoss !== null
                 && (existing.ctcArmed || Number(existing.entryPrice) === entryPrice);
             const liveLtp = Number(position.ltp || 0);
+            // Preserve per-strategy ownership split so broker reconciliation never lets
+            // one strategy absorb or exit another strategy's quantity.
+            let strategyOwners = existing?.strategyOwners ? { ...existing.strategyOwners } : null;
+            if (strategyOwners) {
+                const keys = Object.keys(strategyOwners);
+                const ownedSum = keys.reduce((sum, k) => sum + Math.max(0, Number(strategyOwners[k]?.quantity || 0)), 0);
+                if (ownedSum > 0 && ownedSum !== quantity) {
+                    let remaining = quantity;
+                    const scaled = {};
+                    keys.forEach((k, idx) => {
+                        const prev = strategyOwners[k];
+                        const share = idx === keys.length - 1
+                            ? Math.max(0, remaining)
+                            : Math.min(remaining, Math.round((Number(prev.quantity || 0) / ownedSum) * quantity));
+                        remaining -= share;
+                        if (share > 0) scaled[k] = { ...prev, quantity: share };
+                    });
+                    strategyOwners = scaled;
+                }
+            }
             this.riskService.positions.set(symbol, {
                 symbol,
                 side,
@@ -63,6 +83,11 @@ export class BrokerReconciliationService {
                 profitLockTick: existing?.profitLockTick,
                 ctcArmed: existing?.ctcArmed || false,
                 profitLockArmed: existing?.profitLockArmed || false,
+                ...(existing?.strategyId ? { strategyId: existing.strategyId } : {}),
+                ...(existing?.ruleId ? { ruleId: existing.ruleId } : {}),
+                ...(existing?.legId ? { legId: existing.legId } : {}),
+                ...(existing?.manageOwnStops ? { manageOwnStops: existing.manageOwnStops } : {}),
+                ...(strategyOwners ? { strategyOwners } : {}),
                 ...(existing?.accountId || position.accountId || position.accountid
                     ? { accountId: existing?.accountId || position.accountId || position.accountid }
                     : {})

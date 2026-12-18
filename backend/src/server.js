@@ -26,12 +26,17 @@ import { RiskManagementService } from './services/riskManagementService.js';
 import { SecureAccountStore } from './accounts/secureAccountStore.js';
 import { MultiAccountManager } from './accounts/multiAccountManager.js';
 import { CentralSignalManager } from './accounts/signalManager.js';
+import { HaHoldRuleStore } from './accounts/haHoldRuleStore.js';
+import { HaHoldManager } from './accounts/haHoldManager.js';
 import { DurableOrderStore } from './services/durableOrderStore.js';
 import { BrokerReconciliationService } from './services/brokerReconciliationService.js';
 import { isCorsOriginAllowed, isMutatingOriginAllowed } from './auth/requestSecurity.js';
 import { authenticateWebSocket } from './auth/wsAuth.js';
 import { AlgoRuleStore } from './accounts/algoRuleStore.js';
 import { buildPaperSnapshot } from './services/paperSnapshot.js';
+import { AutomationPipeline } from './automation/automationPipeline.js';
+import { TickRecorder } from './stream/tickRecorder.js';
+import { OrderFillTracker, unwrapOrderUpdate } from './services/orderFillTracker.js';
 import { readFile } from 'node:fs/promises';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -179,6 +184,9 @@ function subscribeInstrument(instrument) {
 }
 
 const algoRuleStore = new AlgoRuleStore();
+const haHoldRuleStore = new HaHoldRuleStore(undefined, {
+    defaultRiskProvider: () => indicatorSettingsStore.getSettings?.('default', 'default')?.settings?.risk || null
+});
 const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
 
 const signalManager = new CentralSignalManager({
@@ -192,8 +200,41 @@ const signalManager = new CentralSignalManager({
     candleAggregator,
     historicalCandleService,
     optionChainService,
+    subscribeSymbol: (instrument) => subscribeInstrument(instrument),
+    strategyId: 'algo1',
+    allowSameContractAcrossStrategies: () => haHoldRuleStore.getSettings().allowSameContractAcrossStrategies
+});
+const haHoldManager = new HaHoldManager({
+    accountManager,
+    primaryRouter: brokerRouter,
+    instrumentService,
+    getLatestTicks: getLatestTickRecord,
+    riskService: riskManagementService,
+    ruleStore: haHoldRuleStore,
+    indicatorStore: indicatorSettingsStore,
+    candleAggregator,
+    historicalCandleService,
+    optionChainService,
     subscribeSymbol: (instrument) => subscribeInstrument(instrument)
 });
+// The one tick -> risk -> candles -> rules path (the tick replay runs the same object).
+const tickRecorder = new TickRecorder({ dir: path.join(process.cwd(), '.data', 'ticks'), enabled: env.TICK_RECORD });
+const automationPipeline = new AutomationPipeline({
+    candleAggregator,
+    signalManager,
+    extraManagers: [haHoldManager],
+    riskService: riskManagementService,
+    tickRecorder
+}).start();
+// Live entries: the broker's average fill price replaces the interim entry price (order stream, else a 1 s poll).
+const orderFillTracker = new OrderFillTracker({
+    riskService: riskManagementService,
+    getRouter: (accountId) => (accountId && accountId !== 'PRIMARY'
+        ? accountManager.accounts.get(accountId)?.brokerRouter
+        : brokerRouter) || null
+});
+accountManager.setFillTracker(orderFillTracker);
+
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const dashboardSessions = createDashboardSessionStore({
     ttlMs: SESSION_TTL_MS,
@@ -220,13 +261,9 @@ const streamClient = new SmartStreamClient(sessionManager, {
         const liveLtp = Number(tick?.ltp || 0);
         paperBroker.updateLtp?.(symbol.symbol, liveLtp);
         accountManager.updatePaperLtp(symbol.symbol, liveLtp);
-        if (liveLtp > 0) {
-            void riskManagementService.processTick(symbol.symbol, liveLtp).catch((error) => {
-                logError('Risk tick processing failed', { symbol: key, error: error instanceof Error ? error.message : String(error) });
-            });
-        }
-        // Emits candle:update, which is what streams the live bar to charts.
-        candleAggregator.processTick(symbol, tick);
+        // Recorder -> risk stops -> candle aggregator (emits candle:update, which streams the
+        // live bar to charts) -> rules, one event at a time per symbol.
+        automationPipeline.ingestTick(symbol, tick, now);
     },
     onStatus: (state) => {
         feedHealthManager.onBrokerStateChange(state);
@@ -239,7 +276,10 @@ const streamClient = new SmartStreamClient(sessionManager, {
 const orderStreamClient = new OrderStreamClient(sessionManager, {
     onStatus: (state) => logInfo('Angel order stream state', { state }),
     onUpdate: (update) => {
-        void durableOrderStore.applyOrderUpdate(update).then((intent) => {
+        // Angel nests the order under `orderData`; the fill tracker and the order store read it flat.
+        orderFillTracker.handleOrderUpdate(update);
+        const flat = unwrapOrderUpdate(update) || update;
+        void durableOrderStore.applyOrderUpdate(flat).then((intent) => {
             if (!intent) return;
             // Risk tracking already netted this order when it was placed; the broker's
             // position book now has the real fill, so reconcile against it.
@@ -292,6 +332,7 @@ function publishChart(socket, symbolRef, interval, canonical, { allowBroker = tr
         if (socket.readyState === 1) socket.send(JSON.stringify(payload));
     };
     const local = localChartCandles(canonical, interval);
+    automationPipeline.compareChartCandles(canonical, interval, local, 'chart (live history)');
     if (local.length > 0 && retryCount === 0) {
         send({
             type: 'chart:init',
@@ -311,6 +352,8 @@ function publishChart(socket, symbolRef, interval, canonical, { allowBroker = tr
         allowBroker
     }).then((result) => {
         const candles = Array.isArray(result?.candles) ? result.candles.slice(-chartCandleLimit(interval)) : [];
+        // Debug check: the chart must show the closed candles the automation judged (logged loudly if not).
+        automationPipeline.compareChartCandles(canonical, interval, candles, `chart (${result?.source || 'history'})`);
         if (candles.length > 0 && (candles.length > local.length || result.source === 'broker-once' || result.source === 'disk')) {
             send({
                 type: 'chart:init',
@@ -422,6 +465,7 @@ async function syncBrokerSubscriptions() {
         // Automation, risk-managed and paper positions need ticks even when no
         // chart or watchlist row shows them (the watchlist only holds what the user added).
         for (const inst of signalManager.getRequiredInstruments()) add(inst);
+        for (const inst of haHoldManager.getRequiredInstruments()) add(inst);
         for (const pos of riskManagementService.positions.values()) {
             add({ symbol: pos.symbol, token: pos.token, exchange: pos.exchange });
         }
@@ -460,8 +504,8 @@ async function syncBrokerSubscriptions() {
 }
 
 // Wire Candle Aggregator broadcasts to subscribed chart clients
+// (Rules get candle events from automationPipeline, in order, one at a time per symbol.)
 candleAggregator.on('candle:update', ({ symbol, interval, candle }) => {
-    void signalManager.processCandleEvent({ type: 'candle:tick', symbol, interval, candle });
     const key = `${symbol}:${interval}`;
     const payload = JSON.stringify({
         type: 'chart:update',
@@ -480,7 +524,6 @@ candleAggregator.on('candle:update', ({ symbol, interval, candle }) => {
 });
 
 candleAggregator.on('candle:final', (event) => {
-    void signalManager.processCandleEvent({ type: 'candle:final', symbol: event.symbol, interval: event.interval, candle: event.candle });
     const key = `${event.symbol}:${event.interval}`;
     const payload = JSON.stringify({
         type: 'candle:final',
@@ -597,14 +640,19 @@ async function bootstrap() {
     if (!env.ENABLE_TRADING) {
         logInfo('Live trading is disabled. Paper mode only until ENABLE_TRADING=true.');
     }
+    if (env.TICK_RECORD) {
+        logInfo('Tick recording is on: raw ticks go to .data/ticks/<SYMBOL>-<date>.jsonl');
+    }
     await candleAggregator.init();
     // Close candles on the clock so candle-close rules fire at the exact close.
     candleAggregator.startCloseClock();
     await riskManagementService.init();
     await signalManager.init();
+    await haHoldManager.init();
     // Move every enabled rule (both CE and PE legs) through start / no-entry /
     // square-off times on the clock, even before a leg's first candle.
     signalManager.startScheduleClock(1_000);
+    haHoldManager.startScheduleClock(1_000);
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
@@ -696,6 +744,9 @@ async function bootstrap() {
         indicatorSettingsStore,
         accountManager,
         signalManager,
+        haHoldManager,
+        haHoldRuleStore,
+        tickRecorder,
         riskManagementService,
         durableOrderStore,
         algoRuleStore,
@@ -846,11 +897,15 @@ async function bootstrap() {
         accountManager.stopPolling();
         clearInterval(reconciliationTimer);
         signalManager.stopScheduleClock();
+        haHoldManager.stopScheduleClock();
         candleAggregator.stopCloseClock();
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();
         orderStreamClient.stop();
+        orderFillTracker.stop();
+        automationPipeline.stop();
+        await tickRecorder.flush();
         await indicatorSettingsStore.flush?.();
         await app.close();
         process.exit(0);
@@ -978,6 +1033,17 @@ signalManager.on('algo:status', (status) => {
         if (client.readyState === 1) client.send(payload);
     }
     // Automated entries/exits change positions, P&L and the order book.
+    if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
+        scheduleAccountSnapshot();
+        scheduleSubscriptionSync();
+    }
+});
+
+haHoldManager.on('haHold:status', (status) => {
+    const payload = JSON.stringify(status);
+    for (const client of wsClients) {
+        if (client.readyState === 1) client.send(payload);
+    }
     if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
         scheduleAccountSnapshot();
         scheduleSubscriptionSync();

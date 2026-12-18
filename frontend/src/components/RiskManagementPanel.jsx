@@ -142,12 +142,18 @@ function Toggle({ checked, onChange, children }) {
  * (manual and automated). `risk` is the live status from the backend (settings, day P&L,
  * halt state, tracked positions); `onChanged` reloads it after an action.
  * The parent can call `ref.current.saveIfDirty()` to save unsaved edits with its own save.
+ * `onFormChange(form)` reports the form as edited (saved or not), e.g. to warn about a rule
+ * that relies on a stop loss.
  */
-export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ risk = null, onChanged = null }, ref) {
+export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ risk = null, onChanged = null, onFormChange = null }, ref) {
     const [form, setForm] = useState(DEFAULT_RISK);
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState(null);
     const dirtyRef = useRef(false);
+
+    useEffect(() => {
+        onFormChange?.(form);
+    }, [form, onFormChange]);
 
     // Follow the saved settings until the user starts editing.
     useEffect(() => {

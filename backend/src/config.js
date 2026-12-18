@@ -18,6 +18,8 @@ const envSchema = z.object({
         .refine((key) => !key.startsWith('generate-with'), 'replace the placeholder from .env.example with a generated key')
         .optional(),
     ENABLE_TRADING: z.string().default('false'),
+    // Record every raw tick to .data/ticks/<SYMBOL>-<IST date>.jsonl for replay (scripts/replayTicks.js).
+    TICK_RECORD: z.string().default('false'),
     MAX_ORDER_QTY: z.coerce.number().int().nonnegative().default(0),
     MAX_ORDER_VALUE: z.coerce.number().nonnegative().default(0),
     INSTRUMENT_MASTER_URL: z.string().url().default('https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json'),
@@ -35,5 +37,6 @@ export const allowedOrigins = (parsed.data.FRONTEND_ORIGIN || '')
 export const env = {
     ...parsed.data,
     ENABLE_TRADING: parsed.data.ENABLE_TRADING === 'true',
+    TICK_RECORD: parsed.data.TICK_RECORD === 'true',
     TRUST_PROXY: parsed.data.TRUST_PROXY === 'true',
 };

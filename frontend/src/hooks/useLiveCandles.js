@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sameBar, sanitizeCandles } from '../lib/indicators';
+import { applyClosedCandle, applyTickToBar, bucketTime, sameBar, sanitizeCandles } from '../lib/indicators';
 import { sameSymbol } from '../lib/symbols';
 
 const TICK_MAX_AGE_MS = 12_000;
@@ -10,8 +10,11 @@ const TICK_MAX_AGE_MS = 12_000;
  * - Subscribes the backend chart room for symbol/interval and loads history
  *   from `chart:init` / `chart:reconciled`.
  * - Server candle events are coalesced to one paint per animation frame.
- * - Live ticks for the symbol build the forming bar; when a tick opens a new
- *   bucket the finished bar moves into history in the same render.
+ * - A candle the server closed (candle:final) replaces the chart's bar exactly, so the
+ *   chart shows the candle the automation judged; a difference is logged as an error.
+ * - Live ticks only move the close / high / low of the server's forming bar between
+ *   server updates. They never open a new bar (the server's candle:update does, with
+ *   the true first tick as its open) and never change a closed bar.
  * - Switching timeframe on the same symbol keeps the old bars on screen until
  *   the new history arrives, and ignores ticks meanwhile (wrong bucket size).
  *
@@ -62,7 +65,6 @@ export function useLiveCandles({
         const isSameSymbol = sameSymbol(prevSymbolRef.current, symbol);
         prevSymbolRef.current = symbol;
         switchingRef.current = isSameSymbol;
-        const span = INTERVAL_SECONDS[interval] || 60;
 
         subscribeChart(symbol, interval, {
             exchange: exchange || undefined,
@@ -87,7 +89,14 @@ export function useLiveCandles({
                 switchingRef.current = false;
                 setNotice('');
                 if (event.type === 'candle:final') {
-                    setCandles((prev) => mergeLiveCandle(prev, event.candle, span));
+                    const shown = liveRef.current?.time === event.candle?.time ? liveRef.current : null;
+                    setCandles((prev) => {
+                        const { rows, mismatch } = applyClosedCandle(shown ? [...prev, shown] : prev, event.candle);
+                        if (mismatch) {
+                            console.error(`[chart] closed ${interval} candle of ${symbol} differs from the bar the chart had built`, mismatch);
+                        }
+                        return rows;
+                    });
                 }
                 pending = event.candle;
                 if (paintFrame) return;
@@ -131,9 +140,9 @@ export function useLiveCandles({
 
         const bucket = bucketTime(raw.exchangeTimestamp || tick.updatedAt || Date.now(), interval);
         const prev = liveRef.current;
-        if (prev && bucket > prev.time) {
-            setCandles((rows) => mergeLiveCandle(rows, prev, INTERVAL_SECONDS[interval] || 60));
-        }
+        // Only the server opens and closes bars: a tick for another minute, or for a bar the
+        // server already closed, waits for the server's own update.
+        if (!prev || bucket !== prev.time || prev.status === 'finalized') return;
         const next = applyTickToBar(prev, ltp, bucket);
         if (!sameBar(prev, next)) setLive(next);
     }, [active, tick, interval, setLive]);
