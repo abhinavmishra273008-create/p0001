@@ -7,6 +7,9 @@ import { brokerCall } from '../broker/angelRateGate.js';
 import { buildPaperSnapshot } from '../services/paperSnapshot.js';
 import { readTickFile } from '../stream/tickRecorder.js';
 import { toEpochMs } from '../stream/candleAggregator.js';
+import { DEFAULT_ALGO_RULE } from '../accounts/algoRuleStore.js';
+import { DEFAULT_HA_HOLD_RULE } from '../accounts/haHoldRuleStore.js';
+import { loadRecordingForReplay, runRecordingBacktest } from '../automation/recordingBacktest.js';
 import crypto from 'node:crypto';
 
 const candleSchema = z.object({
@@ -1237,6 +1240,14 @@ export async function registerApiRoutes(app, deps) {
         }
     };
 
+    // One replay test at a time (each runs up to two worker threads).
+    let backtestRunning = false;
+    const recorderState = () => deps.tickRecorder?.getState?.() || {
+        recording: Boolean(deps.tickRecorder?.enabled),
+        buffered: Number(deps.tickRecorder?.buffered || 0),
+        errors: Number(deps.tickRecorder?.errors || 0)
+    };
+
     app.get('/api/recorder/status', async () => {
         const [tickFiles, snapFiles] = await Promise.all([
             listDirFiles(TICKS_DIR, 'ticks', '.jsonl'),
@@ -1245,23 +1256,146 @@ export async function registerApiRoutes(app, deps) {
         const files = [...snapFiles, ...tickFiles].sort((a, b) => b.updatedAt - a.updatedAt);
         return {
             ok: true,
-            recording: Boolean(deps.tickRecorder?.enabled),
-            buffered: Number(deps.tickRecorder?.buffered || 0),
-            errors: Number(deps.tickRecorder?.errors || 0),
+            ...recorderState(),
+            backtestRunning,
             files
         };
     });
 
-    app.post('/api/recorder/toggle', async (request) => {
-        const body = z.object({ enabled: z.boolean() }).parse(request.body || {});
-        if (deps.tickRecorder) {
-            deps.tickRecorder.enabled = body.enabled;
-            if (!body.enabled) {
-                await deps.tickRecorder.flush();
+    app.post('/api/recorder/toggle', async (request, reply) => {
+        const body = z.object({
+            enabled: z.boolean(),
+            // Symbols to keep subscribed (and so recorded) while recording, even off-screen.
+            symbols: z.array(z.string().min(1)).max(20).optional()
+        }).parse(request.body || {});
+        if (!deps.tickRecorder) return reply.status(503).send({ ok: false, error: 'Tick recorder unavailable' });
+        let pinned;
+        const unknownSymbols = [];
+        if (body.symbols) {
+            pinned = [];
+            for (const raw of body.symbols) {
+                const ref = deps.instrumentService?.getBySymbol?.(raw.trim().toUpperCase()) || deps.instrumentService?.getBySymbol?.(raw.trim());
+                if (ref?.token) pinned.push({ symbol: ref.symbol, token: String(ref.token), exchange: ref.exchange });
+                else unknownSymbols.push(raw);
             }
         }
-        logInfo('Live tick recorder toggled', { enabled: Boolean(deps.tickRecorder?.enabled) });
-        return { ok: true, recording: Boolean(deps.tickRecorder?.enabled) };
+        if (deps.tickRecorder.setEnabled) await deps.tickRecorder.setEnabled(body.enabled, pinned);
+        else {
+            deps.tickRecorder.enabled = body.enabled;
+            if (!body.enabled) await deps.tickRecorder.flush();
+        }
+        deps.syncSubscriptions?.();
+        const state = recorderState();
+        logInfo('Live tick recorder toggled', { enabled: state.recording, pinned: (state.pinned || []).map((p) => p.symbol) });
+        // Unknown symbols are not kept subscribed; everything already streaming is still recorded.
+        return { ok: true, ...state, unknownSymbols };
+    });
+
+    // Replay a recording through the real Algo 1 / Algo 2 engines (paper, simulated clock,
+    // each algo alone in a worker thread). Works any time, also after market hours.
+    app.post('/api/recorder/backtest', async (request, reply) => {
+        const body = z.object({
+            type: z.enum(['ticks', 'recordings']),
+            name: z.string().min(1),
+            // Saved rule id, 'default' for the default rule, null / omitted to skip that algo.
+            algo1RuleId: z.string().min(1).nullable().optional(),
+            haHoldRuleId: z.string().min(1).nullable().optional()
+        }).parse(request.body || {});
+        const name = safeFileName(body.name);
+        if (!name) return reply.status(400).send({ ok: false, error: 'Invalid recording path' });
+        if (!body.algo1RuleId && !body.haHoldRuleId) {
+            return reply.status(400).send({ ok: false, error: 'Pick Algo 1 and/or Algo 2 to test.' });
+        }
+        if (backtestRunning) {
+            return reply.status(409).send({ ok: false, error: 'A replay test is already running. Wait for it to finish.' });
+        }
+
+        const pickRule = async (id, store, fallback) => {
+            if (!id) return null;
+            if (id === 'default') return { ...fallback, id: fallback.id };
+            const rules = (await store?.list?.()) || [];
+            const found = rules.find((r) => r.id === id);
+            if (!found) throw Object.assign(new Error(`Saved rule "${id}" not found.`), { statusCode: 404 });
+            return found;
+        };
+
+        backtestRunning = true;
+        try {
+            const algo1Rule = await pickRule(body.algo1RuleId, deps.algoRuleStore, DEFAULT_ALGO_RULE);
+            const haHoldRule = await pickRule(body.haHoldRuleId, deps.haHoldRuleStore, DEFAULT_HA_HOLD_RULE);
+            const instrumentFor = (symbol) => deps.instrumentService?.getBySymbol?.(symbol) || null;
+            const filePath = path.join(body.type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR, name);
+            let recording;
+            try {
+                recording = await loadRecordingForReplay({ type: body.type, filePath, instrumentFor });
+            } catch (error) {
+                return reply.status(404).send({ ok: false, error: error instanceof Error ? error.message : 'Recording not found' });
+            }
+            const instrument = instrumentFor(recording.symbol);
+            // Past 1-minute candles before the recording (from the disk cache only, no broker
+            // call) so indicators and Heikin-Ashi start from the same bars the chart had.
+            let seedBars = [];
+            if (recording.source === 'ticks' && recording.token && deps.historicalCandleService?.getCandles) {
+                try {
+                    const res = await deps.historicalCandleService.getCandles({
+                        exchange: recording.exchange,
+                        symboltoken: recording.token,
+                        interval: 'ONE_MINUTE',
+                        symbol: recording.symbol,
+                        allowBroker: false
+                    });
+                    seedBars = Array.isArray(res) ? res : (res?.candles || []);
+                } catch {
+                    seedBars = [];
+                }
+            }
+            const settings = deps.indicatorSettingsStore?.getSettings?.('default', 'default')?.settings || {};
+            // The account's capital, so "% of capital" profit targets mean the same as live.
+            let capital = null;
+            try {
+                capital = Number(await deps.riskManagementService?.getDayCapital?.()) || null;
+            } catch {
+                capital = null;
+            }
+            const result = await runRecordingBacktest({
+                recording,
+                algo1Rule,
+                haHoldRule,
+                settings,
+                haHoldSettings: deps.haHoldRuleStore?.getSettings?.() || null,
+                instrument,
+                seedBars,
+                capital
+            });
+            const describe = (rule, label) => (rule ? {
+                id: rule.id,
+                label,
+                lots: rule.lots,
+                chartType: rule.chartType,
+                entryMode: rule.entryTrigger?.mode || null,
+                exitMode: rule.exitTrigger?.mode || null,
+                schedule: rule.schedule,
+                haHold: rule.haHold || null
+            } : null);
+            logInfo('Replay test finished', {
+                file: name, symbol: result.symbol, ticks: result.ticks,
+                algo1Trades: result.algo1?.trades?.length ?? null, haHoldTrades: result.haHold?.trades?.length ?? null
+            });
+            return {
+                ok: true,
+                ...result,
+                rules: {
+                    algo1: describe(algo1Rule, body.algo1RuleId === 'default' ? 'Default Algo 1 rule' : algo1Rule?.id),
+                    haHold: describe(haHoldRule, body.haHoldRuleId === 'default' ? 'Default HA Hold rule' : haHoldRule?.id)
+                }
+            };
+        } catch (error) {
+            const status = Number(error?.statusCode) || 500;
+            if (status >= 500) logError('Replay test failed', { file: name, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(status).send({ ok: false, error: error instanceof Error ? error.message : 'Replay test failed' });
+        } finally {
+            backtestRunning = false;
+        }
     });
 
     app.post('/api/recorder/snapshot', async (request, reply) => {

@@ -18,8 +18,15 @@ export const DEFAULT_HA_HOLD_RISK = {
     ctc_lock_points: 0,
     pl_enabled: false,
     pl_trigger_amount: 1000,
-    pl_lock_amount: 500
+    pl_lock_amount: 500,
+    // Algo 2 universal profit: once all of today's Algo 2 trades (closed + open) make this much,
+    // every Algo 2 position is closed and Algo 2 takes no new entry until the next day.
+    // AMOUNT = rupees, PERCENT = % of trading capital. 0 = off.
+    universal_profit_mode: 'AMOUNT',
+    universal_profit_value: 0
 };
+
+export const HA_HOLD_UNIVERSAL_PROFIT_MODES = ['AMOUNT', 'PERCENT'];
 
 export const DEFAULT_HA_HOLD_SETTINGS = {
     allowSameContractAcrossStrategies: false,
@@ -142,7 +149,11 @@ export function normalizeHaHoldRisk(raw = {}, fallback = DEFAULT_HA_HOLD_RISK) {
         ctc_lock_points: num(raw.ctc_lock_points, base.ctc_lock_points, 0),
         pl_enabled: raw.pl_enabled !== undefined ? Boolean(raw.pl_enabled) : Boolean(base.pl_enabled),
         pl_trigger_amount: num(raw.pl_trigger_amount, base.pl_trigger_amount, 0),
-        pl_lock_amount: num(raw.pl_lock_amount, base.pl_lock_amount, 0)
+        pl_lock_amount: num(raw.pl_lock_amount, base.pl_lock_amount, 0),
+        universal_profit_mode: HA_HOLD_UNIVERSAL_PROFIT_MODES.includes(raw.universal_profit_mode)
+            ? raw.universal_profit_mode
+            : (HA_HOLD_UNIVERSAL_PROFIT_MODES.includes(base.universal_profit_mode) ? base.universal_profit_mode : 'AMOUNT'),
+        universal_profit_value: num(raw.universal_profit_value, base.universal_profit_value ?? 0, 0)
     };
 }
 

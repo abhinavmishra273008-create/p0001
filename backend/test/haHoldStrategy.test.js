@@ -583,3 +583,115 @@ describe('Algo 2 – HA Hold Strategy (Replay Harness, Paper Mode)', () => {
         }
     });
 });
+
+describe('HA Hold live fill price', () => {
+    it('moves the open trade\'s cost levels and its BUY trade-log row to the broker fill price', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'hh-fill-'));
+        const manager = new HaHoldManager({ stateFile: path.join(dir, 'ha-hold-state.json') });
+        try {
+            const sym = 'NIFTY26DEC24500CE';
+            manager.activeEntries.set('hh-1', {
+                symbol: sym, orderId: 'o1', costPrice: 100, entryPrice: 100, costBufferPts: 1, armPts: 5, fillConfirmed: false
+            });
+            manager.tradeLog.push(
+                { legKey: 'hh-1', symbol: sym, side: 'BUY', price: 90, time: 1 },
+                { legKey: 'hh-1', symbol: sym, side: 'SELL', price: 95, time: 2 },
+                { legKey: 'hh-1', symbol: sym, side: 'BUY', price: 100, time: 3 }
+            );
+
+            manager.handleFillConfirmed({ symbol: sym, orderId: 'o1', avgPrice: 100.6, strategyId: 'haHold' });
+            await manager.stateWriteQueue;
+
+            const entry = manager.activeEntries.get('hh-1');
+            expect(entry.costPrice).toBe(100.6);
+            expect(entry.costLevel).toBe(101.6);
+            expect(entry.armLevel).toBe(105.6);
+            expect(entry.fillConfirmed).toBe(true);
+            expect(manager.tradeLog.map((t) => t.price)).toEqual([90, 95, 100.6]);
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('Algo 2 universal profit (₹ or % of capital)', () => {
+    const SYM = 'NIFTY26DEC24500CE';
+    // Enter at 102 on the first green HA tick (75 qty), arm at 108, then reach 110: P&L 600.
+    const runToSixHundred = async (rig) => {
+        rig.seedBars(SYM, [{ time: Math.floor(istMs('09:20') / 1000), open: 100, high: 100, low: 100, close: 100 }]);
+        await rig.feedTick(SYM, 100, istMs('09:21', 1));
+        await rig.feedTick(SYM, 102, istMs('09:21', 5));
+        await rig.feedTick(SYM, 108, istMs('09:21', 15));
+        expect(rig.haHold.activeEntries.get('hh-1')?.phase).toBe(HA_HOLD_PHASES.HOLD);
+        expect(rig.haHold.universalHit).toBeNull();
+        await rig.feedTick(SYM, 110, istMs('09:21', 30));
+    };
+
+    it('₹ target: closes the position at the target and takes no new entry today; a changed target lets it trade again', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'hh-up-amount-'));
+        const rig = createReplayRig({ dir, haHoldSettings: { risk: { universal_profit_mode: 'AMOUNT', universal_profit_value: 600 } } });
+        try {
+            await rig.init();
+            await rig.haHold.saveRule(makeBaseRule());
+            await runToSixHundred(rig);
+
+            expect(rig.haHold.activeEntries.size).toBe(0);
+            expect(rig.haHold.tradeLog.at(-1)).toMatchObject({ side: 'SELL', reason: HA_HOLD_EXIT_REASONS.UNIVERSAL_PROFIT, price: 110 });
+            expect(rig.haHold.universalHit).toMatchObject({ pnl: 600, target: 600, mode: 'AMOUNT' });
+            expect(rig.haHold.ruleStates.get('hh-1')).toBe('PROFIT_TARGET_DONE');
+            expect(rig.decisions.some((d) => d.decision === 'UNIVERSAL_PROFIT_HIT')).toBe(true);
+
+            // A fresh green move later in the day: no entry.
+            const ordersBefore = rig.paperBroker.orders.length;
+            await rig.feedTick(SYM, 109, istMs('09:30', 1));
+            await rig.feedTick(SYM, 115, istMs('09:30', 10));
+            expect(rig.haHold.activeEntries.size).toBe(0);
+            expect(rig.paperBroker.orders.length).toBe(ordersBefore);
+            expect(rig.haHold.getStatus().universalProfit).toMatchObject({ mode: 'AMOUNT', value: 600, target: 600, realizedPnl: 600, dayPnl: 600 });
+
+            // Raising the target clears today's stop.
+            await rig.haHold.saveSettings({ risk: { universal_profit_value: 5000 } });
+            expect(rig.haHold.universalHit).toBeNull();
+            expect(rig.haHold.ruleStates.get('hh-1')).not.toBe('PROFIT_TARGET_DONE');
+        } finally {
+            rig.cleanup();
+            await rig.haHold.stateWriteQueue;
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('% target: uses the trading capital (paper: starting coins) read once for the day', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'hh-up-pct-'));
+        // Paper capital 10,00,000; 0.06 % = ₹600.
+        const rig = createReplayRig({ dir, haHoldSettings: { risk: { universal_profit_mode: 'PERCENT', universal_profit_value: 0.06 } } });
+        try {
+            await rig.init();
+            await rig.haHold.saveRule(makeBaseRule());
+            await runToSixHundred(rig);
+
+            expect(rig.haHold.universalHit).toMatchObject({ pnl: 600, target: 600, mode: 'PERCENT', value: 0.06 });
+            expect(rig.haHold.tradeLog.at(-1)?.reason).toBe(HA_HOLD_EXIT_REASONS.UNIVERSAL_PROFIT);
+            expect(rig.haHold.getStatus().universalProfit).toMatchObject({ mode: 'PERCENT', capital: 1_000_000, target: 600 });
+        } finally {
+            rig.cleanup();
+            await rig.haHold.stateWriteQueue;
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+
+    it('is off at 0 and keeps the hold running', async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'hh-up-off-'));
+        const rig = createReplayRig({ dir });
+        try {
+            await rig.init();
+            await rig.haHold.saveRule(makeBaseRule());
+            await runToSixHundred(rig);
+            expect(rig.haHold.universalHit).toBeNull();
+            expect(rig.haHold.activeEntries.get('hh-1')?.phase).toBe(HA_HOLD_PHASES.HOLD);
+        } finally {
+            rig.cleanup();
+            await rig.haHold.stateWriteQueue;
+            rmSync(dir, { recursive: true, force: true });
+        }
+    });
+});

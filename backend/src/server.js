@@ -218,7 +218,12 @@ const haHoldManager = new HaHoldManager({
     subscribeSymbol: (instrument) => subscribeInstrument(instrument)
 });
 // The one tick -> risk -> candles -> rules path (the tick replay runs the same object).
-const tickRecorder = new TickRecorder({ dir: path.join(process.cwd(), '.data', 'ticks'), enabled: env.TICK_RECORD });
+const tickRecorder = new TickRecorder({
+    dir: path.join(process.cwd(), '.data', 'ticks'),
+    enabled: env.TICK_RECORD,
+    // The Recorder panel's on/off switch and pinned symbols survive a restart.
+    stateFile: path.join(process.cwd(), '.data', 'recorder-state.json')
+});
 const automationPipeline = new AutomationPipeline({
     candleAggregator,
     signalManager,
@@ -466,6 +471,8 @@ async function syncBrokerSubscriptions() {
         // chart or watchlist row shows them (the watchlist only holds what the user added).
         for (const inst of signalManager.getRequiredInstruments()) add(inst);
         for (const inst of haHoldManager.getRequiredInstruments()) add(inst);
+        // Symbols picked for recording keep ticking while recording is on.
+        for (const inst of tickRecorder.getPinnedInstruments()) add(inst);
         for (const pos of riskManagementService.positions.values()) {
             add({ symbol: pos.symbol, token: pos.token, exchange: pos.exchange });
         }
@@ -640,8 +647,11 @@ async function bootstrap() {
     if (!env.ENABLE_TRADING) {
         logInfo('Live trading is disabled. Paper mode only until ENABLE_TRADING=true.');
     }
-    if (env.TICK_RECORD) {
-        logInfo('Tick recording is on: raw ticks go to .data/ticks/<SYMBOL>-<date>.jsonl');
+    await tickRecorder.loadState();
+    if (tickRecorder.enabled) {
+        logInfo('Tick recording is on: raw ticks go to .data/ticks/<SYMBOL>-<date>.jsonl', {
+            pinned: tickRecorder.pinned.map((p) => p.symbol)
+        });
     }
     await candleAggregator.init();
     // Close candles on the clock so candle-close rules fire at the exact close.
@@ -747,6 +757,7 @@ async function bootstrap() {
         haHoldManager,
         haHoldRuleStore,
         tickRecorder,
+        syncSubscriptions: () => scheduleSubscriptionSync(),
         riskManagementService,
         durableOrderStore,
         algoRuleStore,

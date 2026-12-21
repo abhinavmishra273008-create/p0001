@@ -1,16 +1,23 @@
 // Tick replay: feeds recorded ticks through the live automation path (AutomationPipeline ->
-// CandleAggregator -> CentralSignalManager -> RiskManagementService -> PaperBroker) under a
-// simulated clock, in paper mode. Nothing here decides anything: it only moves the clock,
-// delivers ticks in arrival order and collects what the production modules did.
+// CandleAggregator -> CentralSignalManager (Algo 1) / HaHoldManager (Algo 2) ->
+// RiskManagementService -> PaperBroker) under a simulated clock, in paper mode. Nothing here
+// decides anything: it only moves the clock, delivers ticks in arrival order and collects what
+// the production modules did.
 //
 // The clock: Date (Date.now / new Date()) is replaced by the simulated time for the run, the
-// candle close clock runs every 100 ms of simulated time and the schedule clock every 1 s,
+// candle close clock runs every 100 ms of simulated time and the schedule clocks every 1 s,
 // as server.js runs them in real time. Timers (setTimeout) are not simulated: broker retry
 // timers never fire during a replay (paper orders do not fail).
+//
+// Replacing Date is global to the JS realm: never run this inside the live server's thread
+// (the live engine would read the simulated time). The Replay Lab runs it in a worker thread
+// (replayWorker.js); the CLI scripts run it in their own process.
 import path from 'node:path';
 import { mkdir } from 'node:fs/promises';
 import { CentralSignalManager } from '../accounts/signalManager.js';
 import { AlgoRuleStore } from '../accounts/algoRuleStore.js';
+import { HaHoldManager } from '../accounts/haHoldManager.js';
+import { HaHoldRuleStore } from '../accounts/haHoldRuleStore.js';
 import { MultiAccountManager } from '../accounts/multiAccountManager.js';
 import { PaperBroker } from '../broker/paperBroker.js';
 import { BrokerRouter } from '../broker/brokerAdapter.js';
@@ -50,9 +57,18 @@ function installSimClock(startMs) {
     };
 }
 
-function buildInstrumentMaster(ticks, rules) {
+function buildInstrumentMaster(ticks, rules, instruments = []) {
     const master = new InstrumentMasterService();
     const seen = new Map();
+    // Real instrument rows first (lot size, type): orders are sized from them.
+    for (const inst of Array.isArray(instruments) ? instruments : []) {
+        if (!inst?.symbol || seen.has(inst.symbol)) continue;
+        seen.set(inst.symbol, {
+            symbol: inst.symbol, token: String(inst.token || ''), name: inst.name || inst.symbol, expiry: inst.expiry || '',
+            strike: inst.strike ?? null, lotSize: Math.max(1, Number(inst.lotSize) || 1), instrumentType: inst.instrumentType || '',
+            exchangeType: inst.exchangeType ?? 1, exchange: inst.exchange || 'NSE'
+        });
+    }
     const add = (symbol, token, exchange, exchangeType) => {
         if (!symbol || seen.has(symbol)) return;
         seen.set(symbol, {
@@ -77,6 +93,10 @@ function buildInstrumentMaster(ticks, rules) {
  * @param {number} [opts.untilMs] - end of simulated time (default: 61 s after the last tick)
  * @param {object} [opts.instrumentService] - instrument master (needed for strike-selection rules)
  * @param {object} [opts.seedHistory] - { [symbol]: bars } past 1-minute candles to start from
+ * @param {Array} [opts.haHoldRules] - Algo 2 (HA Hold) rules to run alongside (none by default)
+ * @param {object} [opts.haHoldSettings] - HA Hold strategy settings ({ risk, allowSameContractAcrossStrategies })
+ * @param {Array} [opts.instruments] - instrument rows (lot size etc.) for the replayed symbols
+ * @param {number} [opts.capital] - paper capital (the live account's, so "% of capital" targets match)
  */
 export async function runReplay({
     ticks = [],
@@ -86,7 +106,11 @@ export async function runReplay({
     fromMs = null,
     untilMs = null,
     instrumentService = null,
-    seedHistory = null
+    seedHistory = null,
+    haHoldRules = [],
+    haHoldSettings = null,
+    instruments = [],
+    capital = null
 } = {}) {
     if (!workDir) throw new Error('runReplay needs a workDir');
     await mkdir(workDir, { recursive: true });
@@ -100,15 +124,19 @@ export async function runReplay({
     const end = Number(untilMs ?? (lastMs + 61_000));
 
     const clock = installSimClock(start);
-    const out = { candles: [], transitions: [], decisions: [], orders: [], mismatches: [], riskEvents: [], stats: {} };
+    const out = {
+        candles: [], transitions: [], decisions: [], orders: [], mismatches: [], riskEvents: [], stats: {},
+        algo1TradeLog: [], haHoldDecisions: [], haHoldTradeLog: [], haHoldHoldRanges: [], haHoldOpen: {}, lastPrices: {}
+    };
     let pipeline = null;
     let manager = null;
+    let haHold = null;
     try {
-        const master = instrumentService || buildInstrumentMaster(ordered, rules);
+        const master = instrumentService || buildInstrumentMaster(ordered, [...rules, ...(haHoldRules || [])], instruments);
         const merged = { ...cloneDefaultIndicatorSettings(), ...settings, risk: { ...(settings?.risk || {}) } };
         const settingsStore = { getSettings: () => ({ settings: merged }) };
         const latestTicks = {};
-        const paperBroker = new PaperBroker(10_000_000);
+        const paperBroker = new PaperBroker(Number(capital) > 0 ? Number(capital) : 10_000_000);
         const primaryRouter = new BrokerRouter({ paperBroker });
         const riskService = new RiskManagementService({
             brokerRouter: primaryRouter, settingsStore, instrumentService: master,
@@ -130,9 +158,27 @@ export async function runReplay({
             historicalCandleService: null,
             subscribeSymbol: () => {}
         });
+        const runHaHold = Array.isArray(haHoldRules) && haHoldRules.length > 0;
+        if (runHaHold) {
+            haHold = new HaHoldManager({
+                accountManager: manager.accountManager,
+                primaryRouter,
+                instrumentService: master,
+                getLatestTicks: () => latestTicks,
+                riskService,
+                ruleStore: new HaHoldRuleStore(path.join(workDir, 'ha-hold-rules.json')),
+                indicatorStore: settingsStore,
+                candleAggregator: aggregator,
+                historicalCandleService: null,
+                subscribeSymbol: () => {},
+                stateFile: path.join(workDir, 'ha-hold-state.json')
+            });
+            haHold.on('haHold:decision', (d) => out.haHoldDecisions.push(d));
+        }
         pipeline = new AutomationPipeline({
             candleAggregator: aggregator,
             signalManager: manager,
+            extraManagers: haHold ? [haHold] : [],
             riskService,
             onTick: (symbolRef, tick, receivedAt) => {
                 latestTicks[symbolRef.symbol] = { tick, updatedAt: receivedAt, stale: false };
@@ -162,10 +208,15 @@ export async function runReplay({
         pipeline.on('candle:mismatch', (m) => out.mismatches.push(m));
 
         await manager.init();
+        if (haHold) {
+            await haHold.init();
+            if (haHoldSettings && typeof haHoldSettings === 'object') await haHold.saveSettings(haHoldSettings);
+        }
         for (const [symbol, bars] of Object.entries(seedHistory || {})) {
             if (Array.isArray(bars) && bars.length) aggregator.seedFromHistory(symbol, 'ONE_MINUTE', bars);
         }
         for (const rule of rules) await manager.saveRule(rule);
+        for (const rule of haHold ? haHoldRules : []) await haHold.saveRule(rule);
 
         const settle = async () => {
             await pipeline.idle();
@@ -190,6 +241,7 @@ export async function runReplay({
                 if (closes !== before) await settle();
                 if (next === nextSchedule) {
                     await manager.refreshScheduleStates(new Date(next));
+                    if (haHold) await haHold.refreshScheduleStates(new Date(next));
                     nextSchedule += SCHEDULE_CLOCK_MS;
                     await settle();
                 }
@@ -223,11 +275,23 @@ export async function runReplay({
             automated: o.automated === true
         }));
         out.riskEvents = riskService.eventLog.slice().reverse();
+        out.algo1TradeLog = manager.tradeLog.slice();
+        if (haHold) {
+            const status = haHold.getStatus();
+            out.haHoldTradeLog = haHold.tradeLog.slice();
+            out.haHoldHoldRanges = haHold.holdRanges.slice();
+            out.haHoldOpen = status.activeEntries || {};
+        }
+        for (const [symbol, record] of Object.entries(latestTicks)) out.lastPrices[symbol] = Number(record?.tick?.ltp || 0);
         out.stats = { ...pipeline.stats, fromMs: start, untilMs: end, ticksInFile: ordered.length, confirm: manager.getConfirmStats() };
         return out;
     } finally {
         pipeline?.stop();
         manager?.stopScheduleClock?.();
+        haHold?.stopScheduleClock?.();
+        // Let queued state writes finish while the files still exist.
+        await haHold?.stateWriteQueue?.catch?.(() => {});
+        await manager?.tradeLogWriteQueue?.catch?.(() => {});
         clock.restore();
     }
 }

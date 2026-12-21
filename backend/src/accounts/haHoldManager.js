@@ -27,11 +27,16 @@ export const HA_HOLD_EXIT_REASONS = {
     RED_AFTER_COST: 'HA_HOLD_RED_AFTER_COST',
     POSTCOST_SL: 'HA_POSTCOST_SL',
     PROFIT_LOCK_EXIT: 'PROFIT_LOCK_EXIT',
-    SQUARE_OFF_TIME: 'SQUARE_OFF_TIME'
+    SQUARE_OFF_TIME: 'SQUARE_OFF_TIME',
+    UNIVERSAL_PROFIT: 'HA_UNIVERSAL_PROFIT'
 };
 
+// Flat legs after Algo 2's universal profit was reached: no new entry until the next day.
+export const PROFIT_TARGET_DONE = 'PROFIT_TARGET_DONE';
+const CAPITAL_RETRY_MS = 30_000;
+
 const POSITION_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING']);
-const SCHEDULE_LOCKED_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING', 'RISK_LOCKED', 'DISABLED', 'MAX_TRADES_DONE']);
+const SCHEDULE_LOCKED_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING', 'RISK_LOCKED', 'DISABLED', 'MAX_TRADES_DONE', PROFIT_TARGET_DONE]);
 const LOCKABLE_STATES = new Set(['WAITING_FOR_START_TIME', 'SCANNING_GREEN_ENTRY', 'NO_NEW_ENTRIES']);
 const TICK_INTERVAL = 'ONE_MINUTE';
 
@@ -45,6 +50,24 @@ function istDayKey(date = new Date()) {
 
 function istClockMs(ms = Date.now()) {
     return new Date(Number(ms) + 19_800_000).toISOString().slice(11, 23);
+}
+
+const round2 = (n) => Math.round(Number(n) * 100) / 100;
+
+/** Realized P&L of a trade log: each BUY paired with the next SELL of the same leg. */
+export function realizedPnlFromTradeLog(tradeLog) {
+    const open = new Map();
+    let pnl = 0;
+    for (const row of Array.isArray(tradeLog) ? tradeLog : []) {
+        const key = String(row?.legKey || row?.ruleId || '');
+        if (row?.side === 'BUY') open.set(key, row);
+        else if (row?.side === 'SELL' && open.has(key)) {
+            const buy = open.get(key);
+            open.delete(key);
+            pnl += (Number(row.price) - Number(buy.price)) * Number(buy.quantity || row.quantity || 0);
+        }
+    }
+    return round2(pnl);
 }
 
 /**
@@ -112,6 +135,14 @@ export class HaHoldManager extends EventEmitter {
         this.statusThrottleMs = 500;
         this.stateWriteQueue = Promise.resolve();
         this.lastSkipKey = new Map();
+        // Algo 2 universal profit (strategy-wide, per IST day)
+        this.realizedPnlToday = 0;
+        this.universalHit = null; // { at, pnl, target, mode, value } once reached today
+        this.dayCapital = null; // { day, value } trading capital for a % target
+        this.capitalLoading = null;
+        this.lastCapitalAttempt = 0;
+        this.capitalWarned = false;
+        this.enforcingUniversal = false;
     }
 
     // ---------------------------------------------------------------- lifecycle & persistence
@@ -155,6 +186,10 @@ export class HaHoldManager extends EventEmitter {
             if (parsed.entriesToday && typeof parsed.entriesToday === 'object') {
                 this.entriesToday = new Map(Object.entries(parsed.entriesToday).map(([k, v]) => [k, Number(v) || 0]));
             }
+            this.realizedPnlToday = Number.isFinite(Number(parsed.realizedPnlToday))
+                ? Number(parsed.realizedPnlToday)
+                : realizedPnlFromTradeLog(this.tradeLog);
+            this.universalHit = parsed.universalHit && typeof parsed.universalHit === 'object' ? parsed.universalHit : null;
             if (parsed.activeEntries && typeof parsed.activeEntries === 'object') {
                 for (const [legKey, entry] of Object.entries(parsed.activeEntries)) {
                     if (!entry?.symbol) continue;
@@ -193,7 +228,9 @@ export class HaHoldManager extends EventEmitter {
             activeEntries: Object.fromEntries(this.activeEntries.entries()),
             entriesToday: Object.fromEntries(this.entriesToday.entries()),
             tradeLog: this.tradeLog.slice(-500),
-            holdRanges: this.holdRanges.slice(-200)
+            holdRanges: this.holdRanges.slice(-200),
+            realizedPnlToday: this.realizedPnlToday,
+            universalHit: this.universalHit
         };
         const op = this.stateWriteQueue.catch(() => {}).then(async () => {
             await mkdir(path.dirname(this.stateFile), { recursive: true });
@@ -285,6 +322,7 @@ export class HaHoldManager extends EventEmitter {
 
     initialLegState(rule, legKey = rule?.id) {
         if (!this.isRuleActive(rule)) return 'DISABLED';
+        if (this.universalHit) return PROFIT_TARGET_DONE;
         if (this.riskService?.canTrade?.() === false) return 'RISK_LOCKED';
         if (this.maxEntriesReached(rule, legKey)) return 'MAX_TRADES_DONE';
         return 'WAITING_FOR_START_TIME';
@@ -295,6 +333,7 @@ export class HaHoldManager extends EventEmitter {
         if (why === 'SQUARE_OFF_TIME') return 'SQUARED_OFF';
         if (why.includes('RISK') || why === 'UNIVERSAL_EXIT' || this.riskService?.canTrade?.() === false) return 'RISK_LOCKED';
         if (!this.isRuleActive(rule)) return 'DISABLED';
+        if (this.universalHit) return PROFIT_TARGET_DONE;
         if (this.maxEntriesReached(rule, legKey)) return 'MAX_TRADES_DONE';
         return 'SCANNING_GREEN_ENTRY';
     }
@@ -312,6 +351,7 @@ export class HaHoldManager extends EventEmitter {
         else if (states.includes('SCANNING_GREEN_ENTRY')) agg = 'SCANNING_GREEN_ENTRY';
         else if (states.includes('SQUARED_OFF')) agg = 'SQUARED_OFF';
         else if (states.includes('NO_NEW_ENTRIES')) agg = 'NO_NEW_ENTRIES';
+        else if (states.includes(PROFIT_TARGET_DONE)) agg = PROFIT_TARGET_DONE;
         else if (states.every((s) => s === 'MAX_TRADES_DONE')) agg = 'MAX_TRADES_DONE';
         else if (states.every((s) => s === 'DISABLED')) agg = 'DISABLED';
         this.ruleStates.set(rule.id, agg);
@@ -326,11 +366,16 @@ export class HaHoldManager extends EventEmitter {
         this.entriesToday.clear();
         this.tradeLog = [];
         this.holdRanges = [];
+        this.realizedPnlToday = 0;
+        this.universalHit = null;
+        this.dayCapital = null;
+        this.lastCapitalAttempt = 0;
+        this.capitalWarned = false;
         const rules = this.ruleStore ? this.ruleStore.rules : [];
         for (const rule of rules) {
             for (const key of this.getLegKeys(rule)) {
                 const state = this.ruleStates.get(key);
-                if (state === 'SQUARED_OFF' || state === 'RISK_LOCKED' || state === 'MAX_TRADES_DONE') {
+                if (state === 'SQUARED_OFF' || state === 'RISK_LOCKED' || state === 'MAX_TRADES_DONE' || state === PROFIT_TARGET_DONE) {
                     this.ruleStates.set(key, this.initialLegState(rule, key));
                 }
             }
@@ -725,9 +770,138 @@ export class HaHoldManager extends EventEmitter {
 
     async saveSettings(patch = {}) {
         if (!this.ruleStore) throw new Error('HA Hold rule store unavailable');
+        const before = JSON.stringify(this.universalProfitSettings());
         await this.ruleStore.saveSettings(patch);
+        // A changed universal profit (raised, switched to %, or off) lets Algo 2 trade again
+        // today; it is checked again against the new target on the next tick.
+        if (this.universalHit && JSON.stringify(this.universalProfitSettings()) !== before) {
+            this.universalHit = null;
+            for (const rule of this.ruleStore.rules || []) {
+                for (const key of this.getLegKeys(rule)) {
+                    if (this.ruleStates.get(key) === PROFIT_TARGET_DONE) this.ruleStates.set(key, this.initialLegState(rule, key));
+                }
+                this.syncAggregateRuleState(rule);
+            }
+            void this.persistState();
+        }
+        const { mode, value } = this.universalProfitSettings();
+        if (mode === 'PERCENT' && value > 0) void this.refreshDayCapital();
         this.emitStatus();
         return this.getStatus();
+    }
+
+    // ---------------------------------------------------------------- Algo 2 universal profit
+
+    universalProfitSettings() {
+        const risk = this.getStrategyRisk();
+        return {
+            mode: risk.universal_profit_mode === 'PERCENT' ? 'PERCENT' : 'AMOUNT',
+            value: Math.max(0, Number(risk.universal_profit_value) || 0)
+        };
+    }
+
+    /** Today's target in rupees, or null when it is off (or a % target's capital is not known yet). */
+    universalProfitTarget() {
+        const { mode, value } = this.universalProfitSettings();
+        if (!(value > 0)) return null;
+        if (mode === 'AMOUNT') return value;
+        const capital = this.dayCapital?.day === this.dayKey ? Number(this.dayCapital.value) : 0;
+        return capital > 0 ? round2((capital * value) / 100) : null;
+    }
+
+    /** Trading capital for a % target (read once a day; a failed read is retried every 30 s). */
+    async refreshDayCapital(nowMs = Date.now()) {
+        if (this.dayCapital?.day === this.dayKey && this.dayCapital.value > 0) return this.dayCapital.value;
+        if (this.capitalLoading) return this.capitalLoading;
+        if (this.lastCapitalAttempt && nowMs - this.lastCapitalAttempt < CAPITAL_RETRY_MS) return 0;
+        this.lastCapitalAttempt = nowMs;
+        this.capitalLoading = (async () => {
+            let value = 0;
+            try {
+                value = Number(await this.riskService?.getDayCapital?.()) || 0;
+            } catch {
+                value = 0;
+            }
+            if (value > 0) {
+                this.dayCapital = { day: this.dayKey, value };
+            } else if (!this.capitalWarned) {
+                this.capitalWarned = true;
+                logWarn('HA_HOLD universal profit %: trading capital is not known yet, so the % target is not checked until it is');
+            }
+            return value;
+        })().finally(() => {
+            this.capitalLoading = null;
+        });
+        return this.capitalLoading;
+    }
+
+    /** Today's Algo 2 P&L: closed trades plus open positions at their latest price. */
+    dayPnl(priceFor = {}) {
+        let pnl = this.realizedPnlToday;
+        for (const entry of this.activeEntries.values()) {
+            const sym = String(entry.symbol || '').toUpperCase();
+            const ltp = Number(priceFor[sym]) || this.latestLtp(entry.symbol) || 0;
+            if (!(ltp > 0)) continue;
+            const dir = entry.side === 'SELL' ? -1 : 1;
+            pnl += dir * (ltp - Number(entry.costPrice || 0)) * Number(entry.quantity || 0);
+        }
+        return round2(pnl);
+    }
+
+    /** True once today's Algo 2 P&L has reached the universal profit (remembered for the day). */
+    checkUniversalReached(nowMs = Date.now(), priceFor = {}) {
+        if (this.universalHit) return true;
+        const target = this.universalProfitTarget();
+        if (target == null) return false;
+        const pnl = this.dayPnl(priceFor);
+        if (pnl < target) return false;
+        const { mode, value } = this.universalProfitSettings();
+        this.universalHit = { at: nowMs, pnl, target, mode, value };
+        this.logEvaluation({
+            level: 'info',
+            nowMs,
+            decision: 'UNIVERSAL_PROFIT_HIT',
+            reason: `DAY_PNL_${pnl.toFixed(2)}>=TARGET_${target.toFixed(2)}${mode === 'PERCENT' ? `(${value}%)` : ''}`
+        });
+        void this.persistState();
+        return true;
+    }
+
+    /**
+     * Once the universal profit is reached: close every open Algo 2 position (retried on later
+     * ticks if an exit fails) and stop new Algo 2 entries for the rest of the day.
+     */
+    async enforceUniversalProfit(nowMs = Date.now(), priceFor = {}) {
+        if (!this.checkUniversalReached(nowMs, priceFor)) return false;
+        if (this.enforcingUniversal) return true;
+        this.enforcingUniversal = true;
+        try {
+            const rules = this.ruleStore ? this.ruleStore.rules : [];
+            for (const [legKey, entry] of Array.from(this.activeEntries.entries())) {
+                if (this.inFlightRules.has(legKey)) continue;
+                const rule = rules.find((r) => r.id === entry.ruleId) || null;
+                const sym = String(entry.symbol || '').toUpperCase();
+                await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.UNIVERSAL_PROFIT, {
+                    ltp: Number(priceFor[sym]) || this.latestLtp(entry.symbol) || entry.costPrice,
+                    nowMs
+                });
+            }
+            let changed = false;
+            for (const rule of rules) {
+                for (const key of this.getLegKeys(rule)) {
+                    const state = this.ruleStates.get(key);
+                    if (this.activeEntries.has(key) || POSITION_STATES.has(state)) continue;
+                    if (state === PROFIT_TARGET_DONE || state === 'DISABLED' || state === 'SQUARED_OFF') continue;
+                    this.ruleStates.set(key, PROFIT_TARGET_DONE);
+                    changed = true;
+                }
+                this.syncAggregateRuleState(rule);
+            }
+            if (changed) this.emitStatus();
+        } finally {
+            this.enforcingUniversal = false;
+        }
+        return true;
     }
 
     async saveRule(rule) {
@@ -826,6 +1000,13 @@ export class HaHoldManager extends EventEmitter {
             entry.costLevel = Number((avgPrice + Number(entry.costBufferPts ?? 1.0)).toFixed(4));
             entry.armLevel = Number((avgPrice + Number(entry.armPts ?? 5.0)).toFixed(4));
             entry.fillConfirmed = true;
+            // The trade log (chart buy marker / HA Hold chart buy level) shows the filled price too.
+            for (let i = this.tradeLog.length - 1; i >= 0; i -= 1) {
+                const row = this.tradeLog[i];
+                if (row.legKey !== legKey || String(row.symbol || '').toUpperCase() !== symbol) continue;
+                if (row.side === 'BUY') row.price = avgPrice;
+                break;
+            }
             updated = true;
             this.logEvaluation({
                 level: 'info',
@@ -906,6 +1087,7 @@ export class HaHoldManager extends EventEmitter {
     async dispatchEntry(rule, candle, { legKey = rule.id, optionType = null, preResolvedContract = null, signalSymbol = null, haBar = null, trueColor = null, nowMs = Date.now() } = {}) {
         if (this.inFlightRules.has(legKey)) return { status: 'SKIPPED', error: 'Order already in flight' };
         if (this.stopAll) return { status: 'SKIPPED', error: 'Global stop active' };
+        if (this.universalHit) return { status: 'SKIPPED', error: 'Algo 2 universal profit reached for today' };
         if (!this.canEnterNow(rule, legKey, nowMs)) return { status: 'SKIPPED', error: 'Re-entry delay or max entries reached' };
         if (this.riskService && !this.riskService.canTrade()) {
             this.ruleStates.set(legKey, 'RISK_LOCKED');
@@ -1264,6 +1446,9 @@ export class HaHoldManager extends EventEmitter {
                 });
                 if (this.holdRanges.length > 200) this.holdRanges.splice(0, this.holdRanges.length - 200);
             }
+            const closedAt = Number(exitPrice || entry.costPrice || 0);
+            const dir = entry.side === 'SELL' ? -1 : 1;
+            this.realizedPnlToday = round2(this.realizedPnlToday + dir * (closedAt - Number(entry.costPrice || 0)) * Number(entry.quantity || 0));
             this.tradeLog.push({
                 strategyId: this.strategyId,
                 ruleId: entry.ruleId || rule?.id || legKey.split(':')[0],
@@ -1282,6 +1467,8 @@ export class HaHoldManager extends EventEmitter {
         if (exitCandleTime != null) this.lastExitedCandleTime.set(legKey, exitCandleTime);
         this.lastExitAt.set(legKey, nowMs);
         this.activeEntries.delete(legKey);
+        // A closed trade can take today's Algo 2 P&L to the universal profit: stop and close the rest.
+        if (!this.universalHit && this.checkUniversalReached(nowMs)) void this.enforceUniversalProfit(nowMs);
         if (rule) this.ruleStates.set(legKey, this.postExitState(rule, legKey, reason));
         void this.persistState();
     }
@@ -1297,6 +1484,11 @@ export class HaHoldManager extends EventEmitter {
         const symUpper = String(symbol || '').toUpperCase();
         const price = Number(ltp || 0);
         if (!symUpper || !(price > 0) || this.activeEntries.size === 0) return;
+
+        // Algo 2 universal profit first: once reached, every position is closed and nothing else runs.
+        const up = this.universalProfitSettings();
+        if (up.mode === 'PERCENT' && up.value > 0 && !this.dayCapital) await this.refreshDayCapital(nowMs);
+        if (await this.enforceUniversalProfit(nowMs, { [symUpper]: price })) return;
 
         const rules = this.ruleStore ? this.ruleStore.rules : [];
         const strategyRisk = this.getStrategyRisk();
@@ -1631,6 +1823,12 @@ export class HaHoldManager extends EventEmitter {
 
         // Flat leg: check entry gates
         if (!this.isRuleActive(rule)) return;
+        if (this.universalHit || this.checkUniversalReached(nowMs)) {
+            this.ruleStates.set(legKey, PROFIT_TARGET_DONE);
+            this.syncAggregateRuleState(rule);
+            void this.enforceUniversalProfit(nowMs);
+            return;
+        }
         if (nowMinutes < start) {
             this.ruleStates.set(legKey, 'WAITING_FOR_START_TIME');
             this.syncAggregateRuleState(rule);
@@ -1699,6 +1897,13 @@ export class HaHoldManager extends EventEmitter {
             const nowMinutes = this.istMinutes(now);
             const nowMs = now.getTime();
             let changed = false;
+
+            // Universal profit: read the capital for a % target early in the day, and check the
+            // target every second too (a closed trade, or an open one between its ticks).
+            const up = this.universalProfitSettings();
+            if (up.mode === 'PERCENT' && up.value > 0 && !this.dayCapital) void this.refreshDayCapital(nowMs);
+            if (!this.universalHit && this.checkUniversalReached(nowMs)) changed = true;
+            if (this.universalHit) await this.enforceUniversalProfit(nowMs);
 
             for (const rule of rules) {
                 const { start, noEntry, squareOff } = this.getScheduleMinutes(rule);
@@ -1800,6 +2005,14 @@ export class HaHoldManager extends EventEmitter {
                 holdDisplayMode: e.holdDisplayMode
             }])),
             settings: this.getStrategySettings(),
+            universalProfit: {
+                ...this.universalProfitSettings(),
+                target: this.universalProfitTarget(),
+                capital: this.dayCapital?.day === this.dayKey ? this.dayCapital.value : null,
+                dayPnl: this.dayPnl(),
+                realizedPnl: this.realizedPnlToday,
+                hit: this.universalHit
+            },
             rules,
             risk: this.riskService?.getStatus?.() || null
         };

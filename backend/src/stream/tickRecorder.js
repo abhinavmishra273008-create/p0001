@@ -1,14 +1,20 @@
-// Raw tick recorder for replay. Off unless TICK_RECORD=true.
+// Raw tick recorder for replay. Off unless TICK_RECORD=true or switched on from the
+// Recorder panel (that switch is saved, so recording carries on after a server restart).
 //
 // One JSON line per tick, exactly as it arrived, in .data/ticks/<SYMBOL>-<IST date>.jsonl:
 //   rt   receive time (local epoch ms)          et   exchange timestamp (as sent)
 //   lt   last-traded timestamp (as sent)        ltp  last traded price
 //   v    cumulative day volume (null if none)   q    last traded quantity
 //   seq  feed sequence number                   sym / tok / ex / xt  instrument
-// scripts/replayTicks.js feeds these files back through the live pipeline.
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+// Every subscribed symbol is recorded. Symbols picked in the panel ("pinned") stay
+// subscribed while recording, even when no chart or watchlist row shows them.
+// The Replay Lab (/api/recorder/backtest) and scripts/replayTicks.js feed these files
+// back through the live pipeline.
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { toEpochMs } from './candleAggregator.js';
+
+const MAX_PINNED = 20;
 
 const FLUSH_MS = 1_000;
 const MAX_BUFFERED_LINES = 5_000;
@@ -28,15 +34,93 @@ const numOrNull = (value) => {
 };
 
 export class TickRecorder {
-    constructor({ dir = path.join(process.cwd(), '.data', 'ticks'), enabled = false } = {}) {
+    constructor({ dir = path.join(process.cwd(), '.data', 'ticks'), enabled = false, stateFile = null } = {}) {
         this.dir = dir;
+        // TICK_RECORD=true: always on, whatever the saved switch says.
+        this.forcedOn = Boolean(enabled);
         this.enabled = Boolean(enabled);
+        this.stateFile = stateFile;
+        this.pinned = []; // [{ symbol, token, exchange }] kept subscribed while recording
+        this.startedAt = this.enabled ? Date.now() : null;
+        this.recordedTicks = 0; // since recording was switched on
+        this.lastTickAt = null;
         this.buffers = new Map(); // file name -> lines[]
         this.buffered = 0;
         this.timer = null;
         this.writing = Promise.resolve();
         this.dirReady = null;
         this.errors = 0;
+    }
+
+    /** Restore the saved on/off switch and pinned symbols (call once at startup). */
+    async loadState() {
+        if (!this.stateFile) return this.getState();
+        try {
+            const saved = JSON.parse(await readFile(this.stateFile, 'utf8'));
+            this.pinned = normalizePinned(saved?.pinned);
+            if (saved?.enabled === true && !this.enabled) {
+                this.enabled = true;
+                this.startedAt = Number(saved.startedAt) || Date.now();
+            }
+        } catch {
+            // nothing saved yet
+        }
+        return this.getState();
+    }
+
+    async persistState() {
+        if (!this.stateFile) return;
+        try {
+            await mkdir(path.dirname(this.stateFile), { recursive: true });
+            const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.tmp`;
+            await writeFile(tmp, JSON.stringify({
+                enabled: this.enabled,
+                startedAt: this.startedAt,
+                pinned: this.pinned,
+                updatedAt: new Date().toISOString()
+            }, null, 2), 'utf8');
+            await rename(tmp, this.stateFile);
+        } catch {
+            this.errors += 1;
+        }
+    }
+
+    /**
+     * Switch recording on or off (saved to disk). `pinned` (when given) replaces the symbols
+     * kept subscribed while recording. Switching off writes everything buffered first.
+     */
+    async setEnabled(enabled, pinned = undefined) {
+        const next = Boolean(enabled) || this.forcedOn;
+        if (pinned !== undefined) this.pinned = normalizePinned(pinned);
+        if (next && !this.enabled) {
+            this.startedAt = Date.now();
+            this.recordedTicks = 0;
+        }
+        this.enabled = next;
+        if (!next) {
+            this.startedAt = null;
+            await this.flush();
+        }
+        await this.persistState();
+        return this.getState();
+    }
+
+    /** Instruments to keep subscribed so their ticks are recorded (none while recording is off). */
+    getPinnedInstruments() {
+        return this.enabled ? this.pinned.slice() : [];
+    }
+
+    getState() {
+        return {
+            recording: this.enabled,
+            forcedOn: this.forcedOn,
+            startedAt: this.startedAt,
+            recordedTicks: this.recordedTicks,
+            lastTickAt: this.lastTickAt,
+            pinned: this.pinned.slice(),
+            buffered: this.buffered,
+            errors: this.errors
+        };
     }
 
     fileFor(symbol, ms) {
@@ -47,6 +131,8 @@ export class TickRecorder {
     record(symbolRef, tick, receivedAt = Date.now()) {
         if (!this.enabled || !symbolRef?.symbol || !tick) return;
         try {
+            this.recordedTicks += 1;
+            this.lastTickAt = Number(receivedAt);
             const line = {
                 rt: Number(receivedAt),
                 et: numOrNull(tick.exchangeTimestamp),
@@ -104,6 +190,19 @@ export class TickRecorder {
         });
         return this.writing;
     }
+}
+
+function normalizePinned(list) {
+    const out = [];
+    const seen = new Set();
+    for (const item of Array.isArray(list) ? list : []) {
+        const symbol = String(item?.symbol || '').trim();
+        if (!symbol || seen.has(symbol.toUpperCase())) continue;
+        seen.add(symbol.toUpperCase());
+        out.push({ symbol, token: String(item?.token ?? '').trim(), exchange: String(item?.exchange || '').trim().toUpperCase() || null });
+        if (out.length >= MAX_PINNED) break;
+    }
+    return out;
 }
 
 /** Read a recorded .jsonl file (bad lines are skipped). */

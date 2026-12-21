@@ -20,6 +20,21 @@ function istDayKey(now = new Date()) {
     return `${get('year')}-${get('month')}-${get('day')}`;
 }
 
+/** Capital from a broker account summary (paper or live), else the account snapshot. */
+export function capitalFromSummary(summary, snapshot = null) {
+    const value = Number(
+        summary?.data?.startingCoins
+        ?? summary?.data?.balance
+        ?? summary?.data?.availableFunds
+        ?? summary?.rms?.data?.net
+        ?? summary?.rms?.data?.availablecash
+        ?? snapshot?.margin?.netMargin
+        ?? snapshot?.margin?.availableCash
+        ?? 0
+    );
+    return Number.isFinite(value) ? value : 0;
+}
+
 export class RiskManagementService extends EventEmitter {
     constructor({ brokerRouter, settingsStore, accountService, accountManager = null, maxQty = 0, maxValue = 0, instrumentService = null, getLiveLtp = null } = {}) {
         super();
@@ -836,16 +851,7 @@ export class RiskManagementService extends EventEmitter {
             if (!Number.isFinite(dayPnl) || (dayPnl === 0 && livePnl == null)) {
                 dayPnl = Number(snapshot?.dayPnl || 0);
             }
-            capital = Number(
-                summary?.data?.startingCoins
-                ?? summary?.data?.balance
-                ?? summary?.data?.availableFunds
-                ?? summary?.rms?.data?.net
-                ?? summary?.rms?.data?.availablecash
-                ?? snapshot?.margin?.netMargin
-                ?? snapshot?.margin?.availableCash
-                ?? 0
-            );
+            capital = capitalFromSummary(summary, snapshot);
         } catch {
             dayPnl = Number(snapshot?.dayPnl || 0);
             capital = Number(snapshot?.margin?.netMargin ?? snapshot?.margin?.availableCash ?? 0);
@@ -878,6 +884,25 @@ export class RiskManagementService extends EventEmitter {
         }
         this.record('ALGO_STOPPED', 'Algo stopped for the rest of the day after universal exit', { reason });
         this.emit('risk:locked', { reason });
+    }
+
+    /**
+     * Trading capital for "% of capital" targets, read once per IST day (the first positive
+     * value), so the target does not move as margin is used during the day. Paper: the
+     * starting coins; live: the broker's funds, else the last account snapshot.
+     */
+    async getDayCapital() {
+        this.resetDayIfNeeded();
+        if (this.dayCapital?.day === this.dayKey && this.dayCapital.value > 0) return this.dayCapital.value;
+        let value = 0;
+        const snapshot = this.accountService?.getSnapshot?.();
+        try {
+            value = capitalFromSummary(await this.brokerRouter?.getAccountSummary?.(), snapshot);
+        } catch {
+            value = Number(snapshot?.margin?.netMargin ?? snapshot?.margin?.availableCash ?? 0) || 0;
+        }
+        if (value > 0) this.dayCapital = { day: this.dayKey, value };
+        return value > 0 ? value : 0;
     }
 
     async exitAll(reason = 'MANUAL_RISK_EXIT') {

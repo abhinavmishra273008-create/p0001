@@ -2,7 +2,16 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
-import { evaluateHaHoldTimeline, simulateHaHoldOnBars, simulateRuleOnBars } from '../lib/replaySimulator';
+import { simulateRuleOnBars } from '../lib/replaySimulator';
+import { evaluateHaHoldFromOriginal } from '../lib/haHoldChartState';
+import {
+    eventsAtCursor,
+    haHoldChartTrades,
+    reasonText,
+    tradeMarkers,
+    tradeStats,
+    tradesAtCursor
+} from '../lib/replayResults';
 
 const NO_INDICATORS_OVERRIDE = {
     enabled: {
@@ -33,17 +42,116 @@ const SPEEDS = [
     { label: '50x', ms: 20 }
 ];
 
+const EMPTY_STATS = { totalTrades: 0, wins: 0, losses: 0, winRate: 0, realizedPnl: 0, openPnl: 0, netPnl: 0, maxDrawdown: 0, open: null };
+
 const sameSym = (a, b) => String(a || '').toUpperCase() === String(b || '').toUpperCase();
 const formatIst = (sec) => {
     if (!Number.isFinite(Number(sec))) return '—';
     return new Date(Number(sec) * 1000).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' });
 };
+const formatIstMs = (ms) => (Number(ms) > 0 ? formatIst(Number(ms) / 1000) : '—');
 const formatSize = (bytes) => {
     const n = Number(bytes || 0);
     if (n < 1024) return `${n} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
     return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 };
+const money = (n) => `${Number(n) >= 0 ? '+' : ''}₹${Number(n || 0).toFixed(2)}`;
+const pnlClass = (n) => (Number(n) >= 0 ? 'text-emerald-300' : 'text-rose-300');
+const istHm = (ms) => new Date(Number(ms) + 19_800_000).toISOString().slice(11, 16);
+
+/** Why a run made no trades, from the recording's time range and the rule's schedule. */
+function noTradeHint(result, rule) {
+    if (!result || !rule?.schedule) return '';
+    const from = istHm(result.from);
+    const until = istHm(result.until);
+    const { startTime, noNewEntryAfter } = rule.schedule;
+    if (until < startTime) return `The recording (${from}–${until} IST) ends before the rule's start time ${startTime}.`;
+    if (from >= noNewEntryAfter) return `The recording (${from}–${until} IST) starts after the rule's "stop new entries" time ${noNewEntryAfter}.`;
+    return `No entry signal in ${from}–${until} IST.`;
+}
+
+function StatGrid({ stats }) {
+    return (
+        <div className="grid grid-cols-3 gap-2 text-[11px]">
+            <div>
+                <span className="text-slate-400">Net P&amp;L</span>
+                <div className={`font-mono font-bold ${pnlClass(stats.netPnl)}`}>{money(stats.netPnl)}</div>
+            </div>
+            <div>
+                <span className="text-slate-400">Trades / Win%</span>
+                <div className="font-mono font-bold text-slate-100">{stats.totalTrades} ({stats.winRate}%)</div>
+            </div>
+            <div>
+                <span className="text-slate-400">Position</span>
+                <div className="font-mono font-bold text-amber-200 truncate">
+                    {stats.open ? `IN ₹${Number(stats.open.entryPrice).toFixed(2)} (${money(stats.open.pnl)})` : 'FLAT'}
+                </div>
+            </div>
+        </div>
+    );
+}
+
+function TradesTable({ trades, showPhase = false }) {
+    if (!trades.length) return null;
+    return (
+        <div className="max-h-52 overflow-y-auto">
+            <table className="w-full text-[11px]">
+                <thead>
+                    <tr className="text-left text-slate-500 border-b border-slate-800">
+                        <th className="py-1 pr-2">Buy (IST)</th>
+                        <th className="py-1 pr-2">Sell (IST)</th>
+                        <th className="py-1 pr-2">Buy ₹</th>
+                        <th className="py-1 pr-2">Sell ₹</th>
+                        <th className="py-1 pr-2">Qty</th>
+                        <th className="py-1 pr-2">P&amp;L</th>
+                        <th className="py-1">Exit reason{showPhase ? ' (phase)' : ''}</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {trades.slice().reverse().map((t, idx) => (
+                        <tr key={`${t.entryAt}-${idx}`} className="border-b border-slate-800/60 text-slate-200">
+                            <td className="py-1 pr-2 font-mono">{formatIstMs(t.entryAt)}</td>
+                            <td className="py-1 pr-2 font-mono">{t.open ? 'open' : formatIstMs(t.exitAt)}</td>
+                            <td className="py-1 pr-2 font-mono">₹{Number(t.entryPrice).toFixed(2)}</td>
+                            <td className="py-1 pr-2 font-mono">{t.open ? `(₹${Number(t.lastPrice).toFixed(2)})` : `₹${Number(t.exitPrice).toFixed(2)}`}</td>
+                            <td className="py-1 pr-2 font-mono">{t.quantity}</td>
+                            <td className={`py-1 pr-2 font-mono font-bold ${pnlClass(t.pnl)}`}>{money(t.pnl)}</td>
+                            <td className="py-1 text-slate-400">
+                                {t.open ? 'still open' : reasonText(t.exitReason)}
+                                {showPhase && t.exitPhase ? ` (${t.exitPhase})` : ''}
+                            </td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+        </div>
+    );
+}
+
+function EventsTable({ events }) {
+    if (!events.length) return null;
+    return (
+        <details className="rounded border border-slate-800 bg-slate-900/40 p-2">
+            <summary className="cursor-pointer text-[11px] font-semibold text-slate-300">Engine events ({events.length})</summary>
+            <div className="mt-2 max-h-48 overflow-y-auto">
+                <table className="w-full text-[11px]">
+                    <tbody>
+                        {events.slice().reverse().map((e, idx) => (
+                            <tr key={`${e.at}-${idx}`} className="border-b border-slate-800/60 text-slate-300">
+                                <td className="py-0.5 pr-2 font-mono">{formatIstMs(e.at)}</td>
+                                <td className="py-0.5 pr-2 font-bold">{e.action}</td>
+                                <td className="py-0.5 pr-2">{e.reason}</td>
+                                <td className="py-0.5 pr-2 font-mono">{e.price != null && Number(e.price) > 0 ? `₹${Number(e.price).toFixed(2)}` : ''}</td>
+                                <td className="py-0.5 text-slate-500">{e.phase || e.result || ''}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+        </details>
+    );
+}
 
 export function ReplayDashboard({
     selectedSymbol = '',
@@ -52,13 +160,13 @@ export function ReplayDashboard({
     unsubscribeChart,
     addCandleListener
 }) {
-    const [recStatus, setRecStatus] = useState({ recording: false, buffered: 0, errors: 0, files: [] });
+    const [recStatus, setRecStatus] = useState({ recording: false, buffered: 0, errors: 0, files: [], pinned: [] });
     const [busy, setBusy] = useState(false);
     const [msg, setMsg] = useState('');
     const [err, setErr] = useState('');
 
     // Live capture buffer for 1-click snapshot recording of any live symbol
-    const [captureSymbol, setCaptureSymbol] = useState(selectedSymbol || 'NIFTY');
+    const [captureSymbol, setCaptureSymbol] = useState(selectedSymbol || '');
     const [liveCaptured, setLiveCaptured] = useState([]);
     const [liveBar, setLiveBar] = useState(null);
 
@@ -69,20 +177,18 @@ export function ReplayDashboard({
     const [speedIdx, setSpeedIdx] = useState(2); // 5x default
     const [originalChartType, setOriginalChartType] = useState('candle');
 
-    // Saved Algo 1 & Algo 2 rules fetched from backend
+    // Saved Algo 1 & Algo 2 rules (the real engines run them on the recording)
     const [algo1Rules, setAlgo1Rules] = useState([]);
     const [algo2Rules, setAlgo2Rules] = useState([]);
     const [applyAlgo1, setApplyAlgo1] = useState(true);
     const [applyAlgo2, setApplyAlgo2] = useState(true);
-    const [selectedAlgo1Id, setSelectedAlgo1Id] = useState('custom');
+    const [selectedAlgo1Id, setSelectedAlgo1Id] = useState('default');
     const [selectedAlgo2Id, setSelectedAlgo2Id] = useState('default');
-    const [algo2Qty, setAlgo2Qty] = useState(75);
-    const [algo2TargetPts, setAlgo2TargetPts] = useState(10);
-    const [algo2UniversalProfit, setAlgo2UniversalProfit] = useState(2000);
     const [showAlgo2Markers, setShowAlgo2Markers] = useState(true);
+    const [bt, setBt] = useState({ running: false, result: null, error: '', key: '' });
 
-    // Rule tester tab & settings
-    const [ruleTab, setRuleTab] = useState('haHold'); // 'haHold' | 'algo1'
+    // Results tab; 'custom' is the simplified quick tester (not the real algo)
+    const [ruleTab, setRuleTab] = useState('algo1');
     const [ruleCfg, setRuleCfg] = useState({
         chartType: 'candle',
         quantity: 75,
@@ -93,6 +199,7 @@ export function ReplayDashboard({
     });
 
     const playTimerRef = useRef(null);
+    const btSeqRef = useRef(0);
 
     useEffect(() => {
         if (selectedSymbol) setCaptureSymbol(selectedSymbol);
@@ -111,27 +218,6 @@ export function ReplayDashboard({
         } catch {
             // keep last status
         }
-    };
-
-    const pickAlgo1Rule = (id) => {
-        setSelectedAlgo1Id(id);
-        const found = algo1Rules.find((r) => r.id === id);
-        if (!found) return;
-        setRuleCfg((prev) => ({
-            ...prev,
-            chartType: found.chartType === 'heikin' ? 'heikin' : 'candle',
-            quantity: Math.max(1, (Number(found.lots) || 1) * 75),
-            exitOnRed: true
-        }));
-    };
-
-    const pickAlgo2Rule = (id) => {
-        setSelectedAlgo2Id(id);
-        const found = algo2Rules.find((r) => r.id === id);
-        if (!found) return;
-        setAlgo2Qty(Math.max(1, (Number(found.lots) || 1) * 75));
-        if (found.haHold?.targetPts != null) setAlgo2TargetPts(Math.max(0, Number(found.haHold.targetPts) || 0));
-        if (found.haHold?.universalProfit != null) setAlgo2UniversalProfit(Math.max(0, Number(found.haHold.universalProfit) || 0));
     };
 
     useEffect(() => {
@@ -193,9 +279,21 @@ export function ReplayDashboard({
         setErr('');
         setMsg('');
         try {
-            const res = await apiPost('/api/recorder/toggle', { enabled: !recStatus.recording });
-            setRecStatus((prev) => ({ ...prev, recording: Boolean(res?.recording) }));
-            setMsg(res?.recording ? 'Live tick recording STARTED (saving to .data/ticks/).' : 'Live tick recording STOPPED & flushed to disk.');
+            const starting = !recStatus.recording;
+            const sym = String(captureSymbol || '').trim();
+            const res = await apiPost('/api/recorder/toggle', {
+                enabled: starting,
+                ...(starting ? { symbols: sym ? [sym] : [] } : {})
+            });
+            setRecStatus((prev) => ({ ...prev, ...res }));
+            if (res?.recording) {
+                const kept = (res.pinned || []).map((p) => p.symbol).join(', ');
+                const unknown = (res.unknownSymbols || []).join(', ');
+                setMsg(`Recording STARTED. Every streaming symbol is saved to .data/ticks/${kept ? `; ${kept} stays subscribed even if you leave this page` : ''}. It keeps recording after a server restart until you stop it.`);
+                if (unknown) setErr(`"${unknown}" was not found, so it is not kept subscribed. Use the exact contract name (e.g. NIFTY22DEC2625800CE).`);
+            } else {
+                setMsg('Recording STOPPED and saved to disk.');
+            }
             await refreshStatus();
         } catch (e) {
             setErr(e instanceof Error ? e.message : 'Failed to toggle live recorder');
@@ -235,6 +333,38 @@ export function ReplayDashboard({
         }
     };
 
+    /** Run the real Algo 1 / Algo 2 engines over a recording (paper, on the recorded times). */
+    const runBacktest = async (file = loaded, picks = {}) => {
+        if (!file) return;
+        const use1 = picks.applyAlgo1 ?? applyAlgo1;
+        const use2 = picks.applyAlgo2 ?? applyAlgo2;
+        const id1 = picks.algo1Id ?? selectedAlgo1Id;
+        const id2 = picks.algo2Id ?? selectedAlgo2Id;
+        if (!use1 && !use2) {
+            setBt({ running: false, result: null, error: 'Tick Algo 1 and/or Algo 2 to test them on this recording.', key: '' });
+            return;
+        }
+        const key = `${file.type}/${file.name}|${use1 ? id1 : '-'}|${use2 ? id2 : '-'}`;
+        const seq = btSeqRef.current + 1;
+        btSeqRef.current = seq;
+        setBt((prev) => ({ ...prev, running: true, error: '' }));
+        try {
+            const res = await apiPost('/api/recorder/backtest', {
+                type: file.type,
+                name: file.name,
+                algo1RuleId: use1 ? id1 : null,
+                haHoldRuleId: use2 ? id2 : null
+            });
+            if (btSeqRef.current !== seq) return;
+            setBt({ running: false, result: res, error: '', key });
+            if (res?.algo1) setRuleTab('algo1');
+            else if (res?.haHold) setRuleTab('haHold');
+        } catch (e) {
+            if (btSeqRef.current !== seq) return;
+            setBt({ running: false, result: null, error: e instanceof Error ? e.message : 'Replay test failed', key });
+        }
+    };
+
     const loadRecording = async (type, name) => {
         setBusy(true);
         setPlaying(false);
@@ -246,15 +376,12 @@ export function ReplayDashboard({
             if (clean.length === 0) {
                 throw new Error('Recording contains no valid candles.');
             }
-            setLoaded({
-                type,
-                name,
-                symbol: res.symbol || name,
-                candles: clean,
-                ticksCount: res.ticksCount || null
-            });
+            const file = { type, name, symbol: res.symbol || name, candles: clean, ticksCount: res.ticksCount || null };
+            setLoaded(file);
+            setBt({ running: false, result: null, error: '', key: '' });
             setCursor(Math.min(clean.length, Math.max(1, Math.min(20, clean.length))));
-            setMsg(`Loaded ${res.symbol} (${clean.length} 1m candles) — ready to replay.`);
+            setMsg(`Loaded ${res.symbol} (${clean.length} 1m candles). Testing your algos on it…`);
+            void runBacktest(file);
         } catch (e) {
             setErr(e instanceof Error ? e.message : 'Failed to load recording');
         } finally {
@@ -271,6 +398,7 @@ export function ReplayDashboard({
                 setLoaded(null);
                 setCursor(0);
                 setPlaying(false);
+                setBt({ running: false, result: null, error: '', key: '' });
             }
             await refreshStatus();
         } catch (e) {
@@ -302,54 +430,70 @@ export function ReplayDashboard({
     }, [loaded, cursor]);
 
     const currentBar = visibleBars.length > 0 ? visibleBars[visibleBars.length - 1] : null;
+    const result = bt.result;
+    const currentKey = loaded ? `${loaded.type}/${loaded.name}|${applyAlgo1 ? selectedAlgo1Id : '-'}|${applyAlgo2 ? selectedAlgo2Id : '-'}` : '';
+    const resultStale = Boolean(result) && bt.key !== currentKey;
 
+    // Real engine results up to the playback cursor
+    const algo1Trades = useMemo(
+        () => (applyAlgo1 && result?.algo1 ? tradesAtCursor(result.algo1.trades, currentBar) : []),
+        [applyAlgo1, result, currentBar]
+    );
+    const algo2Trades = useMemo(
+        () => (applyAlgo2 && result?.haHold ? tradesAtCursor(result.haHold.trades, currentBar) : []),
+        [applyAlgo2, result, currentBar]
+    );
+    const algo1Stats = useMemo(() => (algo1Trades.length ? tradeStats(algo1Trades) : EMPTY_STATS), [algo1Trades]);
+    const algo2Stats = useMemo(() => (algo2Trades.length ? tradeStats(algo2Trades) : EMPTY_STATS), [algo2Trades]);
+    const algo1Events = useMemo(() => eventsAtCursor(result?.algo1?.events || [], currentBar), [result, currentBar]);
+    const algo2Events = useMemo(() => eventsAtCursor(result?.haHold?.events || [], currentBar), [result, currentBar]);
+
+    // HA Hold chart: green from each real HA Hold buy while price stays above the buy price,
+    // normal Heikin-Ashi colours everywhere else.
     const haHoldEval = useMemo(
-        () => (applyAlgo2
-            ? simulateHaHoldOnBars(visibleBars, {
-                quantity: algo2Qty,
-                targetPts: algo2TargetPts,
-                universalProfit: algo2UniversalProfit
-            })
-            : {
-                ...evaluateHaHoldTimeline([]),
-                targetLevel: null,
-                universalHit: false,
-                trades: [],
-                openPosition: null,
-                markers: [],
-                stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, netPnl: 0, maxDrawdown: 0 }
-            }),
-        [visibleBars, applyAlgo2, algo2Qty, algo2TargetPts, algo2UniversalProfit]
+        () => evaluateHaHoldFromOriginal(visibleBars, { trades: applyAlgo2 ? haHoldChartTrades(algo2Trades) : [] }),
+        [visibleBars, applyAlgo2, algo2Trades]
     );
 
     const haHoldPriceLines = useMemo(() => {
-        if (!applyAlgo2) return [];
-        const lines = [];
-        if (haHoldEval.state === 'GREEN' && Number(haHoldEval.entryLevel) > 0) {
-            lines.push({
-                price: Number(haHoldEval.entryLevel),
-                color: '#f59e0b',
-                lineWidth: 2,
-                lineStyle: 'dashed',
-                title: `Initial Stop ₹${Number(haHoldEval.entryLevel).toFixed(2)}`
-            });
+        const open = algo2Stats.open;
+        if (!applyAlgo2 || !open) return [];
+        const hh = result?.rules?.haHold?.haHold || {};
+        const lines = [{
+            price: Number(open.entryPrice),
+            color: '#10b981',
+            lineWidth: 2,
+            lineStyle: 'dashed',
+            title: `Buy ₹${Number(open.entryPrice).toFixed(2)}`
+        }];
+        if (Number(hh.armPts) > 0) {
+            lines.push({ price: Number(open.entryPrice) + Number(hh.armPts), color: '#22d3ee', lineWidth: 1, lineStyle: 'dashed', title: `Arm +${hh.armPts}` });
         }
-        if (haHoldEval.state === 'GREEN' && Number(haHoldEval.targetLevel) > 0) {
-            lines.push({
-                price: Number(haHoldEval.targetLevel),
-                color: '#10b981',
-                lineWidth: 2,
-                lineStyle: 'dashed',
-                title: `Profit Target ₹${Number(haHoldEval.targetLevel).toFixed(2)}`
-            });
+        if (Number(hh.costBufferPts) > 0) {
+            lines.push({ price: Number(open.entryPrice) + Number(hh.costBufferPts), color: '#f59e0b', lineWidth: 1, lineStyle: 'dashed', title: `Cost +${hh.costBufferPts}` });
         }
         return lines;
-    }, [applyAlgo2, haHoldEval.state, haHoldEval.entryLevel, haHoldEval.targetLevel]);
+    }, [applyAlgo2, algo2Stats.open, result]);
 
-    const algo1Sim = useMemo(
-        () => (applyAlgo1 ? simulateRuleOnBars(visibleBars, ruleCfg) : { trades: [], openPosition: null, markers: [], stats: { totalTrades: 0, wins: 0, losses: 0, winRate: 0, netPnl: 0, maxDrawdown: 0 } }),
-        [visibleBars, applyAlgo1, ruleCfg]
+    // Quick custom tester (simplified, not the real algo)
+    const customSim = useMemo(
+        () => (ruleTab === 'custom' ? simulateRuleOnBars(visibleBars, ruleCfg) : null),
+        [ruleTab, visibleBars, ruleCfg]
     );
+
+    const originalMarkers = ruleTab === 'custom'
+        ? (ruleCfg.showMarkersOnOriginal ? customSim?.markers || null : null)
+        : (applyAlgo1 ? tradeMarkers(algo1Trades, { label: 'A1', buyColor: '#f59e0b' }) : null);
+    const haHoldMarkers = applyAlgo2 && showAlgo2Markers ? tradeMarkers(algo2Trades, { label: 'A2' }) : null;
+
+    const pickAlgo1 = (id) => {
+        setSelectedAlgo1Id(id);
+        if (loaded) void runBacktest(loaded, { algo1Id: id });
+    };
+    const pickAlgo2 = (id) => {
+        setSelectedAlgo2Id(id);
+        if (loaded) void runBacktest(loaded, { algo2Id: id });
+    };
 
     return (
         <section className="panel space-y-4">
@@ -358,7 +502,7 @@ export function ReplayDashboard({
                 <div>
                     <h2 className="text-sm font-bold text-slate-100">Chart Recorder &amp; Replay Lab</h2>
                     <p className="text-[11px] text-slate-400">
-                        Record live market charts and replay them bar-by-bar to test Algo 2 (HA Hold) and Algo 1 rules safely in paper mode.
+                        Record live ticks during market hours, then replay them any time (also after market close) and test your real Algo 1 and Algo 2 rules on them in paper mode.
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -377,21 +521,30 @@ export function ReplayDashboard({
                 </div>
             </div>
 
+            {recStatus.recording && (
+                <div className="rounded-lg border border-rose-500/30 bg-rose-950/20 px-3 py-2 text-[11px] text-rose-100">
+                    Recording since {formatIstMs(recStatus.startedAt)} IST · {Number(recStatus.recordedTicks || 0).toLocaleString('en-IN')} ticks saved
+                    {recStatus.lastTickAt ? ` · last tick ${formatIstMs(recStatus.lastTickAt)}` : ' · waiting for ticks (market closed or feed not connected)'}
+                    {recStatus.pinned?.length ? ` · kept subscribed: ${recStatus.pinned.map((p) => p.symbol).join(', ')}` : ''}
+                    {recStatus.forcedOn ? ' · always on (TICK_RECORD=true)' : ''}
+                </div>
+            )}
+
             {err && <p className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">{err}</p>}
             {msg && <p className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-300">{msg}</p>}
 
             {/* Live Chart Snapshot + Saved Recordings List */}
             <div className="grid gap-3 lg:grid-cols-3 text-xs">
                 <div className="space-y-2 rounded-lg border border-cyan-500/25 bg-slate-950/60 p-3">
-                    <div className="font-bold text-cyan-300">1-Click Snapshot Live Chart</div>
+                    <div className="font-bold text-cyan-300">Symbol to record</div>
                     <p className="text-[11px] text-slate-400">
-                        Captures all loaded 1-min candles for any live symbol so you can immediately replay and test rules.
+                        This symbol stays subscribed while recording (with everything else that is streaming). <strong>Save Snapshot</strong> stores its loaded 1-min candles instead (no ticks, so replay results are approximate).
                     </p>
                     <div className="flex gap-2">
                         <input
                             value={captureSymbol}
                             onChange={(e) => setCaptureSymbol(e.target.value.toUpperCase())}
-                            placeholder="e.g. NIFTY26DEC24500CE"
+                            placeholder="e.g. NIFTY22DEC2625800CE"
                             className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
                         />
                         <button
@@ -479,15 +632,15 @@ export function ReplayDashboard({
                             )}
                             {haHoldEval.state === 'GREEN' ? (
                                 <span className="rounded-full border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                                    HA HOLD: GREEN (Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)})
+                                    HA HOLD: GREEN (Buy ₹{Number(haHoldEval.entryLevel).toFixed(2)})
                                 </span>
-                            ) : haHoldEval.state === 'RED' ? (
-                                <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-300">
-                                    HA HOLD: RED (Entry Touched)
+                            ) : haHoldEval.state === 'NORMAL' ? (
+                                <span className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-200">
+                                    HA HOLD: NORMAL (below buy price)
                                 </span>
                             ) : (
                                 <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
-                                    HA HOLD: WAITING
+                                    HA HOLD: WAITING FOR TRIGGER
                                 </span>
                             )}
                         </div>
@@ -559,9 +712,37 @@ export function ReplayDashboard({
                         className="w-full accent-cyan-500"
                     />
 
-                    {/* Apply Algo 1 & Algo 2 Controls + Live Comparison */}
+                    {/* Real-engine test status */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2 text-[11px]">
+                        <div className="text-slate-300">
+                            {bt.running ? (
+                                <span className="text-cyan-300">Running your algos on this recording… (a full day can take about 30 s)</span>
+                            ) : result ? (
+                                <span>
+                                    Tested with the <strong>real Algo 1 / Algo 2 engines</strong> on {result.day} ({istHm(result.from)}–{istHm(result.until)} IST, {Number(result.ticks).toLocaleString('en-IN')} ticks, lot size {result.lotSize})
+                                    {result.seededBars ? `, ${result.seededBars} earlier candles as history` : ''}. Each algo runs alone, paper mode, with your current risk settings.
+                                    {resultStale && <span className="ml-1 text-amber-300">Selection changed: run again.</span>}
+                                </span>
+                            ) : (
+                                <span className="text-slate-400">Pick the rules below and run them on this recording.</span>
+                            )}
+                            {result?.source === 'candles' && (
+                                <div className="mt-1 text-amber-300">Approximate: this snapshot has 1-minute candles only, so ticks were rebuilt from them. Use a Live Tick recording for exact results.</div>
+                            )}
+                            {bt.error && <div className="mt-1 text-rose-300">{bt.error}</div>}
+                        </div>
+                        <button
+                            type="button"
+                            disabled={bt.running}
+                            onClick={() => void runBacktest(loaded)}
+                            className="rounded bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 disabled:opacity-50"
+                        >
+                            {bt.running ? 'Running…' : '▶ Test my algos on this recording'}
+                        </button>
+                    </div>
+
+                    {/* Algo 1 & Algo 2 selectors + stats at the cursor */}
                     <div className="grid gap-2.5 lg:grid-cols-2 text-xs">
-                        {/* Algo 1 Selector & Live Stats */}
                         <div className={`space-y-2 rounded-lg border p-2.5 ${applyAlgo1 ? 'border-amber-500/40 bg-amber-950/15' : 'border-slate-800 bg-slate-900/40 opacity-70'}`}>
                             <div className="flex flex-wrap items-center justify-between gap-2">
                                 <label className="flex items-center gap-2 font-bold text-amber-300 cursor-pointer">
@@ -571,45 +752,27 @@ export function ReplayDashboard({
                                         onChange={(e) => setApplyAlgo1(e.target.checked)}
                                         className="accent-amber-400"
                                     />
-                                    Apply Algo 1 (on Original Chart)
+                                    Algo 1 (markers on Original Chart)
                                 </label>
                                 <select
                                     value={selectedAlgo1Id}
-                                    onChange={(e) => pickAlgo1Rule(e.target.value)}
-                                    disabled={!applyAlgo1}
+                                    onChange={(e) => pickAlgo1(e.target.value)}
+                                    disabled={!applyAlgo1 || bt.running}
                                     className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 disabled:opacity-50"
                                 >
-                                    <option value="custom">Custom Algo 1 Settings</option>
+                                    <option value="default">Default rule (green candle in, red candle out)</option>
                                     {algo1Rules.map((r) => (
                                         <option key={r.id} value={r.id}>
-                                            Saved: {r.tradingsymbol || r.strikeSelection?.underlying || r.id} ({r.chartType || 'candle'})
+                                            Saved: {r.tradingsymbol || r.strikeSelection?.underlying || r.id} ({r.chartType || 'candle'}, {r.entryTrigger?.mode})
                                         </option>
                                     ))}
                                 </select>
                             </div>
-                            <div className="grid grid-cols-3 gap-2 text-[11px]">
-                                <div>
-                                    <span className="text-slate-400">Net P&amp;L</span>
-                                    <div className={`font-mono font-bold ${algo1Sim.stats.netPnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
-                                        ₹{algo1Sim.stats.netPnl.toFixed(2)}
-                                    </div>
-                                </div>
-                                <div>
-                                    <span className="text-slate-400">Trades / Win%</span>
-                                    <div className="font-mono font-bold text-slate-100">
-                                        {algo1Sim.stats.totalTrades} ({algo1Sim.stats.winRate}%)
-                                    </div>
-                                </div>
-                                <div>
-                                    <span className="text-slate-400">Position</span>
-                                    <div className="font-mono font-bold text-amber-200 truncate">
-                                        {algo1Sim.openPosition ? `IN ₹${algo1Sim.openPosition.entryPrice.toFixed(2)}` : 'FLAT'}
-                                    </div>
-                                </div>
-                            </div>
+                            {applyAlgo1 && result?.algo1 ? <StatGrid stats={algo1Stats} /> : (
+                                <p className="text-[11px] text-slate-500">{applyAlgo1 ? 'Not tested yet.' : 'Off.'}</p>
+                            )}
                         </div>
 
-                        {/* Algo 2 (HA Hold) Selector & Live Stats */}
                         <div className={`space-y-2 rounded-lg border p-2.5 ${applyAlgo2 ? 'border-cyan-500/40 bg-cyan-950/15' : 'border-slate-800 bg-slate-900/40 opacity-70'}`}>
                             <div className="flex flex-wrap items-center justify-between gap-2">
                                 <label className="flex items-center gap-2 font-bold text-cyan-300 cursor-pointer">
@@ -619,89 +782,30 @@ export function ReplayDashboard({
                                         onChange={(e) => setApplyAlgo2(e.target.checked)}
                                         className="accent-cyan-400"
                                     />
-                                    Apply Algo 2 – HA Hold
+                                    Algo 2 – HA Hold (on HA Hold Chart)
                                 </label>
-                                <div className="flex items-center gap-1.5">
-                                    <select
-                                        value={selectedAlgo2Id}
-                                        onChange={(e) => pickAlgo2Rule(e.target.value)}
-                                        disabled={!applyAlgo2}
-                                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 disabled:opacity-50"
-                                    >
-                                        <option value="default">Default HA Hold</option>
-                                        {algo2Rules.map((r) => (
-                                            <option key={r.id} value={r.id}>
-                                                Saved: {r.tradingsymbol || r.strikeSelection?.underlying || r.id} ({r.lots || 1} lot)
-                                            </option>
-                                        ))}
-                                    </select>
-                                    <input
-                                        type="number"
-                                        min="1"
-                                        value={algo2Qty}
-                                        disabled={!applyAlgo2}
-                                        onChange={(e) => setAlgo2Qty(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                                        title="Algo 2 Quantity"
-                                        className="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] text-slate-100"
-                                    />
-                                </div>
+                                <select
+                                    value={selectedAlgo2Id}
+                                    onChange={(e) => pickAlgo2(e.target.value)}
+                                    disabled={!applyAlgo2 || bt.running}
+                                    className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 disabled:opacity-50"
+                                >
+                                    <option value="default">Default HA Hold rule</option>
+                                    {algo2Rules.map((r) => (
+                                        <option key={r.id} value={r.id}>
+                                            Saved: {r.tradingsymbol || r.strikeSelection?.underlying || r.id} ({r.lots || 1} lot)
+                                        </option>
+                                    ))}
+                                </select>
                             </div>
-                            <div className="grid grid-cols-3 gap-2 text-[11px]">
-                                <label className="block text-[10px] text-slate-400">Qty
-                                    <input
-                                        type="number"
-                                        min="1"
-                                        value={algo2Qty}
-                                        disabled={!applyAlgo2}
-                                        onChange={(e) => setAlgo2Qty(Math.max(1, parseInt(e.target.value, 10) || 1))}
-                                        className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] text-slate-100"
-                                    />
-                                </label>
-                                <label className="block text-[10px] text-slate-400">Profit Target (pts)
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        step="0.5"
-                                        value={algo2TargetPts}
-                                        disabled={!applyAlgo2}
-                                        onChange={(e) => setAlgo2TargetPts(Math.max(0, Number(e.target.value) || 0))}
-                                        className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] text-slate-100"
-                                    />
-                                </label>
-                                <label className="block text-[10px] text-slate-400">Universal Profit (₹)
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        step="100"
-                                        value={algo2UniversalProfit}
-                                        disabled={!applyAlgo2}
-                                        onChange={(e) => setAlgo2UniversalProfit(Math.max(0, Number(e.target.value) || 0))}
-                                        className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[11px] text-slate-100"
-                                    />
-                                </label>
-                            </div>
-                            <div className="grid grid-cols-3 gap-2 text-[11px]">
-                                <div>
-                                    <span className="text-slate-400">Net P&amp;L</span>
-                                    <div className={`font-mono font-bold ${haHoldEval.stats.netPnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
-                                        ₹{haHoldEval.stats.netPnl.toFixed(2)}
-                                    </div>
-                                </div>
-                                <div>
-                                    <span className="text-slate-400">Trades / Win%</span>
-                                    <div className="font-mono font-bold text-slate-100">
-                                        {haHoldEval.stats.totalTrades} ({haHoldEval.stats.winRate}%)
-                                    </div>
-                                </div>
-                                <div>
-                                    <span className="text-slate-400">Status</span>
-                                    <div className={`font-mono font-bold ${haHoldEval.universalHit ? 'text-amber-300' : haHoldEval.state === 'GREEN' ? 'text-emerald-300' : haHoldEval.state === 'RED' ? 'text-rose-300' : 'text-slate-400'}`}>
-                                        {haHoldEval.universalHit
-                                            ? 'UNIVERSAL HIT · STOPPED'
-                                            : `${haHoldEval.state}${haHoldEval.entryLevel ? ` (Stop ₹${Number(haHoldEval.entryLevel).toFixed(1)})` : ''}`}
-                                    </div>
-                                </div>
-                            </div>
+                            {applyAlgo2 && result?.haHold ? <StatGrid stats={algo2Stats} /> : (
+                                <p className="text-[11px] text-slate-500">{applyAlgo2 ? 'Not tested yet.' : 'Off.'}</p>
+                            )}
+                            {applyAlgo2 && result?.rules?.haHold?.haHold && (
+                                <p className="text-[10px] text-slate-500">
+                                    Hold from buy +{result.rules.haHold.haHold.armPts} · normal at buy +{result.rules.haHold.haHold.costBufferPts} · hard SL buy −{result.rules.haHold.haHold.postCostSLPts}
+                                </p>
+                            )}
                         </div>
                     </div>
 
@@ -710,7 +814,7 @@ export function ReplayDashboard({
                         <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-slate-950/70 p-2">
                             <div className="flex items-center justify-between px-1 text-[11px]">
                                 <span className="font-bold text-cyan-300">
-                                    1. HA Hold Chart <span className="font-normal text-slate-400">({applyAlgo2 ? 'Algo 2 Applied' : 'Algo 2 OFF'})</span>
+                                    1. HA Hold Chart <span className="font-normal text-slate-400">({applyAlgo2 ? 'green from each Algo 2 buy while above the buy price' : 'Algo 2 OFF'})</span>
                                 </span>
                                 <label className="flex items-center gap-1 text-[10px] text-slate-300">
                                     <input
@@ -727,11 +831,11 @@ export function ReplayDashboard({
                                 liveCandle={null}
                                 interval="ONE_MINUTE"
                                 symbol={`${loaded.symbol} (REPLAY)`}
-                                markers={applyAlgo2 && showAlgo2Markers ? haHoldEval.markers : null}
+                                markers={haHoldMarkers}
                                 priceLines={haHoldPriceLines}
                                 chartTypeOverride="heikin"
                                 indicatorOverride={NO_INDICATORS_OVERRIDE}
-                                barColorOverrides={applyAlgo2 ? haHoldEval.colorByTime : null}
+                                barColorOverrides={haHoldEval.colorByTime}
                             />
                         </div>
 
@@ -762,66 +866,75 @@ export function ReplayDashboard({
                                 liveCandle={null}
                                 interval="ONE_MINUTE"
                                 symbol={loaded.symbol}
-                                markers={applyAlgo1 && ruleCfg.showMarkersOnOriginal ? algo1Sim.markers : null}
+                                markers={originalMarkers}
                                 chartTypeOverride={originalChartType}
                             />
                         </div>
                     </div>
 
-                    {/* Rule Testing Results */}
+                    {/* Results */}
                     <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                                <button
-                                    type="button"
-                                    onClick={() => setRuleTab('haHold')}
-                                    className={`rounded px-3 py-1.5 text-xs font-bold ${ruleTab === 'haHold' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
-                                >
-                                    Algo 2 – HA Hold Events ({haHoldEval.events.length})
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => setRuleTab('algo1')}
-                                    className={`rounded px-3 py-1.5 text-xs font-bold ${ruleTab === 'algo1' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
-                                >
-                                    Algo 1 / Custom Rule Tester ({algo1Sim.stats.totalTrades} trades)
-                                </button>
-                            </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                                type="button"
+                                onClick={() => setRuleTab('algo1')}
+                                className={`rounded px-3 py-1.5 text-xs font-bold ${ruleTab === 'algo1' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                            >
+                                Algo 1 trades ({algo1Trades.length})
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setRuleTab('haHold')}
+                                className={`rounded px-3 py-1.5 text-xs font-bold ${ruleTab === 'haHold' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                            >
+                                Algo 2 – HA Hold trades ({algo2Trades.length})
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setRuleTab('custom')}
+                                className={`rounded px-3 py-1.5 text-xs font-bold ${ruleTab === 'custom' ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                            >
+                                Quick custom test
+                            </button>
                         </div>
 
-                        {ruleTab === 'haHold' ? (
-                            haHoldEval.events.length === 0 ? (
-                                <p className="py-3 text-center text-[11px] text-slate-500">
-                                    No HA Hold transitions yet up to bar {cursor}. Press Play or scrub forward.
-                                </p>
+                        {ruleTab === 'algo1' && (
+                            !applyAlgo1 || !result?.algo1 ? (
+                                <p className="py-3 text-center text-[11px] text-slate-500">Tick Algo 1 and run the test to see its trades.</p>
                             ) : (
-                                <div className="max-h-52 overflow-y-auto">
-                                    <table className="w-full text-[11px]">
-                                        <thead>
-                                            <tr className="text-left text-slate-500 border-b border-slate-800">
-                                                <th className="py-1 pr-2">Time (IST)</th>
-                                                <th className="py-1 pr-2">Event</th>
-                                                <th className="py-1 pr-2">Entry Level</th>
-                                                <th className="py-1">Detail</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            {haHoldEval.events.slice().reverse().map((ev, idx) => (
-                                                <tr key={`${ev.time}-${idx}`} className="border-b border-slate-800/60 text-slate-200">
-                                                    <td className="py-1 pr-2 font-mono">{formatIst(ev.time)}</td>
-                                                    <td className={`py-1 pr-2 font-bold ${ev.type === 'ENTRY_TOUCHED_RED' ? 'text-rose-400' : 'text-emerald-400'}`}>
-                                                        {ev.type}
-                                                    </td>
-                                                    <td className="py-1 pr-2 font-mono">₹{Number(ev.entryLevel).toFixed(2)}</td>
-                                                    <td className="py-1 text-slate-300">{ev.detail}</td>
-                                                </tr>
-                                            ))}
-                                        </tbody>
-                                    </table>
+                                <div className="space-y-2">
+                                    {algo1Trades.length === 0 ? (
+                                        <p className="py-2 text-center text-[11px] text-slate-500">
+                                            No Algo 1 trade up to bar {cursor}.
+                                            {result.algo1.trades.length === 0 ? ` ${noTradeHint(result, result.rules?.algo1)}` : ' Press Play or scrub forward.'}
+                                        </p>
+                                    ) : <TradesTable trades={algo1Trades} />}
+                                    <EventsTable events={algo1Events} />
                                 </div>
                             )
-                        ) : (
+                        )}
+
+                        {ruleTab === 'haHold' && (
+                            !applyAlgo2 || !result?.haHold ? (
+                                <p className="py-3 text-center text-[11px] text-slate-500">Tick Algo 2 and run the test to see its trades.</p>
+                            ) : (
+                                <div className="space-y-2">
+                                    {algo2Trades.length === 0 ? (
+                                        <p className="py-2 text-center text-[11px] text-slate-500">
+                                            No Algo 2 trade up to bar {cursor}.
+                                            {result.haHold.trades.length === 0 ? ` ${noTradeHint(result, result.rules?.haHold)}` : ' Press Play or scrub forward.'}
+                                        </p>
+                                    ) : <TradesTable trades={algo2Trades} showPhase />}
+                                    <EventsTable events={algo2Events} />
+                                </div>
+                            )
+                        )}
+
+                        {ruleTab === 'custom' && customSim && (
                             <div className="space-y-3">
+                                <p className="text-[11px] text-amber-300">
+                                    Simplified quick test on closed 1-minute candles. It is not your real algo; use the Algo 1 / Algo 2 tabs for that.
+                                </p>
                                 <div className="grid gap-2 sm:grid-cols-5">
                                     <label className="block text-[11px] text-slate-400">Signal Chart
                                         <select
@@ -882,31 +995,31 @@ export function ReplayDashboard({
                                 <div className="grid gap-2 sm:grid-cols-4 rounded border border-slate-800 bg-slate-900/60 p-2 text-[11px]">
                                     <div>
                                         <span className="text-slate-400">Net P&amp;L</span>
-                                        <div className={`font-mono font-bold ${algo1Sim.stats.netPnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
-                                            ₹{algo1Sim.stats.netPnl.toFixed(2)}
+                                        <div className={`font-mono font-bold ${pnlClass(customSim.stats.netPnl)}`}>
+                                            ₹{customSim.stats.netPnl.toFixed(2)}
                                         </div>
                                     </div>
                                     <div>
                                         <span className="text-slate-400">Trades / Win Rate</span>
                                         <div className="font-mono font-bold text-slate-100">
-                                            {algo1Sim.stats.totalTrades} ({algo1Sim.stats.winRate}%)
+                                            {customSim.stats.totalTrades} ({customSim.stats.winRate}%)
                                         </div>
                                     </div>
                                     <div>
                                         <span className="text-slate-400">Max Drawdown</span>
-                                        <div className="font-mono font-bold text-amber-300">₹{algo1Sim.stats.maxDrawdown.toFixed(2)}</div>
+                                        <div className="font-mono font-bold text-amber-300">₹{customSim.stats.maxDrawdown.toFixed(2)}</div>
                                     </div>
                                     <div>
                                         <span className="text-slate-400">Open Position</span>
                                         <div className="font-mono font-bold text-cyan-300">
-                                            {algo1Sim.openPosition
-                                                ? `IN ₹${algo1Sim.openPosition.entryPrice.toFixed(2)} (${algo1Sim.openPosition.unrealizedPnl >= 0 ? '+' : ''}₹${algo1Sim.openPosition.unrealizedPnl.toFixed(2)})`
+                                            {customSim.openPosition
+                                                ? `IN ₹${customSim.openPosition.entryPrice.toFixed(2)} (${customSim.openPosition.unrealizedPnl >= 0 ? '+' : ''}₹${customSim.openPosition.unrealizedPnl.toFixed(2)})`
                                                 : 'FLAT'}
                                         </div>
                                     </div>
                                 </div>
 
-                                {algo1Sim.trades.length > 0 && (
+                                {customSim.trades.length > 0 && (
                                     <div className="max-h-52 overflow-y-auto">
                                         <table className="w-full text-[11px]">
                                             <thead>
@@ -920,7 +1033,7 @@ export function ReplayDashboard({
                                                 </tr>
                                             </thead>
                                             <tbody>
-                                                {algo1Sim.trades.slice().reverse().map((t, idx) => (
+                                                {customSim.trades.slice().reverse().map((t, idx) => (
                                                     <tr key={`${t.entryTime}-${idx}`} className="border-b border-slate-800/60 text-slate-200">
                                                         <td className="py-1 pr-2 font-mono">{formatIst(t.entryTime)}</td>
                                                         <td className="py-1 pr-2 font-mono">{formatIst(t.exitTime)}</td>

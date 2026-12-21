@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
-import { evaluateHaHoldFromOriginal } from '../lib/haHoldChartState';
+import { evaluateHaHoldFromOriginal, haHoldTradesForSymbol } from '../lib/haHoldChartState';
 
 const NO_INDICATORS_OVERRIDE = {
     enabled: {
@@ -59,8 +59,7 @@ const DEFAULT_RULE = {
         postCostExit: 'HA_RED_TICK',
         postCostSLPts: 10.0,
         holdDisplayMode: 'REAL_WITH_SHADING',
-        targetPts: 10,
-        universalProfit: 2000
+        targetPts: 10
     }
 };
 
@@ -72,7 +71,9 @@ const DEFAULT_STRATEGY_RISK = {
     ctc_lock_points: 0,
     pl_enabled: false,
     pl_trigger_amount: 1000,
-    pl_lock_amount: 500
+    pl_lock_amount: 500,
+    universal_profit_mode: 'AMOUNT',
+    universal_profit_value: 0
 };
 
 const FALLBACK_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
@@ -126,7 +127,8 @@ function HaHoldLiveChart({
     ticks,
     subscribeChart,
     unsubscribeChart,
-    addCandleListener
+    addCandleListener,
+    trades = []
 }) {
     const [candles, setCandles] = useState([]);
     const [liveCandle, setLiveCandle] = useState(null);
@@ -200,9 +202,11 @@ function HaHoldLiveChart({
         [candles, liveCandle]
     );
 
+    // The initial point is the price when Algo 2 triggers (its buy): green while price stays
+    // above it, normal once price goes below it, normal before a trigger and after the exit.
     const haHoldEval = useMemo(
-        () => evaluateHaHoldFromOriginal(originalBars),
-        [originalBars]
+        () => evaluateHaHoldFromOriginal(originalBars, { trades }),
+        [originalBars, trades]
     );
 
     const priceLines = useMemo(() => {
@@ -212,7 +216,7 @@ function HaHoldLiveChart({
                 color: '#10b981',
                 lineWidth: 2,
                 lineStyle: 'dashed',
-                title: `Entry Level ₹${Number(haHoldEval.entryLevel).toFixed(2)}`
+                title: `Buy Price ₹${Number(haHoldEval.entryLevel).toFixed(2)}`
             }];
         }
         return [];
@@ -236,15 +240,15 @@ function HaHoldLiveChart({
                     <strong className="text-slate-100">{symbol}</strong>
                     {haHoldEval.state === 'GREEN' ? (
                         <span className="rounded-full border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                            GREEN · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                            GREEN · Buy ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
-                    ) : haHoldEval.state === 'RED' ? (
-                        <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-300">
-                            RED · Entry Touched
+                    ) : haHoldEval.state === 'NORMAL' ? (
+                        <span className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-200">
+                            NORMAL · Below Buy Price
                         </span>
                     ) : (
                         <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
-                            WAITING FOR GREEN TRADE
+                            WAITING FOR ALGO 2 TO TRIGGER
                         </span>
                     )}
                     {ltp > 0 && <span className="text-[11px] font-mono text-slate-300">LTP ₹{ltp.toFixed(2)}</span>}
@@ -545,6 +549,12 @@ export function HaHoldPanel({
         updateRule((curr) => ({ ...curr, haHold: { ...DEFAULT_RULE.haHold, ...(curr.haHold || {}), ...patch } }));
     };
 
+    const updateStrategyRisk = (patch) => {
+        settingsDirtyRef.current = true;
+        setSavedMsg('');
+        setStrategySettings((curr) => ({ ...curr, risk: { ...DEFAULT_STRATEGY_RISK, ...(curr.risk || {}), ...patch } }));
+    };
+
     const updateStrike = (patch) => {
         updateRule((curr) => ({ ...curr, strikeSelection: { ...DEFAULT_RULE.strikeSelection, ...(curr.strikeSelection || {}), ...patch } }));
     };
@@ -655,6 +665,23 @@ export function HaHoldPanel({
         };
     }, [rule, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike, selectedChartLeg]);
 
+    // Today's HA Hold buys/exits on the charted contract: the chart stays green above their buy price.
+    const chartTrades = useMemo(
+        () => haHoldTradesForSymbol(status.tradeLog, status.activeEntries, chartTarget.symbol),
+        [status.tradeLog, status.activeEntries, chartTarget.symbol]
+    );
+
+    const universalMode = strategySettings.risk?.universal_profit_mode === 'PERCENT' ? 'PERCENT' : 'AMOUNT';
+    const universalValue = Number(strategySettings.risk?.universal_profit_value || 0);
+    const up = status.universalProfit || null;
+    const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+    const universalNote = !(universalValue > 0)
+        ? 'Off (0). All Algo 2 trades today; closes them all and stops Algo 2 for the day.'
+        : up?.hit
+            ? `Reached at ${formatTime(up.hit.at)} (${inr(up.hit.pnl)}). Algo 2 stopped for today.`
+            : universalMode === 'PERCENT'
+                ? (up?.target != null ? `${universalValue}% of ${inr(up.capital)} = ${inr(up.target)} · today ${inr(up.dayPnl)}` : `${universalValue}% of capital (capital not read yet)`)
+                : `Today ${inr(up?.dayPnl)} of ${inr(universalValue)}`;
     const masterOn = Boolean(status.masterEnabled ?? status.enabled);
     const savedRules = Array.isArray(status.rules) ? status.rules : [];
 
@@ -665,7 +692,7 @@ export function HaHoldPanel({
                 <div>
                     <h2 className="text-sm font-bold text-slate-100">Algo 2 – HA Hold</h2>
                     <p className="text-[11px] text-slate-400">
-                        Evaluates trade &amp; price action from the Original Chart and colors the HA Hold Chart Green until price touches the initial trade entry level, then Red until a new Green trade triggers.
+                        The initial point is set when Algo 2 triggers (its buy price). The HA Hold Chart is Green while price stays above it and back to normal Heikin-Ashi colors once price goes below it.
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -777,6 +804,7 @@ export function HaHoldPanel({
                 subscribeChart={subscribeChart}
                 unsubscribeChart={unsubscribeChart}
                 addCandleListener={addCandleListener}
+                trades={chartTrades}
             />
 
             {/* Instrument / Strike Selection */}
@@ -1096,16 +1124,33 @@ export function HaHoldPanel({
                             className="mt-1 w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                         />
                     </label>
-                    <label className="block text-[11px] text-slate-400">Universal Profit (₹)
+                    <div className="block text-[11px] text-slate-400">
+                        <div className="flex items-center gap-1.5">
+                            Universal Profit
+                            <span className="inline-flex overflow-hidden rounded border border-slate-700 bg-slate-900">
+                                {[['AMOUNT', '₹'], ['PERCENT', '%']].map(([mode, label]) => (
+                                    <button
+                                        key={mode}
+                                        type="button"
+                                        onClick={() => updateStrategyRisk({ universal_profit_mode: mode })}
+                                        className={`px-1.5 py-0.5 text-[10px] font-bold ${universalMode === mode ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </span>
+                        </div>
                         <input
                             type="number"
                             min="0"
-                            step="100"
-                            value={rule.haHold?.universalProfit ?? 2000}
-                            onChange={(e) => updateHaHold({ universalProfit: Math.max(0, Number(e.target.value) || 0) })}
+                            step={universalMode === 'PERCENT' ? '0.1' : '100'}
+                            value={strategySettings.risk?.universal_profit_value ?? 0}
+                            onChange={(e) => updateStrategyRisk({ universal_profit_value: Math.max(0, Number(e.target.value) || 0) })}
+                            title={`All Algo 2 trades today (closed + open). ${universalMode === 'PERCENT' ? '% of trading capital' : 'Rupees'}. 0 = off.`}
                             className="mt-1 w-28 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                         />
-                    </label>
+                        <div className="mt-0.5 max-w-[14rem] text-[10px] text-slate-500">{universalNote}</div>
+                    </div>
                 </div>
                 <div className="flex gap-2">
                     <button
