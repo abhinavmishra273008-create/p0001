@@ -182,7 +182,7 @@ export async function runReplay({
             riskService,
             onTick: (symbolRef, tick, receivedAt) => {
                 latestTicks[symbolRef.symbol] = { tick, updatedAt: receivedAt, stale: false };
-                paperBroker.updateLtp?.(symbolRef.symbol, Number(tick.ltp || 0));
+                paperBroker.updateQuote?.(symbolRef.symbol, tick);
             }
         }).start();
 
@@ -254,6 +254,9 @@ export async function runReplay({
             await advanceTo(t.rt);
             const ref = master.getBySymbol(t.sym) || { symbol: t.sym, token: String(t.tok || ''), exchange: t.ex || 'NSE', exchangeType: t.xt ?? 1 };
             const raw = { ltp: Number(t.ltp) };
+            if (t.bid != null) raw.bid = Number(t.bid);
+            if (t.ask != null) raw.ask = Number(t.ask);
+            if (t.oi != null) raw.openInterest = Number(t.oi);
             if (t.et != null) raw.exchangeTimestamp = t.et;
             if (t.lt != null) raw.lastTradedTimestamp = t.lt;
             if (t.v != null) raw.volume = Number(t.v);

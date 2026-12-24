@@ -61,7 +61,7 @@ const accountService = new AccountPollingService(sessionManager, () => !(brokerR
 
 const feedHealthManager = new FeedHealthManager();
 
-const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS);
+const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS, { instrumentService });
 const liveBroker = new LiveBroker(
     sessionManager,
     () => brokerRouter?.isPaperMode?.() ?? true,
@@ -266,9 +266,8 @@ const streamClient = new SmartStreamClient(sessionManager, {
             stale: false
         });
         feedHealthManager.onTickReceived();
-        const liveLtp = Number(tick?.ltp || 0);
-        paperBroker.updateLtp?.(symbol.symbol, liveLtp);
-        accountManager.updatePaperLtp(symbol.symbol, liveLtp);
+        paperBroker.updateQuote?.(symbol.symbol, tick);
+        accountManager.updatePaperQuote?.(symbol.symbol, tick);
         // Recorder -> risk stops -> candle aggregator (emits candle:update, which streams the
         // live bar to charts) -> rules, one event at a time per symbol.
         automationPipeline.ingestTick(symbol, tick, now);

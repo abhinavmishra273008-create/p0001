@@ -1,4 +1,25 @@
 import { brokerCall } from './angelRateGate.js';
+
+/**
+ * Verified Angel One SmartAPI & SEBI Retail Algo Framework compliance parameters
+ * (SEBI circular enforced from April 1, 2026; SmartAPI order gateway rules).
+ */
+export const ANGEL_ONE_COMPLIANCE = {
+    maxOrdersPerSec: 10,
+    configuredOrdersPerSec: 7,
+    staticIpRequired: true,
+    maxStaticIpsPerKey: 5,
+    dailyTokenExpiryIST: '00:00',
+    automatedOrderType: 'LIMIT',
+    disallowedAutomatedTypes: ['MARKET', 'IOC'],
+    supportedVarieties: ['NORMAL', 'STOPLOSS', 'ROBO', 'AMO'],
+    supportedOrderTypes: ['MARKET', 'LIMIT', 'STOPLOSS_LIMIT', 'STOPLOSS_MARKET'],
+    supportedProductTypes: ['DELIVERY', 'CARRYFORWARD', 'INTRADAY', 'BO'],
+    sebiEffectiveDate: '2026-04-01'
+};
+
+const FNO_EXCHANGES = new Set(['NFO', 'BFO', 'MCX', 'CDS']);
+
 /**
  * LiveBroker wraps Angel One SmartAPI order and account calls.
  * Includes a hard low-level guard that throws if Paper mode is active so
@@ -10,6 +31,7 @@ export class LiveBroker {
     isLiveTradingEnabled;
     isFeedTradingAllowed;
     orderLimits;
+    instrumentService;
 
     constructor(sessionManager, isPaperMode = () => false, isLiveTradingEnabled = () => true, isFeedTradingAllowed = () => true, orderLimits = {}) {
         this.sessionManager = sessionManager;
@@ -24,6 +46,7 @@ export class LiveBroker {
             maxQty: Number(orderLimits.maxQty) > 0 ? Number(orderLimits.maxQty) : Infinity,
             maxValue: Number(orderLimits.maxValue) > 0 ? Number(orderLimits.maxValue) : Infinity
         };
+        this.instrumentService = orderLimits.instrumentService || null;
     }
 
     assertLiveOrderAllowed(action) {
@@ -56,6 +79,15 @@ export class LiveBroker {
         }
         if (quantity === 0 && !params.orderid && params.automated !== true) {
             throw new Error(`ORDER_QTY_LIMIT: quantity must be at least 1.`);
+        }
+        // Validate exact lot-size multiples for F&O contracts per Angel One / NSE / BSE rules
+        const exchange = String(params.exchange || '').toUpperCase();
+        if (quantity > 0 && this.instrumentService && FNO_EXCHANGES.has(exchange) && params.tradingsymbol) {
+            const ref = this.instrumentService.getBySymbol?.(params.tradingsymbol);
+            const lotSize = Number(ref?.lotSize || 0);
+            if (lotSize > 1 && quantity % lotSize !== 0) {
+                throw new Error(`ORDER_LOT_SIZE_INVALID: quantity ${quantity} for ${params.tradingsymbol} must be a multiple of lot size ${lotSize}.`);
+            }
         }
         const price = Number(params.price || params.limitprice || params.ltp || 0);
         if (price > 0 && Number.isFinite(this.orderLimits.maxValue) && quantity * price > this.orderLimits.maxValue) {

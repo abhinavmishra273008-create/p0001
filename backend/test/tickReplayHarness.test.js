@@ -65,7 +65,7 @@ describe('live pipeline (server.js and replay share it)', () => {
             await feed(99, istMs('09:30', 58)); // red candle: exits on its close
             await pipeline.idle();
             const placeOrder = rig.paperBroker.placeOrder.bind(rig.paperBroker);
-            rig.paperBroker.placeOrder = async (p) => { await new Promise((r) => setTimeout(r, 50)); return placeOrder(p); };
+            rig.paperBroker.placeOrder = async (...args) => { await new Promise((r) => setTimeout(r, 50)); return placeOrder(...args); };
             // Next candle's first ticks arrive while the close exit is still at the broker.
             await feed(99, istMs('09:31', 0, 100)); // closes 09:30 by tick -> exit order (slow)
             await feed(99.5, istMs('09:31', 0, 200)); // green: must be judged after the exit is done

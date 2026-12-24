@@ -44,6 +44,7 @@ describe('Stage 1: Broker Adapter & Live-Order Guard', () => {
         const liveBroker = new LiveBroker(sessionManager, () => router.isPaperMode());
         router = new BrokerRouter({ paperBroker, liveBroker });
 
+        paperBroker.updateQuote('SBIN-EQ', { ltp: 800, bid: 799.5, ask: 800.5 });
         const res = await router.placeOrder({
             tradingsymbol: 'SBIN-EQ',
             symboltoken: '3045',
@@ -56,6 +57,7 @@ describe('Stage 1: Broker Adapter & Live-Order Guard', () => {
 
         expect(res.status).toBe(true);
         expect(res.data.orderid).toMatch(/^PAPER-/);
+        expect(res.data.fillPrice).toBe(800.5);
         expect(sdk.placeOrder).not.toHaveBeenCalled();
 
         const book = await router.getOrderBook();
@@ -74,7 +76,7 @@ describe('Stage 1: Broker Adapter & Live-Order Guard', () => {
         await expect(router.setMode('LIVE', { confirmLive: false })).rejects.toThrow('explicit confirmation');
 
         // Pending order blocks switching
-        await router.placeOrder({ tradingsymbol: 'SBIN-EQ', quantity: 1 });
+        await router.placeOrder({ tradingsymbol: 'SBIN-EQ', quantity: 1, price: 800 });
         await expect(router.setMode('LIVE', { confirmLive: true })).rejects.toThrow('pending order');
 
         // Cancel pending order -> switch succeeds

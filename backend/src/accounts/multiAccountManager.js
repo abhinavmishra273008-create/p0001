@@ -279,6 +279,13 @@ export class MultiAccountManager extends EventEmitter {
         }
     }
 
+    /** Feed a full live quote (LTP + bid/ask) to every added account's paper broker. */
+    updatePaperQuote(symbol, tick) {
+        for (const account of this.accounts.values()) {
+            account.paperBroker?.updateQuote?.(symbol, tick);
+        }
+    }
+
     /**
      * Places an order and registers the fill with risk management. `entryPrice` is the price
      * the signal saw (LTP / candle close). A live order's own price is a protected LIMIT
@@ -294,6 +301,7 @@ export class MultiAccountManager extends EventEmitter {
         bypassRisk = false,
         isExit = false,
         entryPrice = 0,
+        marketQuote = null,
         strategyId = 'algo1',
         ruleId = null,
         legId = null,
@@ -426,12 +434,12 @@ export class MultiAccountManager extends EventEmitter {
             }
         }
 
-        const registerIfEntry = (orderId, uniqueOrderId, fillPx = null, pending = false) => {
+        const registerIfEntry = (orderId, uniqueOrderId, fillPx = null, pending = false, filledQty = null) => {
             if (!riskService || isExit) return;
-            const registerEntry = (px, extra = {}) => riskService.registerEntry({
+            const registerEntry = (px, extra = {}, qtyOverride = null) => riskService.registerEntry({
                 symbol: params.tradingsymbol,
                 side: params.transactiontype,
-                quantity: Number(params.quantity || 0),
+                quantity: Number(qtyOverride || filledQty || params.quantity || 0),
                 entryPrice: Number(px || 0),
                 exchange: params.exchange,
                 token: params.symboltoken,
@@ -445,7 +453,7 @@ export class MultiAccountManager extends EventEmitter {
             });
             const paperBroker = isPaper ? router.paperBroker : null;
             if (pending && paperBroker?.onOrderFilled && orderId) {
-                paperBroker.onOrderFilled(orderId, (_order, filledPx) => registerEntry(filledPx));
+                paperBroker.onOrderFilled(orderId, (_order, filledPx, actualQty) => registerEntry(filledPx, {}, actualQty));
             } else if (!isPaper && orderId) {
                 const interim = Number(fillPx) > 0
                     ? Number(fillPx)
@@ -467,7 +475,7 @@ export class MultiAccountManager extends EventEmitter {
 
         let response;
         try {
-            response = await router.placeOrder(orderParams, { isExit: isExit === true });
+            response = await router.placeOrder(orderParams, { isExit: isExit === true, marketQuote });
         } catch (error) {
             // Timeout / network error: ALWAYS check broker before allowing any retry!
             if (store && intent) {
@@ -523,7 +531,8 @@ export class MultiAccountManager extends EventEmitter {
                 orderId,
                 response?.data?.uniqueorderid || null,
                 Number(response?.data?.fillPrice || 0) || null,
-                response?.data?.pending === true
+                response?.data?.pending === true,
+                Number(response?.data?.filledShares || 0) || null
             );
         }
         return {
@@ -532,6 +541,7 @@ export class MultiAccountManager extends EventEmitter {
             orderId,
             intentId: intent?.intentId || null,
             fillPrice: Number(response?.data?.fillPrice || 0) || null,
+            filledShares: Number(response?.data?.filledShares || 0) || null,
             error: success ? null : (response?.message || 'Broker rejected order'),
             response
         };

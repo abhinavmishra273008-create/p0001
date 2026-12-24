@@ -639,6 +639,14 @@ export class HaHoldManager extends EventEmitter {
         return Number.isFinite(ltp) && ltp > 0 ? ltp : 0;
     }
 
+    latestQuote(symbol, fallbackLtp = 0) {
+        const record = symbol ? this.getLatestTicks?.()?.[symbol] : null;
+        if (record && !record.stale && record.tick) {
+            return { ...record.tick, ltp: Number(record.tick.ltp || fallbackLtp || 0) };
+        }
+        return fallbackLtp > 0 ? { ltp: Number(fallbackLtp) } : null;
+    }
+
     async resolveStrikeForRule(rule) {
         const sel = rule?.strikeSelection;
         if (!sel?.enabled) return { ok: false, error: 'Strike selection is not enabled' };
@@ -1406,17 +1414,19 @@ export class HaHoldManager extends EventEmitter {
             const tradeId = makeTradeId();
             const orderSentAt = Date.now();
             const entryIdempotencyKey = `haHold:${legKey}:BUY:${candle?.time ?? minuteBucketSec(nowMs)}:${tradeId}`;
+            const marketQuote = this.latestQuote(instrument.symbol, triggerPrice);
+            // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
             const params = {
                 variety: 'NORMAL',
                 tradingsymbol: instrument.symbol,
                 symboltoken: instrument.token,
                 transactiontype: 'BUY',
                 exchange: instrument.exchange,
-                ordertype: isPaper ? 'MARKET' : 'LIMIT',
+                ordertype: 'LIMIT',
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: String(isPaper ? triggerPrice : marketableLimitPrice(triggerPrice, 'BUY')),
+                price: String(marketableLimitPrice(triggerPrice, 'BUY')),
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(sizing.units)
@@ -1430,6 +1440,7 @@ export class HaHoldManager extends EventEmitter {
                         primaryRouter: this.primaryRouter,
                         riskService: this.riskService,
                         entryPrice: triggerPrice,
+                        marketQuote,
                         strategyId: this.strategyId,
                         ruleId: rule.id,
                         legId: legKey,
@@ -1438,7 +1449,7 @@ export class HaHoldManager extends EventEmitter {
                         manageOwnStops: true,
                         params
                     })
-                    : await this.placeViaRouter(params);
+                    : await this.placeViaRouter(params, { marketQuote });
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
@@ -1581,9 +1592,9 @@ export class HaHoldManager extends EventEmitter {
         }
     }
 
-    async placeViaRouter(params) {
+    async placeViaRouter(params, options = {}) {
         if (!this.primaryRouter) return { status: 'REJECTED', error: 'Broker router unavailable' };
-        const response = await this.primaryRouter.placeOrder(params);
+        const response = await this.primaryRouter.placeOrder(params, options);
         const ok = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
         return {
             status: ok ? 'SUBMITTED' : 'REJECTED',
@@ -1613,22 +1624,24 @@ export class HaHoldManager extends EventEmitter {
 
         try {
             const targetAccountId = entry.accountId || this.resolveTargetAccountId(rule);
-            const isPaper = this.isPaperTarget(targetAccountId);
             const triggerPrice = Number(ltp || this.latestLtp(entry.symbol) || 0);
+            const marketQuote = this.latestQuote(entry.symbol, triggerPrice);
             const ownedQty = Math.max(1, Number(entry.quantity || this.riskService?.getStrategyQuantity?.(symbolKey, this.strategyId) || 1));
             const orderSentAt = Date.now();
+            const exitSide = entry.side === 'SELL' ? 'BUY' : 'SELL';
 
+            // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
             const params = {
                 variety: 'NORMAL',
                 tradingsymbol: entry.symbol,
                 symboltoken: entry.token,
-                transactiontype: entry.side === 'SELL' ? 'BUY' : 'SELL',
+                transactiontype: exitSide,
                 exchange: entry.exchange || 'NFO',
-                ordertype: isPaper ? 'MARKET' : 'LIMIT',
+                ordertype: 'LIMIT',
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: triggerPrice > 0 ? String(isPaper ? triggerPrice : marketableLimitPrice(triggerPrice, 'SELL')) : '0',
+                price: triggerPrice > 0 ? String(marketableLimitPrice(triggerPrice, exitSide)) : '0',
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(ownedQty)
@@ -1636,7 +1649,7 @@ export class HaHoldManager extends EventEmitter {
 
             const prevRetry = this.pendingExitRetries.get(legKey);
             const attemptNum = (prevRetry?.attempts || 0) + 1;
-            const exitIdempotencyKey = `haHold:${legKey}:SELL:${entry.tradeId || entry.enteredAt}:a${attemptNum}`;
+            const exitIdempotencyKey = `haHold:${legKey}:${exitSide}:${entry.tradeId || entry.enteredAt}:a${attemptNum}`;
             let executed;
             try {
                 executed = typeof this.accountManager?.executeOrder === 'function'
@@ -1646,6 +1659,7 @@ export class HaHoldManager extends EventEmitter {
                         riskService: this.riskService,
                         bypassRisk: true,
                         isExit: true,
+                        marketQuote,
                         strategyId: this.strategyId,
                         ruleId: rule?.id || entry.ruleId,
                         legId: legKey,
@@ -1653,7 +1667,7 @@ export class HaHoldManager extends EventEmitter {
                         idempotencyKey: exitIdempotencyKey,
                         params
                     })
-                    : await this.placeViaRouter(params);
+                    : await this.placeViaRouter(params, { isExit: true, marketQuote });
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }

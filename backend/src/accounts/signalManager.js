@@ -836,6 +836,14 @@ export class CentralSignalManager extends EventEmitter {
         return Number.isFinite(ltp) && ltp > 0 ? ltp : 0;
     }
 
+    latestQuote(symbol, fallbackLtp = 0) {
+        const record = symbol ? this.getLatestTicks?.()?.[symbol] : null;
+        if (record && !record.stale && record.tick) {
+            return { ...record.tick, ltp: Number(record.tick.ltp || fallbackLtp || 0) };
+        }
+        return fallbackLtp > 0 ? { ltp: Number(fallbackLtp) } : null;
+    }
+
     getSpotPrice(underlying = 'NIFTY') {
         const spotInst = this.getSpotInstrumentForUnderlying(underlying);
         const ticks = this.getLatestTicks?.() || {};
@@ -1859,13 +1867,14 @@ export class CentralSignalManager extends EventEmitter {
         return null;
     }
 
-    async placeViaRouter(params) {
+    async placeViaRouter(params, options = {}) {
         if (!this.primaryRouter) return { status: 'REJECTED', error: 'Broker router unavailable' };
-        const response = await this.primaryRouter.placeOrder(params);
+        const response = await this.primaryRouter.placeOrder(params, options);
         const ok = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
         return {
             status: ok ? 'SUBMITTED' : 'REJECTED',
             orderId: response?.data?.orderid || null,
+            fillPrice: Number(response?.data?.fillPrice || 0) || null,
             error: ok ? null : (response?.message || 'Broker rejected order'),
             response
         };
@@ -1993,17 +2002,19 @@ export class CentralSignalManager extends EventEmitter {
             this.setLegState(legKey, 'ENTERING', 'ENTRY_ORDER_SENT');
             this.syncAggregateRuleState(rule);
             const isPaper = this.isPaperTarget(targetAccountId);
+            const marketQuote = this.latestQuote(instrument.symbol, entryPrice);
+            // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
             const params = {
                 variety: 'NORMAL',
                 tradingsymbol: instrument.symbol,
                 symboltoken: instrument.token,
                 transactiontype: 'BUY',
                 exchange: instrument.exchange,
-                ordertype: isPaper ? 'MARKET' : 'LIMIT',
+                ordertype: 'LIMIT',
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: String(isPaper ? entryPrice : marketableLimitPrice(entryPrice, 'BUY')),
+                price: String(marketableLimitPrice(entryPrice, 'BUY')),
                 squareoff: '0',
                 stoploss: sizing.stopLoss ? String(sizing.stopLoss) : '0',
                 quantity: String(sizing.units),
@@ -2026,6 +2037,7 @@ export class CentralSignalManager extends EventEmitter {
                         // The price the signal saw (LTP / candle close). Live LIMIT orders carry a
                         // protected price above it; risk must not take that as the entry price.
                         entryPrice,
+                        marketQuote,
                         strategyId: this.strategyId,
                         ruleId: rule.id,
                         legId: legKey,
@@ -2033,7 +2045,7 @@ export class CentralSignalManager extends EventEmitter {
                         idempotencyKey: entryIdempotencyKey,
                         params
                     })
-                    : await this.placeViaRouter(params);
+                    : await this.placeViaRouter(params, { marketQuote });
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
@@ -2224,17 +2236,19 @@ export class CentralSignalManager extends EventEmitter {
         }
 
         try {
+            const marketQuote = this.latestQuote(instrument.symbol, exitPrice);
+            // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
             const params = {
                 variety: 'NORMAL',
                 tradingsymbol: instrument.symbol,
                 symboltoken: instrument.token,
                 transactiontype: exitSide,
                 exchange: instrument.exchange,
-                ordertype: isPaper ? 'MARKET' : 'LIMIT',
+                ordertype: 'LIMIT',
                 automated: true,
                 producttype: position?.productType || 'INTRADAY',
                 duration: 'DAY',
-                price: exitPrice > 0 ? String(isPaper ? exitPrice : marketableLimitPrice(exitPrice, exitSide)) : '0',
+                price: exitPrice > 0 ? String(marketableLimitPrice(exitPrice, exitSide)) : '0',
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(quantity),
@@ -2254,6 +2268,7 @@ export class CentralSignalManager extends EventEmitter {
                         riskService: this.riskService,
                         bypassRisk: true,
                         isExit: true,
+                        marketQuote,
                         strategyId: this.strategyId,
                         ruleId: rule?.id || null,
                         legId: effectiveLegKey,
@@ -2261,7 +2276,7 @@ export class CentralSignalManager extends EventEmitter {
                         idempotencyKey: exitIdempotencyKey,
                         params
                     })
-                    : await this.placeViaRouter(params);
+                    : await this.placeViaRouter(params, { isExit: true, marketQuote });
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
