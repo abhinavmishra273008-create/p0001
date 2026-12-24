@@ -5,7 +5,7 @@ import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
 import { brokerCall } from '../broker/angelRateGate.js';
 import { buildPaperSnapshot } from '../services/paperSnapshot.js';
-import { readTickFile } from '../stream/tickRecorder.js';
+import { parseRecordingMeta, readRecordingBundle, readTickFile } from '../stream/tickRecorder.js';
 import { toEpochMs } from '../stream/candleAggregator.js';
 import { DEFAULT_ALGO_RULE } from '../accounts/algoRuleStore.js';
 import { DEFAULT_HA_HOLD_RULE } from '../accounts/haHoldRuleStore.js';
@@ -317,6 +317,20 @@ export async function registerApiRoutes(app, deps) {
         const result = await deps.optionChainService.getOptionChain(query.underlying, query.expiry);
         if (!result.ok) {
             return reply.status(404).send({ error: result.error });
+        }
+        // Auto-pin opened option chain contracts (ATM ± 3 CE & PE) for 09:15-15:30 IST backend recording
+        if (deps.tickRecorder?.pinContracts && Array.isArray(result.rows) && result.rows.length > 0) {
+            const atm = Number(result.atmStrike || 0);
+            const sorted = result.rows.slice().sort((a, b) => Math.abs(Number(a.strikePrice) - atm) - Math.abs(Number(b.strikePrice) - atm));
+            const toPin = [];
+            for (const row of sorted.slice(0, 5)) {
+                if (row.call?.symbol && row.call?.token) toPin.push({ symbol: row.call.symbol, token: row.call.token, exchange: row.call.exchange || 'NFO' });
+                if (row.put?.symbol && row.put?.token) toPin.push({ symbol: row.put.symbol, token: row.put.token, exchange: row.put.exchange || 'NFO' });
+            }
+            if (toPin.length > 0) {
+                deps.tickRecorder.pinContracts(toPin);
+                deps.syncSubscriptions?.();
+            }
         }
         return result;
     });
@@ -1053,6 +1067,11 @@ export async function registerApiRoutes(app, deps) {
             if (!ceRes?.ok && !peRes?.ok) {
                 return reply.status(400).send({ ok: false, error: ceRes?.error || peRes?.error || 'Could not resolve Call/Put strikes' });
             }
+            const pinList = [ceRes?.contract, peRes?.contract].filter((c) => c?.symbol && c?.token);
+            if (pinList.length > 0 && deps.tickRecorder?.pinContracts) {
+                deps.tickRecorder.pinContracts(pinList);
+                deps.syncSubscriptions?.();
+            }
             return {
                 ok: true,
                 contract: ceRes?.contract || peRes?.contract || null,
@@ -1069,6 +1088,10 @@ export async function registerApiRoutes(app, deps) {
                 ...body
             }
         });
+        if (resolved?.ok && resolved.contract?.symbol && resolved.contract?.token && deps.tickRecorder?.pinContract) {
+            deps.tickRecorder.pinContract(resolved.contract);
+            deps.syncSubscriptions?.();
+        }
         if (!resolved?.ok) {
             return reply.status(400).send({ ok: false, error: resolved?.error || 'Could not resolve strike' });
         }
@@ -1253,9 +1276,12 @@ export async function registerApiRoutes(app, deps) {
                 if (!name.endsWith(ext)) continue;
                 try {
                     const info = await stat(path.join(dir, name));
+                    const meta = parseRecordingMeta(name, type);
                     items.push({
                         type,
                         name,
+                        contract: meta.contract,
+                        date: meta.date,
                         sizeBytes: info.size,
                         updatedAt: info.mtimeMs
                     });
@@ -1277,16 +1303,27 @@ export async function registerApiRoutes(app, deps) {
         errors: Number(deps.tickRecorder?.errors || 0)
     };
 
-    app.get('/api/recorder/status', async () => {
+    app.get('/api/recorder/status', async (request) => {
         const [tickFiles, snapFiles] = await Promise.all([
             listDirFiles(TICKS_DIR, 'ticks', '.jsonl'),
             listDirFiles(RECORDINGS_DIR, 'recordings', '.json')
         ]);
-        const files = [...snapFiles, ...tickFiles].sort((a, b) => b.updatedAt - a.updatedAt);
+        const allFiles = [...snapFiles, ...tickFiles].sort((a, b) => b.updatedAt - a.updatedAt);
+        const dateFilter = String(request.query?.date || '').trim();
+        const contractFilter = String(request.query?.contract || '').trim().toUpperCase();
+        const files = allFiles.filter((f) => {
+            if (dateFilter && f.date !== dateFilter) return false;
+            if (contractFilter && !String(f.contract || f.name || '').toUpperCase().includes(contractFilter)) return false;
+            return true;
+        });
+        const availableDates = Array.from(new Set(allFiles.map((f) => f.date).filter(Boolean))).sort().reverse();
+        const availableContracts = Array.from(new Set(allFiles.map((f) => f.contract).filter(Boolean))).sort();
         return {
             ok: true,
             ...recorderState(),
             backtestRunning,
+            availableDates,
+            availableContracts,
             files
         };
     });
@@ -1485,7 +1522,8 @@ export async function registerApiRoutes(app, deps) {
                     candles: Array.isArray(parsed.candles) ? parsed.candles : []
                 };
             }
-            const ticks = await readTickFile(filePath);
+            const bundle = await readRecordingBundle(filePath);
+            const ticks = bundle.ticks;
             const buckets = new Map();
             let symbol = '';
             for (const t of ticks) {
@@ -1520,6 +1558,8 @@ export async function registerApiRoutes(app, deps) {
                 symbol: symbol || name.replace(/\.jsonl$/, ''),
                 interval: 'ONE_MINUTE',
                 ticksCount: ticks.length,
+                gaps: bundle.gaps,
+                recordedTrades: bundle.trades,
                 candles
             };
         } catch (err) {

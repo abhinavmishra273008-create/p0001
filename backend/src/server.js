@@ -221,10 +221,12 @@ const haHoldManager = new HaHoldManager({
     subscribeSymbol: (instrument) => subscribeInstrument(instrument)
 });
 // The one tick -> risk -> candles -> rules path (the tick replay runs the same object).
+// Auto-records 09:15-15:30 IST every opened contract (option chain, CE, PE, charts),
+// surviving browser tab close, refresh, and feed reconnects.
 const tickRecorder = new TickRecorder({
     dir: path.join(process.cwd(), '.data', 'ticks'),
     enabled: env.TICK_RECORD,
-    // The Recorder panel's on/off switch and pinned symbols survive a restart.
+    autoMarketHours: true,
     stateFile: path.join(process.cwd(), '.data', 'recorder-state.json')
 });
 const automationPipeline = new AutomationPipeline({
@@ -546,9 +548,10 @@ candleAggregator.on('candle:final', (event) => {
     void historicalCandleService.appendLiveCandle(event.symbol, event.interval, event.candle);
 });
 
-// Wire Feed Health state transitions
-feedHealthManager.on('state:change', (event) => {
+// Wire Feed Health state transitions (also drives Recorder 'Recording'/'Reconnecting' & gap logging)
+feedHealthManager.on('state:change', () => {
     const state = feedHealthManager.getState();
+    tickRecorder.recordFeedState(state.state, Date.now());
     const payload = JSON.stringify({
         type: 'feed:health',
         feedState: state
@@ -978,6 +981,8 @@ async function handleClientMessage(socket, raw) {
                 subs.add(`${requested}:${interval}`);
             }
 
+            // Auto-pin every opened chart contract for 09:15-15:30 IST backend recording (survives tab close/refresh)
+            tickRecorder.pinContract(symbolRef);
             void streamClient.upsertSubscription(symbolRef, 3);
             void publishChart(socket, symbolRef, interval, canonical).catch((error) => {
                 logError('Chart history seed failed', { symbol: canonical, interval, error: error instanceof Error ? error.message : String(error) });
@@ -1063,6 +1068,10 @@ signalManager.on('algo:status', (status) => {
     }
     // Automated entries/exits change positions, P&L and the order book.
     if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
+        const latestTrade = Array.isArray(status.tradeLog) && status.tradeLog.length > 0
+            ? status.tradeLog[status.tradeLog.length - 1]
+            : null;
+        if (latestTrade) tickRecorder.recordTradeEvent(latestTrade);
         scheduleAccountSnapshot();
         scheduleSubscriptionSync();
     }
@@ -1074,6 +1083,10 @@ haHoldManager.on('haHold:status', (status) => {
         if (client.readyState === 1) client.send(payload);
     }
     if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
+        const latestTrade = Array.isArray(status.tradeLog) && status.tradeLog.length > 0
+            ? status.tradeLog[status.tradeLog.length - 1]
+            : null;
+        if (latestTrade) tickRecorder.recordTradeEvent(latestTrade);
         scheduleAccountSnapshot();
         scheduleSubscriptionSync();
     }

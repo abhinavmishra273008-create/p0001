@@ -160,7 +160,20 @@ export function ReplayDashboard({
     unsubscribeChart,
     addCandleListener
 }) {
-    const [recStatus, setRecStatus] = useState({ recording: false, buffered: 0, errors: 0, files: [], pinned: [] });
+    const [recStatus, setRecStatus] = useState({
+        recording: false,
+        displayStatus: 'Stopped',
+        lastSavedAt: null,
+        gapsLogged: 0,
+        buffered: 0,
+        errors: 0,
+        files: [],
+        availableDates: [],
+        availableContracts: [],
+        pinned: []
+    });
+    const [dateFilter, setDateFilter] = useState('');
+    const [contractFilter, setContractFilter] = useState('');
     const [busy, setBusy] = useState(false);
     const [msg, setMsg] = useState('');
     const [err, setErr] = useState('');
@@ -376,7 +389,15 @@ export function ReplayDashboard({
             if (clean.length === 0) {
                 throw new Error('Recording contains no valid candles.');
             }
-            const file = { type, name, symbol: res.symbol || name, candles: clean, ticksCount: res.ticksCount || null };
+            const file = {
+                type,
+                name,
+                symbol: res.symbol || name,
+                candles: clean,
+                ticksCount: res.ticksCount || null,
+                gaps: Array.isArray(res?.gaps) ? res.gaps : [],
+                recordedTrades: Array.isArray(res?.recordedTrades) ? res.recordedTrades : []
+            };
             setLoaded(file);
             setBt({ running: false, result: null, error: '', key: '' });
             setCursor(Math.min(clean.length, Math.max(1, Math.min(20, clean.length))));
@@ -456,24 +477,38 @@ export function ReplayDashboard({
     );
 
     const haHoldPriceLines = useMemo(() => {
+        if (!applyAlgo2) return [];
         const open = algo2Stats.open;
-        if (!applyAlgo2 || !open) return [];
+        const lastTrade = open || (algo2Trades.length > 0 ? algo2Trades[algo2Trades.length - 1] : null);
+        if (!lastTrade || !(Number(lastTrade.entryPrice) > 0)) return [];
+        const entryPx = Number(lastTrade.entryPrice);
         const hh = result?.rules?.haHold?.haHold || {};
         const lines = [{
-            price: Number(open.entryPrice),
+            price: entryPx,
             color: '#10b981',
             lineWidth: 2,
             lineStyle: 'dashed',
-            title: `Buy ₹${Number(open.entryPrice).toFixed(2)}`
+            title: `Entry ₹${entryPx.toFixed(2)}`
         }];
-        if (Number(hh.armPts) > 0) {
-            lines.push({ price: Number(open.entryPrice) + Number(hh.armPts), color: '#22d3ee', lineWidth: 1, lineStyle: 'dashed', title: `Arm +${hh.armPts}` });
+        if (open && Number(hh.stopBufferPts) >= 0) {
+            lines.push({ price: entryPx - Number(hh.stopBufferPts), color: '#f43f5e', lineWidth: 1, lineStyle: 'dashed', title: `Stop −${hh.stopBufferPts}` });
         }
-        if (Number(hh.costBufferPts) > 0) {
-            lines.push({ price: Number(open.entryPrice) + Number(hh.costBufferPts), color: '#f59e0b', lineWidth: 1, lineStyle: 'dashed', title: `Cost +${hh.costBufferPts}` });
+        if (open && Number(hh.targetPts) > 0) {
+            lines.push({ price: entryPx + Number(hh.targetPts), color: '#22d3ee', lineWidth: 1, lineStyle: 'dashed', title: `Target +${hh.targetPts}` });
         }
         return lines;
-    }, [applyAlgo2, algo2Stats.open, result]);
+    }, [applyAlgo2, algo2Stats.open, algo2Trades, result]);
+
+    const filteredFiles = useMemo(() => {
+        const list = Array.isArray(recStatus.files) ? recStatus.files : [];
+        return list.filter((f) => {
+            if (dateFilter && f.date !== dateFilter) return false;
+            if (contractFilter && !String(f.contract || f.name || '').toUpperCase().includes(contractFilter.toUpperCase())) return false;
+            return true;
+        });
+    }, [recStatus.files, dateFilter, contractFilter]);
+
+    const displayStatus = recStatus.displayStatus || (recStatus.recording ? 'Recording' : 'Stopped');
 
     // Quick custom tester (simplified, not the real algo)
     const customSim = useMemo(
@@ -506,27 +541,44 @@ export function ReplayDashboard({
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                    <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-bold ${
+                        displayStatus === 'Recording'
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : displayStatus === 'Reconnecting'
+                                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 animate-pulse'
+                                : 'border-slate-700 bg-slate-900 text-slate-400'
+                    }`}>
+                        <span className={`inline-block h-2 w-2 rounded-full ${
+                            displayStatus === 'Recording' ? 'bg-emerald-400 animate-pulse'
+                                : displayStatus === 'Reconnecting' ? 'bg-amber-400'
+                                    : 'bg-slate-500'
+                        }`} />
+                        {displayStatus}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-400">
+                        Last saved: {recStatus.lastSavedAt ? `${formatIstMs(recStatus.lastSavedAt)} IST` : '—'}
+                    </span>
                     <button
                         type="button"
                         disabled={busy}
                         onClick={() => void toggleLiveRecorder()}
                         className={`rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 ${
                             recStatus.recording
-                                ? 'bg-rose-500 text-slate-950 animate-pulse'
+                                ? 'bg-rose-500 text-slate-950'
                                 : 'border border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
                         }`}
                     >
-                        {recStatus.recording ? '● Recording Live Ticks (Click to Stop)' : '⏺ Start Live Tick Recording'}
+                        {recStatus.recording ? '⏹ Stop Manual Recording' : '⏺ Start Live Tick Recording'}
                     </button>
                 </div>
             </div>
 
             {recStatus.recording && (
                 <div className="rounded-lg border border-rose-500/30 bg-rose-950/20 px-3 py-2 text-[11px] text-rose-100">
-                    Recording since {formatIstMs(recStatus.startedAt)} IST · {Number(recStatus.recordedTicks || 0).toLocaleString('en-IN')} ticks saved
-                    {recStatus.lastTickAt ? ` · last tick ${formatIstMs(recStatus.lastTickAt)}` : ' · waiting for ticks (market closed or feed not connected)'}
-                    {recStatus.pinned?.length ? ` · kept subscribed: ${recStatus.pinned.map((p) => p.symbol).join(', ')}` : ''}
-                    {recStatus.forcedOn ? ' · always on (TICK_RECORD=true)' : ''}
+                    Status: <strong>{displayStatus}</strong> · Auto 09:15–15:30 IST · {Number(recStatus.recordedTicks || 0).toLocaleString('en-IN')} ticks saved
+                    {recStatus.lastSavedAt ? ` · last saved ${formatIstMs(recStatus.lastSavedAt)} IST` : ''}
+                    {Number(recStatus.gapsLogged) > 0 ? ` · ${recStatus.gapsLogged} gap(s) logged (no fake data)` : ''}
+                    {recStatus.pinned?.length ? ` · pinned (${recStatus.pinned.length}): ${recStatus.pinned.slice(0, 6).map((p) => p.symbol).join(', ')}${recStatus.pinned.length > 6 ? '…' : ''}` : ''}
                 </div>
             )}
 
@@ -562,30 +614,50 @@ export function ReplayDashboard({
                 </div>
 
                 <div className="lg:col-span-2 space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                    <div className="flex items-center justify-between">
-                        <span className="font-bold text-slate-200">Saved Recordings ({recStatus.files?.length || 0})</span>
-                        <button
-                            type="button"
-                            onClick={() => void refreshStatus()}
-                            className="rounded bg-slate-800 hover:bg-slate-700 px-2 py-0.5 text-[10px] text-slate-300"
-                        >
-                            Refresh
-                        </button>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-slate-200">Saved Recordings ({filteredFiles.length} / {recStatus.files?.length || 0})</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                            <select
+                                value={dateFilter}
+                                onChange={(e) => setDateFilter(e.target.value)}
+                                className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-200"
+                                title="Filter recordings by date"
+                            >
+                                <option value="">All dates</option>
+                                {(recStatus.availableDates || []).map((d) => <option key={d} value={d}>{d}</option>)}
+                            </select>
+                            <select
+                                value={contractFilter}
+                                onChange={(e) => setContractFilter(e.target.value)}
+                                className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-200 max-w-[180px]"
+                                title="Filter recordings by contract"
+                            >
+                                <option value="">All contracts</option>
+                                {(recStatus.availableContracts || []).map((c) => <option key={c} value={c}>{c}</option>)}
+                            </select>
+                            <button
+                                type="button"
+                                onClick={() => void refreshStatus()}
+                                className="rounded bg-slate-800 hover:bg-slate-700 px-2 py-0.5 text-[10px] text-slate-300"
+                            >
+                                Refresh
+                            </button>
+                        </div>
                     </div>
-                    {!recStatus.files?.length ? (
+                    {!filteredFiles.length ? (
                         <p className="py-4 text-center text-[11px] text-slate-500">
-                            No recordings yet. Click <strong>Start Live Tick Recording</strong> or <strong>Save Snapshot</strong> above to record a chart.
+                            No recordings match the selected date/contract. Click <strong>Start Live Tick Recording</strong> or clear filters.
                         </p>
                     ) : (
                         <div className="max-h-40 overflow-y-auto divide-y divide-slate-800/70 rounded border border-slate-800/80">
-                            {recStatus.files.map((f) => {
+                            {filteredFiles.map((f) => {
                                 const active = loaded?.name === f.name && loaded?.type === f.type;
                                 return (
                                     <div key={`${f.type}-${f.name}`} className={`flex items-center justify-between gap-2 px-2.5 py-1.5 ${active ? 'bg-cyan-950/30' : ''}`}>
                                         <div className="min-w-0 flex-1">
-                                            <div className="truncate font-mono text-[11px] font-semibold text-slate-100">{f.name}</div>
+                                            <div className="truncate font-mono text-[11px] font-semibold text-slate-100">{f.contract || f.name}</div>
                                             <div className="text-[10px] text-slate-400">
-                                                {f.type === 'ticks' ? 'Live Ticks (.jsonl)' : 'Chart Snapshot (.json)'} · {formatSize(f.sizeBytes)}
+                                                {f.date || '—'} · {f.type === 'ticks' ? 'Live Ticks (.jsonl)' : 'Chart Snapshot (.json)'} · {formatSize(f.sizeBytes)}
                                             </div>
                                         </div>
                                         <div className="flex items-center gap-1.5">
@@ -803,28 +875,40 @@ export function ReplayDashboard({
                             )}
                             {applyAlgo2 && result?.rules?.haHold?.haHold && (
                                 <p className="text-[10px] text-slate-500">
-                                    Hold from buy +{result.rules.haHold.haHold.armPts} · normal at buy +{result.rules.haHold.haHold.costBufferPts} · hard SL buy −{result.rules.haHold.haHold.postCostSLPts}
+                                    Initial Stop buffer: {result.rules.haHold.haHold.stopBufferPts ?? 0} pts · Target: {result.rules.haHold.haHold.targetPts || 'off'}
                                 </p>
                             )}
                         </div>
                     </div>
 
+                    {loaded.gaps?.length > 0 && (
+                        <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-1.5 text-[11px] text-amber-200">
+                            Logged {loaded.gaps.length} feed gap(s) in this recording (no interpolated/fake data).
+                        </div>
+                    )}
+
                     {/* Dual Replaying Charts */}
                     <div className="grid gap-3 xl:grid-cols-2">
                         <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-slate-950/70 p-2">
-                            <div className="flex items-center justify-between px-1 text-[11px]">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
                                 <span className="font-bold text-cyan-300">
-                                    1. HA Hold Chart <span className="font-normal text-slate-400">({applyAlgo2 ? 'green from each Algo 2 buy while above the buy price' : 'Algo 2 OFF'})</span>
+                                    1. Algo 2 Chart <span className="font-normal text-slate-400">(1m Original Candles)</span>
                                 </span>
-                                <label className="flex items-center gap-1 text-[10px] text-slate-300">
-                                    <input
-                                        type="checkbox"
-                                        checked={showAlgo2Markers}
-                                        onChange={(e) => setShowAlgo2Markers(e.target.checked)}
-                                        className="accent-cyan-400"
-                                    />
-                                    A2 Markers
-                                </label>
+                                <div className="flex items-center gap-3">
+                                    <span className="inline-flex items-center gap-1.5 text-[10px] text-emerald-300">
+                                        <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
+                                        Green = above entry price
+                                    </span>
+                                    <label className="flex items-center gap-1 text-[10px] text-slate-300">
+                                        <input
+                                            type="checkbox"
+                                            checked={showAlgo2Markers}
+                                            onChange={(e) => setShowAlgo2Markers(e.target.checked)}
+                                            className="accent-cyan-400"
+                                        />
+                                        A2 Markers
+                                    </label>
+                                </div>
                             </div>
                             <CandleChart
                                 candles={visibleBars}
@@ -833,7 +917,7 @@ export function ReplayDashboard({
                                 symbol={`${loaded.symbol} (REPLAY)`}
                                 markers={haHoldMarkers}
                                 priceLines={haHoldPriceLines}
-                                chartTypeOverride="heikin"
+                                chartTypeOverride="candle"
                                 indicatorOverride={NO_INDICATORS_OVERRIDE}
                                 barColorOverrides={haHoldEval.colorByTime}
                             />

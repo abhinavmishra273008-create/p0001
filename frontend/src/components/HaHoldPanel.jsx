@@ -109,7 +109,10 @@ function describeRule(item) {
     return item?.tradingsymbol || item?.id || 'Unconfigured HA Hold Rule';
 }
 
-function HaHoldLiveChart({
+function Algo2ContractPane({
+    title,
+    accentClass = 'text-cyan-300',
+    borderClass = 'border-cyan-500/30',
     symbol,
     token,
     exchange,
@@ -118,7 +121,8 @@ function HaHoldLiveChart({
     subscribeChart,
     unsubscribeChart,
     addCandleListener,
-    trades = []
+    trades = [],
+    showOriginal = false
 }) {
     const [candles, setCandles] = useState([]);
     const [liveCandle, setLiveCandle] = useState(null);
@@ -141,7 +145,7 @@ function HaHoldLiveChart({
         if (!same) {
             setCandles([]);
             setLiveCandle(null);
-            setNotice(`Loading 1m Heikin-Ashi candles for ${symbol}…`);
+            setNotice(`Loading 1m candles for ${symbol}…`);
         }
 
         let alive = true;
@@ -186,77 +190,71 @@ function HaHoldLiveChart({
         });
     }, [symbolTick, symbol]);
 
-    // Evaluate trade & price action strictly from the Original Chart bars
     const originalBars = useMemo(
         () => mergeLiveCandle(candles, liveCandle, INTERVAL_SECONDS.ONE_MINUTE),
         [candles, liveCandle]
     );
 
-    // The initial point is the price when Algo 2 triggers (its buy): green while price stays
-    // above it, normal once price goes below it, normal before a trigger and after the exit.
     const haHoldEval = useMemo(
         () => evaluateHaHoldFromOriginal(originalBars, { trades }),
         [originalBars, trades]
     );
 
     const priceLines = useMemo(() => {
-        if (Number(haHoldEval.entryLevel) > 0) {
+        const level = Number(haHoldEval.entryLevel) > 0
+            ? Number(haHoldEval.entryLevel)
+            : (trades.length > 0 ? Number(trades[trades.length - 1]?.buyPrice || 0) : 0);
+        if (level > 0) {
             return [{
-                price: Number(haHoldEval.entryLevel),
+                price: level,
                 color: '#10b981',
                 lineWidth: 2,
                 lineStyle: 'dashed',
-                title: `Entry ₹${Number(haHoldEval.entryLevel).toFixed(2)}`
+                title: `Entry ₹${level.toFixed(2)}`
             }];
         }
         return [];
-    }, [haHoldEval.entryLevel]);
+    }, [haHoldEval.entryLevel, trades]);
 
     const ltp = Number(symbolTick?.tick?.ltp ?? symbolTick?.ltp ?? liveCandle?.close ?? 0);
 
     if (!symbol) {
         return (
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-6 text-center text-xs text-slate-400">
-                Select a symbol or option strike below to view the HA Hold &amp; Original charts.
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-8 text-center text-xs text-slate-400">
+                {title}: select a strike or symbol below.
             </div>
         );
     }
 
     return (
-        <div className="space-y-2 rounded-lg border border-cyan-500/25 bg-slate-950/60 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="font-bold text-cyan-300">Algo 2 · HA Hold</span>
+        <div className={`space-y-2 rounded-lg border ${borderClass} bg-slate-950/70 p-2.5`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                    <span className={`font-bold ${accentClass}`}>{title}</span>
                     <strong className="text-slate-100">{symbol}</strong>
                     {haHoldEval.state === 'GREEN' ? (
                         <span className="rounded-full border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                            GREEN · Buy ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                            GREEN · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
                     ) : haHoldEval.state === 'NORMAL' ? (
                         <span className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-200">
-                            NORMAL · Below Buy Price
+                            ORIGINAL · ≤ Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
                     ) : (
                         <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
-                            WAITING FOR ALGO 2 TO TRIGGER
+                            WAITING FOR ENTRY
                         </span>
                     )}
                     {ltp > 0 && <span className="text-[11px] font-mono text-slate-300">LTP ₹{ltp.toFixed(2)}</span>}
                 </div>
+                <span className="inline-flex items-center gap-1.5 text-[10px] text-emerald-300">
+                    <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
+                    Green = above entry price
+                </span>
             </div>
 
-            <div className="grid gap-3 xl:grid-cols-2">
-                {/* Chart 1: Algo 2 Chart (Original Traded Prices — Green strictly above Entry Price) */}
-                <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-slate-950/70 p-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
-                        <span className="font-bold text-cyan-300">
-                            1. Algo 2 Chart <span className="font-normal text-slate-400">(1m Original Candles)</span>
-                        </span>
-                        <span className="inline-flex items-center gap-1.5 text-[10px] text-emerald-300">
-                            <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
-                            Green = above entry price
-                        </span>
-                    </div>
+            <div className={showOriginal ? 'grid gap-3 xl:grid-cols-2' : ''}>
+                <div className="space-y-1">
                     <CandleChart
                         candles={candles}
                         liveCandle={liveCandle}
@@ -270,42 +268,68 @@ function HaHoldLiveChart({
                         barColorOverrides={haHoldEval.colorByTime}
                     />
                 </div>
-
-                {/* Chart 2: Original Chart (Unmodified — untouched) */}
-                <div className="space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/70 p-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
-                        <span className="font-bold text-slate-200">
-                            2. Original Chart <span className="font-normal text-slate-400">(Unmodified)</span>
-                        </span>
-                        <div className="flex items-center gap-1 text-[10px]">
-                            <button
-                                type="button"
-                                onClick={() => setOriginalChartType('candle')}
-                                className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'candle' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
-                            >
-                                Candles
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => setOriginalChartType('heikin')}
-                                className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'heikin' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
-                            >
-                                Raw HA
-                            </button>
+                {showOriginal && (
+                    <div className="space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/70 p-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
+                            <span className="font-bold text-slate-200">Original Chart <span className="font-normal text-slate-400">(Unmodified)</span></span>
+                            <div className="flex items-center gap-1 text-[10px]">
+                                <button
+                                    type="button"
+                                    onClick={() => setOriginalChartType('candle')}
+                                    className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'candle' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                                >
+                                    Candles
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setOriginalChartType('heikin')}
+                                    className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'heikin' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
+                                >
+                                    Raw HA
+                                </button>
+                            </div>
                         </div>
+                        <CandleChart
+                            candles={candles}
+                            liveCandle={liveCandle}
+                            interval="ONE_MINUTE"
+                            feedState={feedState}
+                            symbol={symbol}
+                            notice={notice}
+                            chartTypeOverride={originalChartType}
+                        />
                     </div>
-                    <CandleChart
-                        candles={candles}
-                        liveCandle={liveCandle}
-                        interval="ONE_MINUTE"
-                        feedState={feedState}
-                        symbol={symbol}
-                        notice={notice}
-                        chartTypeOverride={originalChartType}
-                    />
-                </div>
+                )}
             </div>
         </div>
+    );
+}
+
+function HaHoldLiveChart({
+    symbol,
+    token,
+    exchange,
+    feedState,
+    ticks,
+    subscribeChart,
+    unsubscribeChart,
+    addCandleListener,
+    trades = []
+}) {
+    return (
+        <Algo2ContractPane
+            title="Algo 2 Chart"
+            symbol={symbol}
+            token={token}
+            exchange={exchange}
+            feedState={feedState}
+            ticks={ticks}
+            subscribeChart={subscribeChart}
+            unsubscribeChart={unsubscribeChart}
+            addCandleListener={addCandleListener}
+            trades={trades}
+            showOriginal
+        />
     );
 }
 
@@ -347,7 +371,7 @@ export function HaHoldPanel({
     const [chainData, setChainData] = useState(null);
     const [chainLoading, setChainLoading] = useState(false);
     const [showOptionChain, setShowOptionChain] = useState(true);
-    const [selectedChartLeg, setSelectedChartLeg] = useState('CE');
+    const [selectedChartLeg, setSelectedChartLeg] = useState('BOTH');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [savedMsg, setSavedMsg] = useState('');
@@ -675,22 +699,39 @@ export function HaHoldPanel({
         }
     };
 
-    // Resolve active chart instrument for HA Hold chart
+    const ceTarget = useMemo(() => {
+        const entries = status.activeEntries || {};
+        const legs = status.legContracts?.[rule.id] || {};
+        const entry = entries[`${rule.id}:CE`] || (rule.strikeSelection?.optionType === 'CE' ? entries[rule.id] : null);
+        const contract = resolvedContracts?.CE || (resolvedStrike?.optionType === 'CE' ? resolvedStrike : null) || legs.CE || null;
+        return {
+            symbol: entry?.symbol || contract?.symbol || '',
+            token: String(entry?.token || contract?.token || ''),
+            exchange: entry?.exchange || contract?.exchange || 'NFO',
+            entry
+        };
+    }, [rule.id, rule.strikeSelection?.optionType, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike]);
+
+    const peTarget = useMemo(() => {
+        const entries = status.activeEntries || {};
+        const legs = status.legContracts?.[rule.id] || {};
+        const entry = entries[`${rule.id}:PE`] || (rule.strikeSelection?.optionType === 'PE' ? entries[rule.id] : null);
+        const contract = resolvedContracts?.PE || (resolvedStrike?.optionType === 'PE' ? resolvedStrike : null) || legs.PE || null;
+        return {
+            symbol: entry?.symbol || contract?.symbol || '',
+            token: String(entry?.token || contract?.token || ''),
+            exchange: entry?.exchange || contract?.exchange || 'NFO',
+            entry
+        };
+    }, [rule.id, rule.strikeSelection?.optionType, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike]);
+
+    // Resolve active chart instrument for single-leg mode
     const chartTarget = useMemo(() => {
         const entries = status.activeEntries || {};
         if (rule.strikeSelection?.enabled) {
-            const legs = status.legContracts?.[rule.id] || {};
             const isBoth = rule.strikeSelection.optionType === 'BOTH';
             const optType = isBoth ? (selectedChartLeg === 'PE' ? 'PE' : 'CE') : rule.strikeSelection.optionType;
-            const legKey = isBoth ? `${rule.id}:${optType}` : rule.id;
-            const entry = entries[legKey] || null;
-            const contract = resolvedContracts?.[optType] || (optType === resolvedStrike?.optionType ? resolvedStrike : null) || legs[optType] || null;
-            return {
-                symbol: entry?.symbol || contract?.symbol || '',
-                token: String(entry?.token || contract?.token || ''),
-                exchange: entry?.exchange || contract?.exchange || 'NFO',
-                entry
-            };
+            return optType === 'PE' ? peTarget : ceTarget;
         }
         const entry = entries[rule.id] || null;
         return {
@@ -699,9 +740,16 @@ export function HaHoldPanel({
             exchange: entry?.exchange || rule.exchange || 'NSE',
             entry
         };
-    }, [rule, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike, selectedChartLeg]);
+    }, [rule, status.activeEntries, ceTarget, peTarget, selectedChartLeg]);
 
-    // Today's HA Hold buys/exits on the charted contract: the chart stays green above their buy price.
+    const ceTrades = useMemo(
+        () => haHoldTradesForSymbol(status.tradeLog, status.activeEntries, ceTarget.symbol),
+        [status.tradeLog, status.activeEntries, ceTarget.symbol]
+    );
+    const peTrades = useMemo(
+        () => haHoldTradesForSymbol(status.tradeLog, status.activeEntries, peTarget.symbol),
+        [status.tradeLog, status.activeEntries, peTarget.symbol]
+    );
     const chartTrades = useMemo(
         () => haHoldTradesForSymbol(status.tradeLog, status.activeEntries, chartTarget.symbol),
         [status.tradeLog, status.activeEntries, chartTarget.symbol]
@@ -806,7 +854,7 @@ export function HaHoldPanel({
                                         type="button"
                                         disabled={busy}
                                         onClick={async () => {
-                                            await apiPost('/api/ha-hold/rules', { ...item, enabled: !item.enabled, chartType: 'heikin' });
+                                            await apiPost('/api/ha-hold/rules', { ...item, enabled: !item.enabled, chartType: 'candle' });
                                             await refresh(null);
                                         }}
                                         className={`rounded px-2 py-1 text-[10px] font-bold ${item.enabled ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-400'}`}
@@ -828,35 +876,72 @@ export function HaHoldPanel({
                 </div>
             )}
 
-            {/* Chart leg switcher for BOTH mode */}
+            {/* Chart view switcher: Side-by-Side CE & PE Graphs (default in BOTH mode) or single-leg + Original */}
             {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' && (
-                <div className="flex items-center gap-2 text-xs">
-                    <span className="text-slate-400">Chart Leg:</span>
-                    {['CE', 'PE'].map((leg) => (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-slate-400">Chart View:</span>
+                    {[
+                        { id: 'BOTH', label: 'CE & PE Side-by-Side' },
+                        { id: 'CE', label: 'CALL (CE) + Original' },
+                        { id: 'PE', label: 'PUT (PE) + Original' }
+                    ].map((opt) => (
                         <button
-                            key={leg}
+                            key={opt.id}
                             type="button"
-                            onClick={() => setSelectedChartLeg(leg)}
-                            className={`rounded px-2.5 py-1 font-bold ${selectedChartLeg === leg ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                            onClick={() => setSelectedChartLeg(opt.id)}
+                            className={`rounded px-2.5 py-1 font-bold ${selectedChartLeg === opt.id ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
                         >
-                            {leg === 'CE' ? 'CALL (CE)' : 'PUT (PE)'}
+                            {opt.label}
                         </button>
                     ))}
                 </div>
             )}
 
-            {/* Live HA Hold Chart + Original Chart */}
-            <HaHoldLiveChart
-                symbol={chartTarget.symbol}
-                token={chartTarget.token}
-                exchange={chartTarget.exchange}
-                feedState={feedState}
-                ticks={ticks}
-                subscribeChart={subscribeChart}
-                unsubscribeChart={unsubscribeChart}
-                addCandleListener={addCandleListener}
-                trades={chartTrades}
-            />
+            {/* Side-by-Side CE & PE Graphs (or Single Leg + Original Chart) */}
+            {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' && selectedChartLeg === 'BOTH' ? (
+                <div className="grid gap-3 xl:grid-cols-2">
+                    <Algo2ContractPane
+                        title="CALL (CE) · Algo 2"
+                        accentClass="text-emerald-300"
+                        borderClass="border-emerald-500/30"
+                        symbol={ceTarget.symbol}
+                        token={ceTarget.token}
+                        exchange={ceTarget.exchange}
+                        feedState={feedState}
+                        ticks={ticks}
+                        subscribeChart={subscribeChart}
+                        unsubscribeChart={unsubscribeChart}
+                        addCandleListener={addCandleListener}
+                        trades={ceTrades}
+                    />
+                    <Algo2ContractPane
+                        title="PUT (PE) · Algo 2"
+                        accentClass="text-rose-300"
+                        borderClass="border-rose-500/30"
+                        symbol={peTarget.symbol}
+                        token={peTarget.token}
+                        exchange={peTarget.exchange}
+                        feedState={feedState}
+                        ticks={ticks}
+                        subscribeChart={subscribeChart}
+                        unsubscribeChart={unsubscribeChart}
+                        addCandleListener={addCandleListener}
+                        trades={peTrades}
+                    />
+                </div>
+            ) : (
+                <HaHoldLiveChart
+                    symbol={chartTarget.symbol}
+                    token={chartTarget.token}
+                    exchange={chartTarget.exchange}
+                    feedState={feedState}
+                    ticks={ticks}
+                    subscribeChart={subscribeChart}
+                    unsubscribeChart={unsubscribeChart}
+                    addCandleListener={addCandleListener}
+                    trades={chartTrades}
+                />
+            )}
 
             {/* Instrument / Strike Selection */}
             <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3 text-xs">
