@@ -829,6 +829,30 @@ export async function registerApiRoutes(app, deps) {
         rates: deps.riskManagementService?.getChargeRates?.() || null
     }));
 
+    // Shadow Mode (Phase 6): log exact validated Angel One live order payloads without ever sending real orders
+    app.get('/api/broker/shadow', async () => {
+        const logger = deps.shadowOrderLogger || deps.brokerRouter?.getShadowLogger?.();
+        return {
+            ok: true,
+            enableTrading: env.ENABLE_TRADING,
+            mode: deps.brokerRouter?.getMode?.() || 'PAPER',
+            ...(logger ? logger.getStatus() : { enabled: false, filePath: null, totalLogged: 0, recentCount: 0, recent: [] })
+        };
+    });
+
+    app.post('/api/broker/shadow', async (request, reply) => {
+        const body = z.object({ enabled: z.boolean() }).parse(request.body || {});
+        const logger = deps.shadowOrderLogger || deps.brokerRouter?.getShadowLogger?.();
+        if (!logger) return reply.status(503).send({ ok: false, error: 'Shadow order logger unavailable' });
+        logger.setEnabled(body.enabled);
+        return {
+            ok: true,
+            enableTrading: env.ENABLE_TRADING,
+            mode: deps.brokerRouter?.getMode?.() || 'PAPER',
+            ...logger.getStatus()
+        };
+    });
+
     app.post('/api/charges/rates', async (request, reply) => {
         const body = z.object({
             brokeragePerOrder: z.number().min(0).optional(),

@@ -376,10 +376,12 @@ export class MultiAccountManager extends EventEmitter {
         // 5. DurableOrderStore with idempotency key (prevents duplicate buys/sells and blind retries after timeout)
         const store = skipOrderStore ? null : (orderStore || this.durableOrderStore);
         let intent = null;
+        let resolvedIdempotencyKey = idempotencyKey || null;
         if (store) {
             const effKey = idempotencyKey || (tradeId
                 ? `${accountId || 'PRIMARY'}:${strategyId}:${legId || ruleId || 'leg'}:${params.transactiontype}:${tradeId}`
                 : `${accountId || 'PRIMARY'}:${strategyId}:${legId || ruleId || 'ord'}:${params.tradingsymbol}:${params.transactiontype}:${params.quantity}:${Math.floor(Date.now() / 3000)}`);
+            resolvedIdempotencyKey = effKey;
             const intentId = crypto.randomUUID();
             intent = await store.createIntent({
                 intentId,
@@ -475,7 +477,18 @@ export class MultiAccountManager extends EventEmitter {
 
         let response;
         try {
-            response = await router.placeOrder(orderParams, { isExit: isExit === true, marketQuote });
+            response = await router.placeOrder(orderParams, {
+                isExit: isExit === true,
+                marketQuote,
+                shadowMeta: {
+                    accountId: accountId || 'PRIMARY',
+                    strategyId,
+                    ruleId,
+                    legId,
+                    tradeId,
+                    idempotencyKey: resolvedIdempotencyKey
+                }
+            });
         } catch (error) {
             // Timeout / network error: ALWAYS check broker before allowing any retry!
             if (store && intent) {

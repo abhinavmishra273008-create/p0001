@@ -22,6 +22,7 @@ import { IndicatorSettingsStore } from './services/indicatorSettingsStore.js';
 import { BrokerRouter, BROKER_MODES } from './broker/brokerAdapter.js';
 import { LiveBroker } from './broker/liveBroker.js';
 import { PaperBroker } from './broker/paperBroker.js';
+import { ShadowOrderLogger } from './broker/shadowOrderLogger.js';
 import { RiskManagementService } from './services/riskManagementService.js';
 import { SecureAccountStore } from './accounts/secureAccountStore.js';
 import { MultiAccountManager } from './accounts/multiAccountManager.js';
@@ -69,9 +70,14 @@ const liveBroker = new LiveBroker(
     () => feedHealthManager.getState(),
     { maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE, instrumentService }
 );
+const shadowOrderLogger = new ShadowOrderLogger({
+    enabled: env.SHADOW_MODE,
+    liveBroker
+});
 brokerRouter = new BrokerRouter({
     paperBroker,
     liveBroker,
+    shadowLogger: shadowOrderLogger,
     // Always start in paper mode; switching to live needs an explicit confirmation.
     initialMode: BROKER_MODES.PAPER
 });
@@ -749,6 +755,7 @@ async function bootstrap() {
         accountService,
         streamClient,
         brokerRouter,
+        shadowOrderLogger,
         optionChainService,
         historicalCandleService,
         candleAggregator,

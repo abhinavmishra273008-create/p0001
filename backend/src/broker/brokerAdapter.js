@@ -12,11 +12,21 @@ export class BrokerRouter {
     mode = BROKER_MODES.PAPER;
     paperBroker;
     liveBroker;
+    shadowLogger = null;
 
-    constructor({ paperBroker, liveBroker, initialMode = BROKER_MODES.PAPER } = {}) {
+    constructor({ paperBroker, liveBroker, initialMode = BROKER_MODES.PAPER, shadowLogger = null } = {}) {
         this.paperBroker = paperBroker;
         this.liveBroker = liveBroker;
+        this.shadowLogger = shadowLogger || null;
         this.mode = initialMode === BROKER_MODES.LIVE ? BROKER_MODES.LIVE : BROKER_MODES.PAPER;
+    }
+
+    setShadowLogger(shadowLogger) {
+        this.shadowLogger = shadowLogger || null;
+    }
+
+    getShadowLogger() {
+        return this.shadowLogger;
     }
 
     getMode() {
@@ -75,6 +85,15 @@ export class BrokerRouter {
      *   isExit: the order closes an existing position (risk exit / square-off).
      */
     placeOrder(params, options = {}) {
+        if (this.isPaperMode() && this.shadowLogger?.isEnabled?.()) {
+            this.shadowLogger.recordOrder({
+                params,
+                isExit: options?.isExit === true,
+                marketQuote: options?.marketQuote || null,
+                liveBroker: this.liveBroker || null,
+                shadowMeta: options?.shadowMeta || {}
+            });
+        }
         return this.getActiveBroker().placeOrder(params, options);
     }
 

@@ -17,6 +17,8 @@ const envSchema = z.object({
     ACCOUNT_ENCRYPTION_KEY: z.string().min(32, 'ACCOUNT_ENCRYPTION_KEY is required and must be at least 32 characters')
         .refine((key) => !key.startsWith('generate-with') && key !== 'change-this-encryption-key', 'replace the placeholder from .env.example with a generated key'),
     ENABLE_TRADING: z.string().default('false'),
+    // Shadow mode: log exact validated Angel One live order payloads to .data/shadow-orders.jsonl without sending real orders.
+    SHADOW_MODE: z.string().default('false'),
     // Record every raw tick to .data/ticks/<SYMBOL>-<IST date>.jsonl for replay (scripts/replayTicks.js).
     TICK_RECORD: z.string().default('false'),
     MAX_ORDER_QTY: z.coerce.number().int().nonnegative().default(0),
@@ -36,6 +38,7 @@ export const allowedOrigins = (parsed.data.FRONTEND_ORIGIN || '')
 export const env = {
     ...parsed.data,
     ENABLE_TRADING: parsed.data.ENABLE_TRADING === 'true',
+    SHADOW_MODE: parsed.data.SHADOW_MODE === 'true',
     TICK_RECORD: parsed.data.TICK_RECORD === 'true',
     TRUST_PROXY: parsed.data.TRUST_PROXY === 'true',
 };
