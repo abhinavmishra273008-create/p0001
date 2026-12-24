@@ -87,6 +87,14 @@ export class DurableOrderStore {
         return this.intents.get(intentId) || null;
     }
 
+    async getByIdempotencyKey(idempotencyKey) {
+        await this.load();
+        for (const existing of this.intents.values()) {
+            if (existing.idempotencyKey === idempotencyKey) return existing;
+        }
+        return null;
+    }
+
     async markSubmitted(intentId, brokerOrderId, response = null) {
         await this.load();
         const intent = this.intents.get(intentId);
@@ -122,33 +130,53 @@ export class DurableOrderStore {
         if (!intent) return null;
 
         let brokerOrderId = hint.brokerOrderId || null;
+        let matchedRow = null;
         try {
             const book = await getOrderBook();
             const rows = Array.isArray(book?.data) ? book.data : [];
+            const claimedOrderIds = new Set(
+                Array.from(this.intents.values())
+                    .filter((item) => item.intentId !== intentId && item.brokerOrderId)
+                    .map((item) => String(item.brokerOrderId))
+            );
             if (!brokerOrderId) {
                 const symbol = String(intent.params?.tradingsymbol || '').toUpperCase();
                 const side = String(intent.params?.transactiontype || '').toUpperCase();
                 const qty = Number(intent.params?.quantity || 0);
-                const match = rows.find((row) =>
-                    String(row.tradingsymbol || '').toUpperCase() === symbol
-                    && String(row.transactiontype || '').toUpperCase() === side
-                    && Number(row.quantity || row.filledshares || 0) === qty
-                );
-                brokerOrderId = match?.orderid || match?.order_id || null;
+                matchedRow = rows.find((row) => {
+                    const oid = String(row.orderid || row.order_id || '');
+                    if (oid && claimedOrderIds.has(oid)) return false;
+                    return String(row.tradingsymbol || '').toUpperCase() === symbol
+                        && String(row.transactiontype || '').toUpperCase() === side
+                        && Number(row.quantity || row.filledshares || 0) === qty;
+                }) || null;
+                brokerOrderId = matchedRow?.orderid || matchedRow?.order_id || null;
             } else {
-                const found = rows.some((row) =>
+                matchedRow = rows.find((row) =>
                     String(row.orderid || row.order_id || '') === String(brokerOrderId)
-                );
-                if (!found) brokerOrderId = null;
+                ) || null;
+                if (!matchedRow) brokerOrderId = null;
             }
         } catch {
             brokerOrderId = null;
+            matchedRow = null;
         }
 
         if (brokerOrderId) {
-            intent.status = 'SUBMITTED';
-            intent.reconcileRequired = false;
+            const rawStatus = String(matchedRow?.orderstatus || matchedRow?.status || '').toLowerCase();
             intent.brokerOrderId = brokerOrderId;
+            intent.reconcileRequired = false;
+            intent.averagePrice = Number(matchedRow?.averageprice || 0) || null;
+            intent.filledShares = Number(matchedRow?.filledshares || 0) || 0;
+            if (rawStatus.includes('reject')) {
+                intent.status = 'REJECTED';
+            } else if (rawStatus.includes('cancel')) {
+                intent.status = 'CANCELLED';
+            } else if (rawStatus.includes('complete')) {
+                intent.status = 'COMPLETE';
+            } else {
+                intent.status = 'SUBMITTED';
+            }
         } else {
             intent.status = 'UNKNOWN';
             intent.reconcileRequired = true;

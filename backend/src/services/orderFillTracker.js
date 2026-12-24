@@ -32,7 +32,10 @@ export function unwrapOrderUpdate(payload) {
         tradingsymbol: order.tradingsymbol != null ? String(order.tradingsymbol) : null,
         status,
         averageprice: num(order.averageprice),
-        filledshares: num(order.filledshares)
+        filledshares: num(order.filledshares),
+        unfilledshares: num(order.unfilledshares),
+        quantity: num(order.quantity),
+        text: order.text != null ? String(order.text) : ''
     };
 }
 
@@ -54,7 +57,7 @@ export class OrderFillTracker {
     }
 
     /** Start watching a live entry order until its fill price is known. */
-    track({ symbol, orderId, uniqueOrderId = null, accountId = 'PRIMARY', router = null }) {
+    track({ symbol, orderId, uniqueOrderId = null, accountId = 'PRIMARY', router = null, quantity = 0 }) {
         if (!symbol || !orderId) return;
         const key = String(orderId);
         if (this.pending.has(key)) return;
@@ -64,6 +67,8 @@ export class OrderFillTracker {
             uniqueOrderId: uniqueOrderId ? String(uniqueOrderId) : null,
             accountId: accountId || 'PRIMARY',
             router,
+            expectedQty: Math.max(0, Number(quantity || 0)),
+            lastFilledShares: 0,
             polls: 0,
             timer: null,
             startedAt: Date.now()
@@ -100,8 +105,21 @@ export class OrderFillTracker {
         }
         if (!this.pending.has(entry.orderId)) return;
         if (entry.polls >= this.maxPolls) {
+            // Last check against order book before timing out
+            if (typeof router?.getOrderBook === 'function') {
+                try {
+                    const book = await router.getOrderBook();
+                    const rows = Array.isArray(book?.data) ? book.data : [];
+                    const match = rows.find((r) => String(r?.orderid || '') === entry.orderId
+                        || (entry.uniqueOrderId && String(r?.uniqueorderid || '') === entry.uniqueOrderId));
+                    const flat = match ? unwrapOrderUpdate(match) : null;
+                    if (flat && this.applyRow(flat, entry)) return;
+                } catch {
+                    // fall through to timeout handling
+                }
+            }
             this.finish(entry);
-            this.riskService?.abandonPendingFill?.({ symbol: entry.symbol, orderId: entry.orderId, reason: 'FILL_NOT_CONFIRMED' });
+            this.riskService?.abandonPendingFill?.({ symbol: entry.symbol, orderId: entry.orderId, reason: 'ORDER_FILL_TIMEOUT' });
             logWarn(`Fill price not confirmed for order ${entry.orderId} after ${entry.polls} polls; risk keeps the interim price`, { symbol: entry.symbol });
             return;
         }
@@ -110,21 +128,82 @@ export class OrderFillTracker {
 
     /** True when the row ended tracking (filled, rejected or cancelled). */
     applyRow(row, entry) {
-        if (!DONE_STATUSES.has(row.status)) return false;
+        // Non-terminal partial fill: update filled quantity immediately while keeping poll active
+        if (!DONE_STATUSES.has(row.status)) {
+            if (row.filledshares > entry.lastFilledShares) {
+                entry.lastFilledShares = row.filledshares;
+                this.riskService?.applyPartialFill?.({
+                    symbol: entry.symbol,
+                    orderId: entry.orderId,
+                    uniqueOrderId: entry.uniqueOrderId,
+                    filledQty: row.filledshares,
+                    expectedQty: entry.expectedQty || row.quantity || 0,
+                    avgPrice: row.averageprice,
+                    orderStatus: row.status,
+                    isFinal: false
+                });
+            }
+            return false;
+        }
         this.finish(entry);
         if (row.status === 'complete' && row.averageprice > 0) {
+            if (row.filledshares > 0 && entry.expectedQty > 0 && row.filledshares < entry.expectedQty) {
+                this.riskService?.applyPartialFill?.({
+                    symbol: entry.symbol,
+                    orderId: entry.orderId,
+                    uniqueOrderId: entry.uniqueOrderId,
+                    filledQty: row.filledshares,
+                    expectedQty: entry.expectedQty,
+                    avgPrice: row.averageprice,
+                    orderStatus: row.status,
+                    isFinal: true
+                });
+            }
             const applied = this.riskService?.applyFill?.({
                 symbol: entry.symbol,
                 orderId: entry.orderId,
                 uniqueOrderId: entry.uniqueOrderId,
-                avgPrice: row.averageprice
+                avgPrice: row.averageprice,
+                filledQty: row.filledshares > 0 ? row.filledshares : null
             });
             if (applied && process.env.NODE_ENV !== 'test') {
                 logInfo(`Fill confirmed for ${entry.symbol} order ${entry.orderId} at ${row.averageprice}`, { latencyMs: Date.now() - entry.startedAt });
             }
+        } else if (row.filledshares > 0) {
+            // Partially filled then cancelled/rejected: resize tracked position to exact filled qty and confirm fill!
+            this.riskService?.applyPartialFill?.({
+                symbol: entry.symbol,
+                orderId: entry.orderId,
+                uniqueOrderId: entry.uniqueOrderId,
+                filledQty: row.filledshares,
+                expectedQty: entry.expectedQty || row.quantity || row.filledshares,
+                avgPrice: row.averageprice,
+                orderStatus: row.status,
+                isFinal: true
+            });
+            if (row.averageprice > 0) {
+                this.riskService?.applyFill?.({
+                    symbol: entry.symbol,
+                    orderId: entry.orderId,
+                    uniqueOrderId: entry.uniqueOrderId,
+                    avgPrice: row.averageprice,
+                    filledQty: row.filledshares
+                });
+            }
         } else {
-            // Rejected / cancelled: nothing filled. Reconciliation removes the phantom position.
-            this.riskService?.abandonPendingFill?.({ symbol: entry.symbol, orderId: entry.orderId, reason: `ORDER_${row.status.toUpperCase()}` });
+            // Rejected / cancelled with 0 shares filled: immediately remove phantom position!
+            const reason = `ORDER_${row.status.toUpperCase()}`;
+            if (typeof this.riskService?.cancelPendingEntry === 'function') {
+                this.riskService.cancelPendingEntry({
+                    symbol: entry.symbol,
+                    orderId: entry.orderId,
+                    uniqueOrderId: entry.uniqueOrderId,
+                    reason,
+                    text: row.text || ''
+                });
+            } else {
+                this.riskService?.abandonPendingFill?.({ symbol: entry.symbol, orderId: entry.orderId, reason });
+            }
         }
         return true;
     }

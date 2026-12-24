@@ -36,7 +36,7 @@ export function capitalFromSummary(summary, snapshot = null) {
 }
 
 export class RiskManagementService extends EventEmitter {
-    constructor({ brokerRouter, settingsStore, accountService, accountManager = null, maxQty = 0, maxValue = 0, instrumentService = null, getLiveLtp = null } = {}) {
+    constructor({ brokerRouter, settingsStore, accountService, accountManager = null, orderStore = null, maxQty = 0, maxValue = 0, instrumentService = null, getLiveLtp = null } = {}) {
         super();
         // symbol -> latest streamed price; keeps the universal day P&L live between broker polls.
         this.getLiveLtp = typeof getLiveLtp === 'function' ? getLiveLtp : null;
@@ -45,6 +45,7 @@ export class RiskManagementService extends EventEmitter {
         this.settingsStore = settingsStore;
         this.accountService = accountService;
         this.accountManager = accountManager;
+        this.orderStore = orderStore;
         this.maxQty = Number(maxQty) > 0 ? Number(maxQty) : Infinity;
         this.maxValue = Number(maxValue) > 0 ? Number(maxValue) : Infinity;
         this.instrumentService = instrumentService;
@@ -105,9 +106,44 @@ export class RiskManagementService extends EventEmitter {
         return stored?.risk || {};
     }
 
+    setOrderStore(store) {
+        this.orderStore = store || null;
+    }
+
     canTrade() {
         this.resetDayIfNeeded();
         return !this.halted;
+    }
+
+    /**
+     * Synchronous backend guard for max daily loss before any new entry.
+     * Uses the worst of lastDayPnl and live open P&L so a loss breach blocks immediately
+     * without waiting for the 1s async broker poll.
+     */
+    enforceDailyLossLimitSync() {
+        this.resetDayIfNeeded();
+        if (this.halted) return { blocked: true, reason: this.haltReason || 'RISK_LOCKED' };
+        const settings = this.getSettings();
+        const maxLoss = Number(settings.ue_max_loss || 0);
+        if (!settings.ue_enabled || !(maxLoss > 0)) return { blocked: false };
+        let openPnl = 0;
+        for (const pos of this.positions.values()) {
+            const live = Number(this.getLiveLtp?.(pos.symbol) || pos.lastLtp || pos.entryPrice || 0);
+            if (live > 0) openPnl += this.calculatePnl(pos, live);
+        }
+        const observedDayPnl = Number.isFinite(this.lastDayPnl) && this.lastDayPnl !== 0
+            ? Math.min(this.lastDayPnl, openPnl < 0 ? openPnl : this.lastDayPnl)
+            : openPnl;
+        if (observedDayPnl <= -maxLoss) {
+            this.halted = true;
+            this.haltReason = 'UNIVERSAL_MAX_LOSS';
+            this.record('UNIVERSAL_MAX_LOSS', `Max daily loss breached synchronously (₹${observedDayPnl.toFixed(2)} <= -₹${maxLoss})`, {
+                dayPnl: observedDayPnl, maxLoss
+            });
+            this.emit('risk:locked', { reason: 'UNIVERSAL_MAX_LOSS' });
+            return { blocked: true, reason: 'UNIVERSAL_MAX_LOSS', dayPnl: observedDayPnl };
+        }
+        return { blocked: false };
     }
 
     isExiting(symbol) {
@@ -442,6 +478,105 @@ export class RiskManagementService extends EventEmitter {
         return true;
     }
 
+    /**
+     * Adjusts a tracked pending position when the broker reports a partial fill (either
+     * still open or partially filled before cancel/reject).
+     */
+    applyPartialFill({ symbol, orderId = null, uniqueOrderId = null, filledQty = 0, expectedQty = 0, avgPrice = 0, orderStatus = 'open', isFinal = false }) {
+        const key = String(symbol || '').toUpperCase();
+        const position = this.positions.get(key);
+        const pending = position?.pendingFill;
+        const filled = Math.max(0, Math.floor(Number(filledQty) || 0));
+        if (!position || !pending || filled <= 0) return false;
+        const matches = (orderId != null && String(orderId) === pending.orderId)
+            || (uniqueOrderId != null && pending.uniqueOrderId && String(uniqueOrderId) === pending.uniqueOrderId);
+        if (!matches) return false;
+
+        const pendingStrategyId = pending.strategyId || position.strategyId || 'algo1';
+        const prevOrderQty = Number(pending.quantity || position.quantity);
+        if (isFinal && filled < prevOrderQty) {
+            const delta = prevOrderQty - filled;
+            position.quantity = Math.max(filled, position.quantity - delta);
+            pending.quantity = filled;
+            if (position.strategyOwners?.[pendingStrategyId]) {
+                position.strategyOwners[pendingStrategyId].quantity = Math.max(
+                    filled,
+                    Number(position.strategyOwners[pendingStrategyId].quantity || filled) - delta
+                );
+            }
+        }
+        if (Number(avgPrice) > 0) {
+            position.entryPrice = Number(avgPrice);
+            if (position.strategyOwners?.[pendingStrategyId]) {
+                position.strategyOwners[pendingStrategyId].entryPrice = Number(avgPrice);
+            }
+            if (!position.ctcArmed && !position.manageOwnStops) {
+                position.stopLoss = this.initialStopLoss(position.side, position.entryPrice);
+            }
+        }
+        position.partialFill = { filledQty: filled, expectedQty: expectedQty || prevOrderQty, orderStatus, isFinal };
+        this.record('PARTIAL_FILL', `${key} partially filled (${filled}/${expectedQty || prevOrderQty}) status=${orderStatus}`, {
+            symbol: key, orderId: pending.orderId, filledQty: filled, expectedQty: expectedQty || prevOrderQty, avgPrice: Number(avgPrice) || null, orderStatus, isFinal, strategyId: pendingStrategyId
+        });
+        this.emit('risk:partial_fill', {
+            symbol: key,
+            orderId: pending.orderId,
+            uniqueOrderId: pending.uniqueOrderId,
+            filledQty: filled,
+            expectedQty: expectedQty || prevOrderQty,
+            avgPrice: Number(avgPrice) > 0 ? Number(avgPrice) : null,
+            orderStatus,
+            isFinal,
+            strategyId: pendingStrategyId
+        });
+        void this.persistNow();
+        return true;
+    }
+
+    /**
+     * Immediately removes a phantom pending entry when the broker rejects or cancels the
+     * order with 0 filled shares (prevents phantom stops / phantom SELL orders).
+     */
+    cancelPendingEntry({ symbol, orderId = null, uniqueOrderId = null, reason = 'ORDER_REJECTED', text = '' }) {
+        const key = String(symbol || '').toUpperCase();
+        const position = this.positions.get(key);
+        const pending = position?.pendingFill;
+        if (!position || !pending) return false;
+        const matches = (orderId != null && String(orderId) === pending.orderId)
+            || (uniqueOrderId != null && pending.uniqueOrderId && String(uniqueOrderId) === pending.uniqueOrderId);
+        if (!matches) return false;
+
+        const pendingStrategyId = pending.strategyId || position.strategyId || 'algo1';
+        const unfilledQty = Number(pending.quantity || position.quantity);
+        const remainingQty = Math.max(0, Number(position.quantity || 0) - unfilledQty);
+        if (remainingQty <= 0) {
+            this.positions.delete(key);
+            this.pendingExits.delete(key);
+        } else {
+            position.quantity = remainingQty;
+            position.pendingFill = null;
+            if (position.strategyOwners?.[pendingStrategyId]) {
+                const nextOwnerQty = Math.max(0, Number(position.strategyOwners[pendingStrategyId].quantity || 0) - unfilledQty);
+                if (nextOwnerQty > 0) position.strategyOwners[pendingStrategyId].quantity = nextOwnerQty;
+                else delete position.strategyOwners[pendingStrategyId];
+            }
+        }
+        this.record('ENTRY_ORDER_FAILED', `${key} pending entry removed immediately (${reason}${text ? `: ${text}` : ''})`, {
+            symbol: key, orderId: pending.orderId, reason, text, strategyId: pendingStrategyId
+        });
+        this.emit('risk:order_failed', {
+            symbol: key,
+            orderId: pending.orderId,
+            uniqueOrderId: pending.uniqueOrderId,
+            reason,
+            text,
+            strategyId: pendingStrategyId,
+            at: Date.now()
+        });
+        void this.persistNow();
+        return true;
+    }
+
     /** No fill price will come (gave up polling, rejected or cancelled): keep the interim price, unblock CTC / profit lock. */
     abandonPendingFill({ symbol, orderId = null, reason = 'FILL_NOT_CONFIRMED' }) {
         const key = String(symbol || '').toUpperCase();
@@ -452,6 +587,7 @@ export class RiskManagementService extends EventEmitter {
         position.entryPriceSource = 'INTERIM_LTP_UNCONFIRMED';
         logWarn(`RISK ${key}: ${reason}; entry price stays at the interim ${position.entryPrice}`, { symbol: key, orderId: pending.orderId });
         this.record('ENTRY_FILL_UNCONFIRMED', `${key} ${reason}; using interim entry ${position.entryPrice}`, { symbol: key, orderId: pending.orderId, reason });
+        this.emit('risk:order_timeout', { symbol: key, orderId: pending.orderId, reason, strategyId: pending.strategyId || position.strategyId || 'algo1' });
         return true;
     }
 
@@ -551,31 +687,59 @@ export class RiskManagementService extends EventEmitter {
         if (!this.tryAcquireExit(key)) return false;
 
         const side = position.side === 'BUY' ? 'SELL' : 'BUY';
+        const exitPrice = Number(ltp || position.lastLtp || position.entryPrice || 0);
+        const orderParams = {
+            tradingsymbol: key,
+            symboltoken: position.token,
+            transactiontype: side,
+            exchange: position.exchange,
+            ordertype: 'MARKET',
+            producttype: position.productType,
+            quantity: position.quantity,
+            price: Number.isFinite(exitPrice) && exitPrice > 0 ? exitPrice : 0
+        };
+        let intent = null;
+        if (this.orderStore) {
+            const intentId = crypto.randomUUID();
+            const idempotencyKey = `risk-exit:${position.accountId || 'PRIMARY'}:${key}:${side}:${position.quantity}:${reason}:${Math.floor(Date.now() / 2000)}`;
+            intent = await this.orderStore.createIntent({
+                intentId,
+                accountId: position.accountId || 'PRIMARY',
+                idempotencyKey,
+                params: orderParams
+            });
+            if (intent.intentId !== intentId && ['SUBMITTED', 'COMPLETE', 'OPEN', 'UNKNOWN'].includes(intent.status)) {
+                logWarn(`RISK EXIT_DUPLICATE_BLOCKED: ${key} exit skipped (intent ${intent.status})`, { reason, intentId: intent.intentId });
+                this.releaseExit(key);
+                return false;
+            }
+        }
         try {
-            const exitPrice = Number(ltp || position.lastLtp || position.entryPrice || 0);
-            const result = await targetRouter.placeOrder({
-                tradingsymbol: key,
-                symboltoken: position.token,
-                transactiontype: side,
-                exchange: position.exchange,
-                ordertype: 'MARKET',
-                producttype: position.productType,
-                quantity: position.quantity,
-                price: Number.isFinite(exitPrice) && exitPrice > 0 ? exitPrice : 0
-            }, { isExit: true });
+            const result = await targetRouter.placeOrder(orderParams, { isExit: true });
             const success = result && (result.status === true || result.status === 'success' || result.data?.orderid);
             if (!success) {
+                if (this.orderStore && intent) await this.orderStore.markRejected(intent.intentId, result);
                 // The broker refused the order: nothing was placed, so a retry is safe.
                 this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now(), uncertain: false });
                 logWarn(`RISK EXIT_RETRY: ${key} exit failed`, { reason, ltp, detail: result?.message });
                 return false;
             }
+            if (this.orderStore && intent) await this.orderStore.markSubmitted(intent.intentId, result?.data?.orderid || null, result);
             const filledPrice = Number(result?.data?.fillPrice || 0) || exitPrice;
             this.completeExit(position, reason, filledPrice);
             return true;
         } catch (error) {
-            // Timeout / network error: the order may still have gone through. The retry
-            // checks the broker's positions first so it never exits twice (reversing).
+            // Timeout / network error: reconcile orderbook first; if still unknown, check broker positions before retrying.
+            if (this.orderStore && intent) {
+                const rec = await this.orderStore.markUnknownAndReconcile(
+                    intent.intentId,
+                    () => targetRouter.getOrderBook ? targetRouter.getOrderBook() : Promise.resolve({ data: [] })
+                ).catch(() => null);
+                if (rec && ['SUBMITTED', 'COMPLETE'].includes(rec.status)) {
+                    this.completeExit(position, reason, Number(rec.averagePrice || 0) || exitPrice);
+                    return true;
+                }
+            }
             this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now(), uncertain: true });
             logWarn(`RISK EXIT_RETRY: ${key} exit threw`, { reason, ltp, error: error?.message });
             return false;

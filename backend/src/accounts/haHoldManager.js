@@ -112,10 +112,12 @@ export class HaHoldManager extends EventEmitter {
                 : path.join(process.cwd(), '.data', 'ha-hold-state.json'));
 
         this.stopAll = false;
+        this.startupSynced = true;
         this.dayKey = istDayKey();
         this.ruleStates = new Map();
         this.inFlightRules = new Set();
         this.activeEntries = new Map(); // legKey -> open trade state
+        this.uncertainEntries = new Map(); // legKey -> { symbol, accountId, intentId, at } (check broker before retry!)
         this.pendingExitRetries = new Map(); // legKey -> { reason, attempts, nextRetryAt, lastError }
         this.lastExitedCandleTime = new Map();
         this.lastExitAt = new Map();
@@ -188,8 +190,90 @@ export class HaHoldManager extends EventEmitter {
             this.riskService.on('risk:locked', (event) => this.handleRiskLocked(event));
             this.riskService.on('risk:unlocked', () => this.handleRiskUnlocked());
             this.riskService.on('risk:fill_confirmed', (event) => this.handleFillConfirmed(event));
+            this.riskService.on('risk:partial_fill', (event) => this.handlePartialFill(event));
+            this.riskService.on('risk:order_failed', (event) => this.handleOrderFailed(event));
         }
         this.emitStatus();
+    }
+
+    setStartupSynced(ready) {
+        this.startupSynced = Boolean(ready);
+        this.emitStatus();
+        return this.startupSynced;
+    }
+
+    handlePartialFill(event) {
+        if (!event || (event.strategyId && event.strategyId !== this.strategyId)) return;
+        const symbol = String(event.symbol || '').toUpperCase();
+        const filledQty = Math.max(0, Math.floor(Number(event.filledQty || 0)));
+        if (!symbol || filledQty <= 0) return;
+        let updated = false;
+        for (const [legKey, entry] of this.activeEntries.entries()) {
+            if (String(entry.symbol || '').toUpperCase() !== symbol) continue;
+            if (event.orderId && entry.orderId && String(entry.orderId) !== String(event.orderId)) continue;
+            if (event.isFinal) entry.quantity = filledQty;
+            entry.filledQty = filledQty;
+            if (Number(event.avgPrice) > 0) {
+                entry.initialPoint = Number(event.avgPrice);
+                entry.costPrice = Number(event.avgPrice);
+                entry.entryPrice = Number(event.avgPrice);
+                entry.fillPrice = Number(event.avgPrice);
+            }
+            for (let i = this.tradeLog.length - 1; i >= 0; i -= 1) {
+                const row = this.tradeLog[i];
+                if (row.side === 'BUY' && (entry.tradeId ? row.tradeId === entry.tradeId : row.legKey === legKey)) {
+                    if (event.isFinal) row.quantity = filledQty;
+                    if (Number(event.avgPrice) > 0) {
+                        row.price = Number(event.avgPrice);
+                        row.fillPrice = Number(event.avgPrice);
+                    }
+                    break;
+                }
+            }
+            updated = true;
+            this.emitAlert(
+                'PARTIAL_FILL',
+                `Algo 2 order ${entry.orderId || ''} on ${symbol} partially filled (${filledQty}/${event.expectedQty || entry.quantity})`,
+                { legKey, symbol, filledQty, expectedQty: event.expectedQty || entry.quantity, isFinal: Boolean(event.isFinal) }
+            );
+        }
+        if (updated) {
+            void this.persistState();
+            this.emitStatus();
+        }
+    }
+
+    handleOrderFailed(event) {
+        if (!event || (event.strategyId && event.strategyId !== this.strategyId)) return;
+        const symbol = String(event.symbol || '').toUpperCase();
+        if (!symbol) return;
+        const rules = this.ruleStore ? this.ruleStore.rules : [];
+        let changed = false;
+        for (const [legKey, entry] of Array.from(this.activeEntries.entries())) {
+            if (String(entry.symbol || '').toUpperCase() !== symbol) continue;
+            if (event.orderId && entry.orderId && String(entry.orderId) !== String(event.orderId)) continue;
+            this.activeEntries.delete(legKey);
+            this.pendingExitRetries.delete(legKey);
+            const idx = this.tradeLog.findIndex((r) => r.side === 'BUY' && (entry.tradeId ? r.tradeId === entry.tradeId : r.legKey === legKey));
+            if (idx >= 0) this.tradeLog.splice(idx, 1);
+            const prevCount = this.entriesToday.get(legKey) || 0;
+            if (prevCount > 0) this.entriesToday.set(legKey, prevCount - 1);
+            const rule = rules.find((r) => r.id === entry.ruleId) || null;
+            if (rule) {
+                this.ruleStates.set(legKey, this.initialLegState(rule, legKey));
+                this.syncAggregateRuleState(rule);
+            }
+            this.emitAlert(
+                'ENTRY_ORDER_FAILED',
+                `Algo 2 entry on ${symbol} failed at broker (${event.reason || 'REJECTED'}); phantom entry cleared immediately.`,
+                { legKey, symbol, orderId: event.orderId || entry.orderId || null, reason: event.reason || 'ORDER_FAILED' }
+            );
+            changed = true;
+        }
+        if (changed) {
+            void this.persistState();
+            this.emitStatus();
+        }
     }
 
     /**
@@ -1231,8 +1315,27 @@ export class HaHoldManager extends EventEmitter {
         if (!rule || this.inFlightRules.has(legKey) || this.activeEntries.has(legKey)) {
             return { status: 'SKIPPED', error: 'Already in flight or in position' };
         }
+        if (!this.startupSynced) {
+            this.ruleStates.set(legKey, 'WAITING_BROKER_SYNC');
+            return { status: 'SKIPPED', error: 'Waiting for startup broker reconciliation' };
+        }
         if (this.isEntriesPaused()) {
             return { status: 'SKIPPED', error: 'Entries paused' };
+        }
+        // After a timed-out entry, ALWAYS check the broker before retrying so we never double-buy.
+        const uncertain = this.uncertainEntries.get(legKey);
+        if (uncertain) {
+            const holds = typeof this.riskService?.brokerHoldsPosition === 'function'
+                ? await this.riskService.brokerHoldsPosition({ symbol: uncertain.symbol, side: 'BUY', accountId: uncertain.accountId || 'PRIMARY' })
+                : null;
+            if (holds === true) {
+                this.ruleStates.set(legKey, 'IN_POSITION');
+                return { status: 'DUPLICATE_BLOCKED', error: 'Broker already holds position from timed-out entry; double-buy prevented' };
+            }
+            if (holds === null) {
+                return { status: 'UNKNOWN', ambiguous: true, error: 'Could not verify timed-out entry with broker; retry blocked' };
+            }
+            this.uncertainEntries.delete(legKey);
         }
         if (this.universalHit || this.checkUniversalReached(nowMs)) {
             this.ruleStates.set(legKey, PROFIT_TARGET_DONE);
@@ -1302,6 +1405,7 @@ export class HaHoldManager extends EventEmitter {
 
             const tradeId = makeTradeId();
             const orderSentAt = Date.now();
+            const entryIdempotencyKey = `haHold:${legKey}:BUY:${candle?.time ?? minuteBucketSec(nowMs)}:${tradeId}`;
             const params = {
                 variety: 'NORMAL',
                 tradingsymbol: instrument.symbol,
@@ -1330,12 +1434,13 @@ export class HaHoldManager extends EventEmitter {
                         ruleId: rule.id,
                         legId: legKey,
                         tradeId,
+                        idempotencyKey: entryIdempotencyKey,
                         manageOwnStops: true,
                         params
                     })
                     : await this.placeViaRouter(params);
             } catch (error) {
-                executed = { status: 'REJECTED', error: error instanceof Error ? error.message : String(error) };
+                executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
 
             if (executed.status === 'SUBMITTED') {
@@ -1438,6 +1543,20 @@ export class HaHoldManager extends EventEmitter {
                     reason: rule.entryTrigger?.mode || 'CANDLE_GREEN_TICK'
                 });
                 void this.persistState();
+            } else if (executed.status === 'UNKNOWN' || executed.ambiguous) {
+                // Timed out with ambiguous broker state: record uncertain entry so next attempt checks broker first!
+                this.uncertainEntries.set(legKey, {
+                    symbol: instrument.symbol,
+                    accountId: targetAccountId || 'PRIMARY',
+                    intentId: executed.intentId || null,
+                    at: Date.now()
+                });
+                this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
+                this.emitAlert(
+                    'ENTRY_ORDER_UNKNOWN',
+                    `Algo 2 entry on ${instrument.symbol} timed out with UNKNOWN broker status; will check broker before any retry.`,
+                    { legKey, symbol: instrument.symbol, tradeId, intentId: executed.intentId || null, error: executed.error || null }
+                );
             } else {
                 this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
                 this.logEvaluation({
@@ -1515,6 +1634,9 @@ export class HaHoldManager extends EventEmitter {
                 quantity: String(ownedQty)
             };
 
+            const prevRetry = this.pendingExitRetries.get(legKey);
+            const attemptNum = (prevRetry?.attempts || 0) + 1;
+            const exitIdempotencyKey = `haHold:${legKey}:SELL:${entry.tradeId || entry.enteredAt}:a${attemptNum}`;
             let executed;
             try {
                 executed = typeof this.accountManager?.executeOrder === 'function'
@@ -1528,11 +1650,12 @@ export class HaHoldManager extends EventEmitter {
                         ruleId: rule?.id || entry.ruleId,
                         legId: legKey,
                         tradeId: entry.tradeId,
+                        idempotencyKey: exitIdempotencyKey,
                         params
                     })
                     : await this.placeViaRouter(params);
             } catch (error) {
-                executed = { status: 'REJECTED', error: error instanceof Error ? error.message : String(error) };
+                executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
 
             if (executed.status === 'SUBMITTED') {
@@ -1574,20 +1697,24 @@ export class HaHoldManager extends EventEmitter {
                     this.riskService?.removePosition?.(entry.symbol, reason, fillPrice);
                 }
             } else {
-                // Exit failed: release lock in finally, queue retry, and alert!
+                // Exit failed or timed out: release lock in finally, queue retry, and alert!
+                // If outcome is UNKNOWN (timeout), mark uncertain=true so retry MUST check broker before sending another SELL.
+                const isUncertain = executed.status === 'UNKNOWN' || executed.ambiguous === true;
                 this.ruleStates.set(legKey, 'IN_POSITION');
                 const prev = this.pendingExitRetries.get(legKey);
                 const attempts = (prev?.attempts || 0) + 1;
                 this.pendingExitRetries.set(legKey, {
                     reason,
                     attempts,
-                    nextRetryAt: nowMs + EXIT_RETRY_MS,
+                    uncertain: isUncertain,
+                    intentId: executed.intentId || null,
+                    nextRetryAt: nowMs + (isUncertain ? 2_000 : EXIT_RETRY_MS),
                     lastError: executed.error || executed.status
                 });
                 this.emitAlert(
-                    'EXIT_ORDER_FAILED',
-                    `Algo 2 exit (${reason}) failed for ${entry.symbol} (attempt ${attempts}): ${executed.error || executed.status}. Lock released; retry scheduled.`,
-                    { legKey, symbol: entry.symbol, tradeId: entry.tradeId, reason, attempts, error: executed.error || executed.status }
+                    isUncertain ? 'EXIT_ORDER_UNKNOWN' : 'EXIT_ORDER_FAILED',
+                    `Algo 2 exit (${reason}) ${isUncertain ? 'timed out (UNKNOWN)' : 'failed'} for ${entry.symbol} (attempt ${attempts}): ${executed.error || executed.status}. Lock released; ${isUncertain ? 'will check broker before retry.' : 'retry scheduled.'}`,
+                    { legKey, symbol: entry.symbol, tradeId: entry.tradeId, reason, attempts, uncertain: isUncertain, error: executed.error || executed.status }
                 );
             }
             if (rule) this.syncAggregateRuleState(rule);
@@ -1673,6 +1800,34 @@ export class HaHoldManager extends EventEmitter {
         const pendingRetry = this.pendingExitRetries.get(legKey);
         if (pendingRetry) {
             if (nowMs >= pendingRetry.nextRetryAt) {
+                if (pendingRetry.uncertain && typeof this.riskService?.brokerHoldsPosition === 'function') {
+                    // Timeout occurred earlier: ALWAYS check broker BEFORE retrying so we never double-sell!
+                    const holds = await this.riskService.brokerHoldsPosition({
+                        symbol: entry.symbol,
+                        side: entry.side || 'BUY',
+                        accountId: entry.accountId || 'PRIMARY'
+                    });
+                    if (holds === false) {
+                        this.pendingExitRetries.delete(legKey);
+                        this.closeLegState(rule, legKey, pendingRetry.reason || 'EXIT_CONFIRMED_AT_BROKER', {
+                            triggerPrice: price,
+                            triggerAt: nowMs,
+                            orderSentAt: nowMs,
+                            fillAt: nowMs,
+                            fillPrice: null,
+                            exitCandleTime: candle?.time ?? minuteBucketSec(nowMs),
+                            nowMs
+                        });
+                        this.riskService?.removeStrategyPosition?.(entry.symbol, this.strategyId, entry.quantity, pendingRetry.reason || 'EXIT_CONFIRMED_AT_BROKER', null);
+                        this.emitAlert('EXIT_CONFIRMED_AT_BROKER', `Algo 2 timed-out exit on ${entry.symbol} was already filled at broker; skipped duplicate SELL.`, { legKey, symbol: entry.symbol });
+                        return true;
+                    }
+                    if (holds === null) {
+                        // Broker check failed: defer retry, NEVER blind-retry!
+                        pendingRetry.nextRetryAt = nowMs + 2_000;
+                        return false;
+                    }
+                }
                 await this.dispatchExit(rule, legKey, pendingRetry.reason, { ltp: price, candle, nowMs });
                 return true;
             }
@@ -1833,6 +1988,12 @@ export class HaHoldManager extends EventEmitter {
 
         // Flat leg: check entry gates
         if (!this.isRuleActive(rule)) return;
+        if (!this.startupSynced) {
+            this.ruleStates.set(legKey, 'WAITING_BROKER_SYNC');
+            this.syncAggregateRuleState(rule);
+            return;
+        }
+        if (this.ruleStates.get(legKey) === 'ORDER_UNKNOWN_LOCK') return;
         if (this.isEntriesPaused()) {
             this.ruleStates.set(legKey, 'PAUSED');
             this.syncAggregateRuleState(rule);

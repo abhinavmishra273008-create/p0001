@@ -559,6 +559,7 @@ export async function registerApiRoutes(app, deps) {
                     riskService: deps.riskManagementService,
                     primaryRouter: deps.brokerRouter,
                     bypassRisk: reducingOrder,
+                    skipOrderStore: true,
                     // A live MARKET order carries price 0: track it at the live price until the
                     // broker reconciliation replaces it with the real average fill.
                     entryPrice: estPrice,
@@ -910,6 +911,7 @@ export async function registerApiRoutes(app, deps) {
 
     app.post('/api/trading/stop-all', async (request) => {
         const body = z.object({ stop: z.boolean().default(true) }).parse(request.body);
+        deps.accountManager?.setKillSwitch?.(body.stop);
         deps.haHoldManager?.setStopAll?.(body.stop);
         return { ok: true, stopAll: deps.signalManager.setStopAll(body.stop) };
     });

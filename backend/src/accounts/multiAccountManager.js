@@ -8,11 +8,22 @@ import { brokerCall } from '../broker/angelRateGate.js';
 import { env } from '../config.js';
 
 export class MultiAccountManager extends EventEmitter {
-    constructor({ store, initialMode = 'PAPER', feedStateProvider = () => ({ state: 'LIVE' }) } = {}) {
+    constructor({
+        store,
+        initialMode = 'PAPER',
+        feedStateProvider = () => ({ state: 'LIVE' }),
+        durableOrderStore = null,
+        maxQty = 0,
+        maxValue = 0
+    } = {}) {
         super();
         this.store = store;
         this.initialMode = initialMode;
         this.feedStateProvider = feedStateProvider;
+        this.durableOrderStore = durableOrderStore;
+        this.maxQty = Number(maxQty) > 0 ? Number(maxQty) : Infinity;
+        this.maxValue = Number(maxValue) > 0 ? Number(maxValue) : Infinity;
+        this.killSwitch = false;
         this.accounts = new Map();
         this.pollTimer = null;
         this.fillTracker = null;
@@ -21,6 +32,38 @@ export class MultiAccountManager extends EventEmitter {
     /** Watches live entry orders until their real fill price is known (see OrderFillTracker). */
     setFillTracker(tracker) {
         this.fillTracker = tracker || null;
+    }
+
+    setDurableOrderStore(store) {
+        this.durableOrderStore = store || null;
+    }
+
+    setOrderLimits({ maxQty = 0, maxValue = 0 } = {}) {
+        this.maxQty = Number(maxQty) > 0 ? Number(maxQty) : Infinity;
+        this.maxValue = Number(maxValue) > 0 ? Number(maxValue) : Infinity;
+    }
+
+    setKillSwitch(active) {
+        this.killSwitch = Boolean(active);
+        return this.killSwitch;
+    }
+
+    isKillSwitchActive() {
+        return this.killSwitch === true;
+    }
+
+    isFeedUnsafe() {
+        if (typeof this.feedStateProvider !== 'function') return false;
+        let feed;
+        try {
+            feed = this.feedStateProvider();
+        } catch {
+            return true;
+        }
+        if (feed === false) return true;
+        const state = typeof feed === 'object' ? feed?.state : feed;
+        return feed?.isStale === true
+            || ['STALE', 'DISCONNECTED', 'RECONNECTING', 'DEGRADED', 'CONNECTING'].includes(String(state || '').toUpperCase());
     }
 
     async init() {
@@ -254,12 +297,57 @@ export class MultiAccountManager extends EventEmitter {
         strategyId = 'algo1',
         ruleId = null,
         legId = null,
+        tradeId = null,
+        idempotencyKey = null,
+        orderStore = null,
+        skipOrderStore = false,
         manageOwnStops = false,
         params = {}
     }) {
         const reducing = Boolean(riskService?.isReducingOrder?.(params.tradingsymbol, params.transactiontype, params.quantity));
-        if (!bypassRisk && !isExit && !reducing && riskService && !riskService.canTrade()) {
-            return { status: 'REJECTED', error: 'Trading halted by risk management' };
+        const isExposureAdding = !isExit && !reducing;
+
+        // 1. Backend Kill Switch (blocks all new entries in both paper and live; exits remain allowed)
+        if (isExposureAdding && this.isKillSwitchActive()) {
+            return { status: 'REJECTED', error: 'KILL_SWITCH_ACTIVE: new entries blocked by kill switch' };
+        }
+
+        // 2. Backend Risk Halt & Max Daily Loss enforcement
+        if (!bypassRisk && isExposureAdding && riskService) {
+            if (typeof riskService.enforceDailyLossLimitSync === 'function') {
+                const lossCheck = riskService.enforceDailyLossLimitSync();
+                if (lossCheck?.blocked) {
+                    return { status: 'REJECTED', error: `MAX_DAILY_LOSS_REACHED: ${lossCheck.reason}` };
+                }
+            }
+            if (!riskService.canTrade()) {
+                return { status: 'REJECTED', error: 'Trading halted by risk management' };
+            }
+        }
+
+        // 3. Backend Stale-Feed Block (enforced for new entries in both paper and live)
+        if (isExposureAdding && this.isFeedUnsafe()) {
+            return { status: 'REJECTED', error: 'MARKET_FEED_UNSAFE: new entries blocked because market feed is stale or disconnected' };
+        }
+
+        // 4. Backend Max Quantity & Max Order Value (enforced in both paper and live)
+        if (isExposureAdding) {
+            const qty = Math.abs(Number(params.quantity || 0));
+            const effMaxQty = Math.min(
+                Number.isFinite(this.maxQty) ? this.maxQty : Infinity,
+                Number.isFinite(riskService?.maxQty) ? riskService.maxQty : Infinity
+            );
+            if (Number.isFinite(effMaxQty) && effMaxQty > 0 && qty > effMaxQty) {
+                return { status: 'REJECTED', error: `ORDER_QTY_LIMIT: quantity ${qty} exceeds max ${effMaxQty}` };
+            }
+            const estPrice = Number(entryPrice) > 0 ? Number(entryPrice) : Number(params.price || 0);
+            const effMaxValue = Math.min(
+                Number.isFinite(this.maxValue) ? this.maxValue : Infinity,
+                Number.isFinite(riskService?.maxValue) ? riskService.maxValue : Infinity
+            );
+            if (Number.isFinite(effMaxValue) && effMaxValue > 0 && estPrice > 0 && qty * estPrice > effMaxValue) {
+                return { status: 'REJECTED', error: `ORDER_VALUE_LIMIT: estimated value exceeds ₹${effMaxValue}` };
+            }
         }
 
         let account = null;
@@ -276,14 +364,75 @@ export class MultiAccountManager extends EventEmitter {
         const orderParams = isPaper
             ? { ...params, strategyId, ruleId, legId }
             : params;
-        const response = await router.placeOrder(orderParams, { isExit: isExit === true });
-        const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
-        if (success && riskService && !isExit) {
-            const registerEntry = (fillPx, extra = {}) => riskService.registerEntry({
+
+        // 5. DurableOrderStore with idempotency key (prevents duplicate buys/sells and blind retries after timeout)
+        const store = skipOrderStore ? null : (orderStore || this.durableOrderStore);
+        let intent = null;
+        if (store) {
+            const effKey = idempotencyKey || (tradeId
+                ? `${accountId || 'PRIMARY'}:${strategyId}:${legId || ruleId || 'leg'}:${params.transactiontype}:${tradeId}`
+                : `${accountId || 'PRIMARY'}:${strategyId}:${legId || ruleId || 'ord'}:${params.tradingsymbol}:${params.transactiontype}:${params.quantity}:${Math.floor(Date.now() / 3000)}`);
+            const intentId = crypto.randomUUID();
+            intent = await store.createIntent({
+                intentId,
+                accountId: accountId || 'PRIMARY',
+                idempotencyKey: effKey,
+                params: { ...params, strategyId, ruleId, legId, tradeId }
+            });
+            if (intent.intentId !== intentId) {
+                if (['SUBMITTED', 'COMPLETE', 'OPEN'].includes(intent.status)) {
+                    return {
+                        accountId: accountId || 'PRIMARY',
+                        status: 'DUPLICATE_BLOCKED',
+                        duplicate: true,
+                        orderId: intent.brokerOrderId || null,
+                        intentId: intent.intentId,
+                        error: 'Duplicate order prevented by DurableOrderStore idempotency key'
+                    };
+                }
+                if (['UNKNOWN', 'PENDING_SUBMISSION'].includes(intent.status)) {
+                    const reconciled = await store.markUnknownAndReconcile(
+                        intent.intentId,
+                        () => router.getOrderBook ? router.getOrderBook() : Promise.resolve({ data: [] })
+                    );
+                    if (reconciled && ['SUBMITTED', 'COMPLETE'].includes(reconciled.status)) {
+                        return {
+                            accountId: accountId || 'PRIMARY',
+                            status: 'DUPLICATE_BLOCKED',
+                            duplicate: true,
+                            orderId: reconciled.brokerOrderId || null,
+                            intentId: reconciled.intentId,
+                            error: 'Broker already accepted timed-out order; duplicate prevented'
+                        };
+                    }
+                    if (!reconciled || reconciled.status === 'UNKNOWN') {
+                        return {
+                            accountId: accountId || 'PRIMARY',
+                            status: 'UNKNOWN',
+                            ambiguous: true,
+                            intentId: intent.intentId,
+                            error: 'Previous order timed out with UNKNOWN broker status; retry blocked until reconciled'
+                        };
+                    }
+                    // Previous intent was confirmed REJECTED/CANCELLED at broker: create a fresh intent for retry
+                    const retryIntentId = crypto.randomUUID();
+                    intent = await store.createIntent({
+                        intentId: retryIntentId,
+                        accountId: accountId || 'PRIMARY',
+                        idempotencyKey: `${effKey}:retry:${Date.now()}`,
+                        params: { ...params, strategyId, ruleId, legId, tradeId }
+                    });
+                }
+            }
+        }
+
+        const registerIfEntry = (orderId, uniqueOrderId, fillPx = null, pending = false) => {
+            if (!riskService || isExit) return;
+            const registerEntry = (px, extra = {}) => riskService.registerEntry({
                 symbol: params.tradingsymbol,
                 side: params.transactiontype,
                 quantity: Number(params.quantity || 0),
-                entryPrice: Number(fillPx || 0),
+                entryPrice: Number(px || 0),
                 exchange: params.exchange,
                 token: params.symboltoken,
                 productType: params.producttype,
@@ -295,23 +444,93 @@ export class MultiAccountManager extends EventEmitter {
                 ...extra
             });
             const paperBroker = isPaper ? router.paperBroker : null;
-            const orderId = response?.data?.orderid || null;
-            if (response?.data?.pending === true && paperBroker?.onOrderFilled) {
-                // A paper LIMIT order is not exposure until it fills.
-                paperBroker.onOrderFilled(response.data.orderid, (_order, fillPrice) => registerEntry(fillPrice));
+            if (pending && paperBroker?.onOrderFilled && orderId) {
+                paperBroker.onOrderFilled(orderId, (_order, filledPx) => registerEntry(filledPx));
             } else if (!isPaper && orderId) {
-                const interim = Number(entryPrice) > 0 ? Number(entryPrice) : Number(params.price || 0);
-                const uniqueOrderId = response?.data?.uniqueorderid || null;
+                const interim = Number(fillPx) > 0
+                    ? Number(fillPx)
+                    : (Number(entryPrice) > 0 ? Number(entryPrice) : Number(params.price || 0));
                 registerEntry(interim, { pendingFill: { orderId, uniqueOrderId } });
-                this.fillTracker?.track({ symbol: params.tradingsymbol, orderId, uniqueOrderId, accountId: accountId || 'PRIMARY', router });
+                this.fillTracker?.track({
+                    symbol: params.tradingsymbol,
+                    orderId,
+                    uniqueOrderId,
+                    accountId: accountId || 'PRIMARY',
+                    router,
+                    quantity: Number(params.quantity || 0)
+                });
             } else {
-                registerEntry(Number(params.price) > 0 ? params.price : entryPrice);
+                const px = Number(fillPx) > 0 ? Number(fillPx) : (Number(params.price) > 0 ? params.price : entryPrice);
+                registerEntry(px);
             }
+        };
+
+        let response;
+        try {
+            response = await router.placeOrder(orderParams, { isExit: isExit === true });
+        } catch (error) {
+            // Timeout / network error: ALWAYS check broker before allowing any retry!
+            if (store && intent) {
+                const reconciled = await store.markUnknownAndReconcile(
+                    intent.intentId,
+                    () => router.getOrderBook ? router.getOrderBook() : Promise.resolve({ data: [] })
+                );
+                if (reconciled && ['SUBMITTED', 'COMPLETE'].includes(reconciled.status)) {
+                    const brokerFill = Number(reconciled.averagePrice || 0) || null;
+                    registerIfEntry(reconciled.brokerOrderId, null, brokerFill, false);
+                    return {
+                        accountId: accountId || 'PRIMARY',
+                        status: 'SUBMITTED',
+                        recoveredFromTimeout: true,
+                        orderId: reconciled.brokerOrderId,
+                        fillPrice: brokerFill,
+                        intentId: intent.intentId,
+                        error: null,
+                        response: { status: true, data: { orderid: reconciled.brokerOrderId, fillPrice: brokerFill } }
+                    };
+                }
+                if (reconciled && ['REJECTED', 'CANCELLED'].includes(reconciled.status)) {
+                    return {
+                        accountId: accountId || 'PRIMARY',
+                        status: 'REJECTED',
+                        intentId: intent.intentId,
+                        error: `Order timed out and broker confirmed ${reconciled.status}`,
+                        response: null
+                    };
+                }
+            }
+            return {
+                accountId: accountId || 'PRIMARY',
+                status: 'UNKNOWN',
+                ambiguous: true,
+                intentId: intent?.intentId || null,
+                error: error instanceof Error ? error.message : String(error),
+                response: null
+            };
+        }
+
+        const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
+        const orderId = response?.data?.orderid || response?.orderId || null;
+        if (store && intent) {
+            if (success) {
+                await store.markSubmitted(intent.intentId, orderId, response);
+            } else {
+                await store.markRejected(intent.intentId, response);
+            }
+        }
+        if (success) {
+            registerIfEntry(
+                orderId,
+                response?.data?.uniqueorderid || null,
+                Number(response?.data?.fillPrice || 0) || null,
+                response?.data?.pending === true
+            );
         }
         return {
             accountId: accountId || 'PRIMARY',
             status: success ? 'SUBMITTED' : 'REJECTED',
-            orderId: response?.data?.orderid || response?.orderId || null,
+            orderId,
+            intentId: intent?.intentId || null,
             fillPrice: Number(response?.data?.fillPrice || 0) || null,
             error: success ? null : (response?.message || 'Broker rejected order'),
             response

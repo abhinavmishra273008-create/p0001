@@ -91,6 +91,9 @@ const riskManagementService = new RiskManagementService({
     getLiveLtp: (symbol) => Number(latestTicks.get(symbol)?.tick?.ltp) || 0
 });
 const durableOrderStore = new DurableOrderStore();
+accountManager.setDurableOrderStore(durableOrderStore);
+accountManager.setOrderLimits({ maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE });
+riskManagementService.setOrderStore(durableOrderStore);
 const brokerReconciliationService = new BrokerReconciliationService({
     brokerRouter,
     orderStore: durableOrderStore,
@@ -656,13 +659,10 @@ async function bootstrap() {
     await candleAggregator.init();
     // Close candles on the clock so candle-close rules fire at the exact close.
     candleAggregator.startCloseClock();
+    // Gate new entries until startup broker sync completes (exits keep working)
+    signalManager.setStartupSynced(false);
+    haHoldManager.setStartupSynced(false);
     await riskManagementService.init();
-    await signalManager.init();
-    await haHoldManager.init();
-    // Move every enabled rule (both CE and PE legs) through start / no-entry /
-    // square-off times on the clock, even before a leg's first candle.
-    signalManager.startScheduleClock(1_000);
-    haHoldManager.startScheduleClock(1_000);
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
@@ -885,18 +885,37 @@ async function bootstrap() {
     await accountManager.init();
     accountManager.startPolling(30_000);
 
-    await sessionManager.getValidSession();
-    await durableOrderStore.reconcileAll(() => brokerRouter.getOrderBook()).catch((error) => {
-        logError('Startup order reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
+    // Sync positions & orders with broker on restart BEFORE initializing strategies or accepting new entries!
+    await sessionManager.getValidSession().catch((error) => {
+        logError('Startup broker session failed', { error: error instanceof Error ? error.message : String(error) });
     });
+    const startupSync = await brokerReconciliationService.reconcile().catch((error) => {
+        logError('Startup broker reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
+        return { errors: { startup: error instanceof Error ? error.message : String(error) } };
+    });
+    const syncClean = !startupSync?.errors || Object.keys(startupSync.errors).length === 0;
+    await signalManager.init();
+    await haHoldManager.init();
+    signalManager.setStartupSynced(syncClean);
+    haHoldManager.setStartupSynced(syncClean);
+    if (!syncClean) {
+        logError('Startup broker sync had errors; new automated entries stay blocked until clean reconciliation', { errors: startupSync.errors });
+    }
+    signalManager.startScheduleClock(1_000);
+    haHoldManager.startScheduleClock(1_000);
 
-    await sessionManager.getValidSession();
     streamClient.start();
     orderStreamClient.start();
     accountService.start(30_000);
 
     const reconciliationTimer = setInterval(() => {
-        void brokerReconciliationService.reconcile();
+        void brokerReconciliationService.reconcile().then((snap) => {
+            if ((!signalManager.startupSynced || !haHoldManager.startupSynced) && snap && Object.keys(snap.errors || {}).length === 0) {
+                signalManager.setStartupSynced(true);
+                haHoldManager.setStartupSynced(true);
+                logInfo('Broker reconciliation succeeded; automated entries unlocked');
+            }
+        });
     }, 30_000);
 
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
