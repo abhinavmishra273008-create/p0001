@@ -522,6 +522,14 @@ export class RiskManagementService extends EventEmitter {
             this.positions.delete(key);
             this.pendingExits.delete(key);
             this.record(reason, `${key} position closed`, { symbol: key, side: position.side });
+            this.emit('risk:position_closed', {
+                symbol: key,
+                side: position.side,
+                quantity: position.quantity,
+                reason,
+                exitPrice: Number(exitPrice) > 0 ? Number(exitPrice) : null,
+                closedAt: Date.now()
+            });
         }
     }
 
@@ -562,7 +570,8 @@ export class RiskManagementService extends EventEmitter {
                 logWarn(`RISK EXIT_RETRY: ${key} exit failed`, { reason, ltp, detail: result?.message });
                 return false;
             }
-            this.completeExit(position, reason, exitPrice);
+            const filledPrice = Number(result?.data?.fillPrice || 0) || exitPrice;
+            this.completeExit(position, reason, filledPrice);
             return true;
         } catch (error) {
             // Timeout / network error: the order may still have gone through. The retry
@@ -578,7 +587,14 @@ export class RiskManagementService extends EventEmitter {
     completeExit(position, reason, exitPrice) {
         const key = String(position.symbol || '').toUpperCase();
         this.removePosition(key, reason, exitPrice);
-        this.emit('risk:force_exit', { symboltoken: position.token, symbol: key, accountId: position.accountId || 'PRIMARY', reason, exitPrice });
+        this.emit('risk:force_exit', {
+            symboltoken: position.token,
+            symbol: key,
+            accountId: position.accountId || 'PRIMARY',
+            reason,
+            exitPrice: Number(exitPrice) > 0 ? Number(exitPrice) : null,
+            closedAt: Date.now()
+        });
         if (reason === 'SL_HIT') this.onSlExit();
         if (reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
     }

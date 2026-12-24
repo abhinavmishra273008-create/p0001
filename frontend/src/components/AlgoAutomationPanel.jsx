@@ -84,6 +84,7 @@ const STATE_TEXT = {
     SQUARED_OFF: 'Squared off today',
     RISK_LOCKED: 'Risk locked',
     MAX_TRADES_DONE: 'Daily trade limit reached',
+    PAUSED: 'Paused (entries blocked)',
     DISABLED: 'Off'
 };
 
@@ -747,6 +748,7 @@ export function AlgoAutomationPanel({
 
     const stateLabel = useMemo(() => {
         if (status.stopAll) return 'Paused — Global Stop All is active';
+        if (status.entriesPaused) return `Paused — ${status.pauseReason || 'Manual Exit All'} (exits keep running)`;
         if (!savedRule) return 'Not saved yet';
         if (!masterOn) return 'Paused — Automation master is OFF';
         if (!savedRule.enabled) return 'This rule is OFF';
@@ -892,6 +894,20 @@ export function AlgoAutomationPanel({
         }
     };
 
+    const resumeEntries = async () => {
+        setBusy(true);
+        setError('');
+        try {
+            await apiPost('/api/algo/resume', {});
+            setSavedMsg('Algo 1 entries resumed.');
+            await refresh(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to resume Algo 1');
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const removeSingleRule = async (item) => {
         const id = item.id;
         const position = Object.keys(status.activeEntries || {}).some((key) => key === id || key.startsWith(`${id}:`));
@@ -987,6 +1003,20 @@ export function AlgoAutomationPanel({
                         className="rounded bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
                     >
                         Resume Trading
+                    </button>
+                </div>
+            )}
+
+            {status.entriesPaused && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200">
+                    <span>Algo 1 entries are PAUSED ({status.pauseReason || 'Manual Exit All'}). Open position exits still run.</span>
+                    <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void resumeEntries()}
+                        className="rounded bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
+                    >
+                        Resume Algo 1 Entries
                     </button>
                 </div>
             )}

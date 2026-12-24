@@ -114,7 +114,8 @@ describe('CentralSignalManager', () => {
             expect(paperBroker.positions).toHaveLength(0);
             expect(riskService.positions.has('SBIN-EQ')).toBe(false);
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 
@@ -179,7 +180,8 @@ describe('CentralSignalManager', () => {
             await manager.handleRiskForceExit({ symbol: 'SBIN-EQ', reason: 'SL_HIT' });
             expect(placed).toHaveLength(2);
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 
@@ -225,7 +227,8 @@ describe('CentralSignalManager', () => {
             await manager.refreshScheduleStates(new Date(createIstTimestamp('10:32')));
             expect(paperBroker.orders[0].quantity).toBe(7500);
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 
@@ -327,7 +330,8 @@ describe('CentralSignalManager', () => {
             expect(paperBroker.orders[0].tradingsymbol).toBe('NIFTY26DEC24700CE');
             expect(paperBroker.orders[0].transactiontype).toBe('SELL');
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 
@@ -417,10 +421,22 @@ describe('CentralSignalManager', () => {
                 'SWIGGY-EQ'
             ]);
 
+            // Deleting a rule while its position is open must be blocked (409)
+            await expect(manager.deleteRule('ipo-bse')).rejects.toThrow(/Cannot delete Algo 1 rule/i);
+
+            // Exit the ipo-bse position first, then rule deletion succeeds cleanly
+            await manager.dispatchAlgoExit(
+                manager.ruleStore.rules.find((r) => r.id === 'ipo-bse'),
+                'ALGO_EXIT_TRIGGER',
+                null,
+                { time: 660, close: 1845 },
+                { legKey: 'ipo-bse' }
+            );
             await manager.deleteRule('ipo-bse');
             expect(manager.getStatus().rules).toHaveLength(2);
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 
@@ -532,7 +548,8 @@ describe('CentralSignalManager', () => {
             expect(riskService.halted).toBe(false);
             expect(manager.ruleStates.get('r-sbin')).toBe('WAITING_FOR_START_TIME');
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 
@@ -617,7 +634,8 @@ describe('CentralSignalManager', () => {
             expect(manager.getStatus().ruleStates['dual-opt:CE']).toBe('SCANNING_GREEN_ENTRY');
             expect(manager.getStatus().ruleStates['dual-opt:PE']).toBe('IN_POSITION');
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 
@@ -716,7 +734,8 @@ describe('CentralSignalManager', () => {
             await restarted.init();
             expect(restarted.getStatus().tradeLog).toHaveLength(2);
         } finally {
-            rmSync(dir, { recursive: true, force: true });
+            await new Promise((r) => setTimeout(r, 20));
+            rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         }
     });
 });

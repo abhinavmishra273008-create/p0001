@@ -4,21 +4,19 @@ import { FILTER_BARS } from './algoRuleStore.js';
 import { FILTER_INDICATORS } from './indicatorEvaluator.js';
 
 export const HA_HOLD_STRATEGY_ID = 'haHold';
-export const HA_HOLD_ENTRY_MODES = ['HA_GREEN_TICK', 'HA_GREEN_CLOSE'];
-export const HA_HOLD_EXIT_MODES = ['HA_RED_TICK', 'HA_RED_CLOSE'];
-export const HA_HOLD_DISPLAY_MODES = ['REAL_WITH_SHADING', 'PAINT_GREEN'];
+export const HA_HOLD_ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE'];
+// Legacy entry modes accepted on read/save and normalized to original-candle modes.
+const LEGACY_ENTRY_MODE_MAP = {
+    HA_GREEN_TICK: 'CANDLE_GREEN_TICK',
+    HA_GREEN_CLOSE: 'CANDLE_GREEN_CLOSE'
+};
 
-const STORE_VERSION = 1;
+const STORE_VERSION = 2;
 
 export const DEFAULT_HA_HOLD_RISK = {
-    sl_enabled: false,
-    sl_points: 10,
     ctc_enabled: false,
     ctc_trigger_points: 10,
     ctc_lock_points: 0,
-    pl_enabled: false,
-    pl_trigger_amount: 1000,
-    pl_lock_amount: 500,
     // Algo 2 universal profit: once all of today's Algo 2 trades (closed + open) make this much,
     // every Algo 2 position is closed and Algo 2 takes no new entry until the next day.
     // AMOUNT = rupees, PERCENT = % of trading capital. 0 = off.
@@ -38,16 +36,19 @@ export const DEFAULT_HA_HOLD_RULE = {
     strategyId: HA_HOLD_STRATEGY_ID,
     enabled: false,
     lots: 1,
+    // Always evaluate the option contract's own original 1-min candle (never SPOT / never Heikin-Ashi).
     signalSource: 'CONTRACT',
-    chartType: 'heikin',
+    chartType: 'candle',
     symboltoken: '',
     exchange: 'NSE',
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
     accountId: null,
-    maxEntriesPerDay: 0,
+    // Required before Algo 2 starts: user must set maxEntriesPerDay (>= 1),
+    // reentryDelaySec (>= 0), and haHold.stopBufferPts (>= 0; warn if 0).
+    maxEntriesPerDay: null,
     allowSameCandleReentry: false,
-    reentryDelaySec: 0,
+    reentryDelaySec: null,
     entryFilters: [],
     filterBar: 'auto',
     strikeSelection: {
@@ -66,16 +67,12 @@ export const DEFAULT_HA_HOLD_RULE = {
         squareOffTime: '15:15'
     },
     entryTrigger: {
-        mode: 'HA_GREEN_TICK',
+        mode: 'CANDLE_GREEN_TICK',
         tickBufferPoints: 0
     },
     haHold: {
-        costBufferPts: 1.0,
-        armPts: 5.0,
-        preArmExit: 'HA_RED_TICK',
-        postCostExit: 'HA_RED_TICK',
-        postCostSLPts: 10.0,
-        holdDisplayMode: 'REAL_WITH_SHADING'
+        stopBufferPts: null,
+        targetPts: 0
     }
 };
 
@@ -84,7 +81,64 @@ function parseHHMM(value) {
     return match ? Number(match[1]) * 60 + Number(match[2]) : null;
 }
 
-export function validateHaHoldRule(rule = {}, { liveTradingEnabled = false } = {}) {
+const isMissingNumber = (val) => val === null || val === undefined || val === '' || !Number.isFinite(Number(val));
+
+export function normalizeEntryMode(mode) {
+    const key = String(mode || '').trim();
+    if (HA_HOLD_ENTRY_MODES.includes(key)) return key;
+    if (LEGACY_ENTRY_MODE_MAP[key]) return LEGACY_ENTRY_MODE_MAP[key];
+    return null;
+}
+
+/** Validate per-strategy Algo 2 risk block (C2C + Universal Profit). */
+export function validateHaHoldRisk(raw = {}, fallback = DEFAULT_HA_HOLD_RISK) {
+    const errors = [];
+    const base = { ...DEFAULT_HA_HOLD_RISK, ...(fallback || {}) };
+    const ctcEnabled = raw.ctc_enabled !== undefined ? Boolean(raw.ctc_enabled) : Boolean(base.ctc_enabled);
+    const trigger = raw.ctc_trigger_points !== undefined ? Number(raw.ctc_trigger_points) : Number(base.ctc_trigger_points);
+    const lock = raw.ctc_lock_points !== undefined ? Number(raw.ctc_lock_points) : Number(base.ctc_lock_points);
+
+    if (!Number.isFinite(trigger) || trigger < 0) {
+        errors.push('ctc_trigger_points must be a non-negative number.');
+    }
+    if (!Number.isFinite(lock) || lock < 0) {
+        errors.push('ctc_lock_points must be a non-negative number.');
+    }
+    if (ctcEnabled && !(trigger > 0)) {
+        errors.push('ctc_trigger_points must be greater than 0 when C2C is enabled.');
+    }
+    if (Number.isFinite(trigger) && Number.isFinite(lock) && (ctcEnabled || trigger > 0 || lock > 0) && lock >= trigger) {
+        errors.push(`ctc_lock_points (${lock}) must be strictly less than ctc_trigger_points (${trigger}).`);
+    }
+
+    if (raw.universal_profit_mode !== undefined && !HA_HOLD_UNIVERSAL_PROFIT_MODES.includes(raw.universal_profit_mode)) {
+        errors.push(`Unsupported universal_profit_mode "${raw.universal_profit_mode}".`);
+    }
+    if (raw.universal_profit_value !== undefined) {
+        const upv = Number(raw.universal_profit_value);
+        if (!Number.isFinite(upv) || upv < 0) {
+            errors.push('universal_profit_value must be a non-negative number.');
+        }
+    }
+    return errors;
+}
+
+/** Non-blocking warnings for an Algo 2 rule (e.g. stopBufferPts === 0). */
+export function getHaHoldWarnings(rule = {}) {
+    const warnings = [];
+    const rawBuf = rule?.haHold?.stopBufferPts;
+    if (!isMissingNumber(rawBuf) && Number(rawBuf) === 0) {
+        warnings.push('Initial stop buffer is 0 — stop sits directly at fill price and may trigger on immediate tick noise.');
+    }
+    return warnings;
+}
+
+/**
+ * Validates an Algo 2 rule.
+ * When `requireStartFields` is true (or `rule.enabled === true`), stopBufferPts,
+ * maxEntriesPerDay (>= 1) and reentryDelaySec (>= 0) MUST be explicitly entered.
+ */
+export function validateHaHoldRule(rule = {}, { requireStartFields = false } = {}) {
     const errors = [];
     const sch = rule.schedule || {};
     const start = sch.startTime !== undefined ? parseHHMM(sch.startTime) : parseHHMM(DEFAULT_HA_HOLD_RULE.schedule.startTime);
@@ -97,41 +151,54 @@ export function validateHaHoldRule(rule = {}, { liveTradingEnabled = false } = {
     }
 
     const hh = rule.haHold || {};
-    const costBufferPts = hh.costBufferPts !== undefined ? Number(hh.costBufferPts) : DEFAULT_HA_HOLD_RULE.haHold.costBufferPts;
-    const armPts = hh.armPts !== undefined ? Number(hh.armPts) : DEFAULT_HA_HOLD_RULE.haHold.armPts;
-    const postCostSLPts = hh.postCostSLPts !== undefined ? Number(hh.postCostSLPts) : DEFAULT_HA_HOLD_RULE.haHold.postCostSLPts;
+    const mustHaveStartInputs = requireStartFields || rule.enabled === true;
 
-    if (!Number.isFinite(costBufferPts) || costBufferPts < 0) {
-        errors.push('costBufferPts must be a non-negative number.');
+    if (isMissingNumber(hh.stopBufferPts)) {
+        if (mustHaveStartInputs) {
+            errors.push('Initial stop buffer (stopBufferPts) must be entered (>= 0) before starting Algo 2.');
+        }
+    } else if (Number(hh.stopBufferPts) < 0) {
+        errors.push('stopBufferPts must be >= 0.');
     }
-    if (!Number.isFinite(armPts) || armPts <= 0) {
-        errors.push('armPts must be greater than 0.');
-    } else if (Number.isFinite(costBufferPts) && armPts <= costBufferPts) {
-        errors.push(`armPts (${armPts}) must be greater than costBufferPts (${costBufferPts}).`);
+
+    if (hh.targetPts !== undefined && hh.targetPts !== null && hh.targetPts !== '') {
+        const t = Number(hh.targetPts);
+        if (!Number.isFinite(t) || t < 0) {
+            errors.push('targetPts must be a non-negative number.');
+        }
     }
-    if (!Number.isFinite(postCostSLPts) || postCostSLPts < 0) {
-        errors.push('postCostSLPts must be a non-negative number.');
+
+    if (isMissingNumber(rule.maxEntriesPerDay)) {
+        if (mustHaveStartInputs) {
+            errors.push('Max trades per day (maxEntriesPerDay) must be entered (>= 1) before starting Algo 2.');
+        }
+    } else {
+        const m = Number(rule.maxEntriesPerDay);
+        if (!Number.isInteger(m) || m < 1) {
+            errors.push('maxEntriesPerDay must be an integer >= 1.');
+        }
     }
-    if (liveTradingEnabled && !(postCostSLPts > 0)) {
-        errors.push('postCostSLPts cannot be disabled (must be > 0) while ENABLE_TRADING=true.');
+
+    if (isMissingNumber(rule.reentryDelaySec)) {
+        if (mustHaveStartInputs) {
+            errors.push('Re-entry delay (reentryDelaySec) must be entered (>= 0) before starting Algo 2.');
+        }
+    } else {
+        const d = Number(rule.reentryDelaySec);
+        if (!Number.isFinite(d) || d < 0 || d > 3600) {
+            errors.push('reentryDelaySec must be between 0 and 3600 seconds.');
+        }
     }
 
     const entryMode = rule.entryTrigger?.mode;
-    if (entryMode !== undefined && !HA_HOLD_ENTRY_MODES.includes(entryMode)) {
-        errors.push(`Unsupported HA Hold entryTrigger.mode "${entryMode}".`);
+    if (entryMode !== undefined && normalizeEntryMode(entryMode) === null) {
+        errors.push(`Unsupported Algo 2 entryTrigger.mode "${entryMode}". Use CANDLE_GREEN_TICK or CANDLE_GREEN_CLOSE.`);
     }
-    if (hh.preArmExit !== undefined && !HA_HOLD_EXIT_MODES.includes(hh.preArmExit)) {
-        errors.push(`Unsupported preArmExit "${hh.preArmExit}".`);
-    }
-    if (hh.postCostExit !== undefined && !HA_HOLD_EXIT_MODES.includes(hh.postCostExit)) {
-        errors.push(`Unsupported postCostExit "${hh.postCostExit}".`);
-    }
-    if (hh.holdDisplayMode !== undefined && !HA_HOLD_DISPLAY_MODES.includes(hh.holdDisplayMode)) {
-        errors.push(`Unsupported holdDisplayMode "${hh.holdDisplayMode}".`);
-    }
+
     if (rule.strikeSelection?.enabled && rule.strikeSelection.mode === 'EXACT_STRIKE' && !(Number(rule.strikeSelection.strikePrice) > 0)) {
         errors.push('Exact strike mode requires a positive strikePrice.');
     }
+
     return errors;
 }
 
@@ -142,14 +209,9 @@ export function normalizeHaHoldRisk(raw = {}, fallback = DEFAULT_HA_HOLD_RISK) {
         return Number.isFinite(n) && n >= min ? n : def;
     };
     return {
-        sl_enabled: raw.sl_enabled !== undefined ? Boolean(raw.sl_enabled) : Boolean(base.sl_enabled),
-        sl_points: num(raw.sl_points, base.sl_points, 0),
         ctc_enabled: raw.ctc_enabled !== undefined ? Boolean(raw.ctc_enabled) : Boolean(base.ctc_enabled),
         ctc_trigger_points: num(raw.ctc_trigger_points, base.ctc_trigger_points, 0),
         ctc_lock_points: num(raw.ctc_lock_points, base.ctc_lock_points, 0),
-        pl_enabled: raw.pl_enabled !== undefined ? Boolean(raw.pl_enabled) : Boolean(base.pl_enabled),
-        pl_trigger_amount: num(raw.pl_trigger_amount, base.pl_trigger_amount, 0),
-        pl_lock_amount: num(raw.pl_lock_amount, base.pl_lock_amount, 0),
         universal_profit_mode: HA_HOLD_UNIVERSAL_PROFIT_MODES.includes(raw.universal_profit_mode)
             ? raw.universal_profit_mode
             : (HA_HOLD_UNIVERSAL_PROFIT_MODES.includes(base.universal_profit_mode) ? base.universal_profit_mode : 'AMOUNT'),
@@ -164,6 +226,9 @@ export class HaHoldRuleStore {
         this.defaultRiskProvider = typeof defaultRiskProvider === 'function' ? defaultRiskProvider : null;
         this.rules = [];
         this.masterEnabled = true;
+        // Persisted pause (set by Exit All): blocks new entries only while exits keep running.
+        this.entriesPaused = false;
+        this.pauseReason = null;
         this.settings = {
             allowSameContractAcrossStrategies: false,
             risk: { ...DEFAULT_HA_HOLD_RISK }
@@ -193,14 +258,17 @@ export class HaHoldRuleStore {
         normalized.id = String(normalized.id || 'ha-hold-default');
         normalized.enabled = Boolean(normalized.enabled);
         normalized.lots = Math.max(1, Math.floor(Number(normalized.lots) || 1));
-        normalized.maxEntriesPerDay = Math.max(0, Math.floor(Number(normalized.maxEntriesPerDay) || 0));
+        normalized.maxEntriesPerDay = isMissingNumber(rule.maxEntriesPerDay)
+            ? null
+            : Math.max(1, Math.floor(Number(rule.maxEntriesPerDay)));
         normalized.allowSameCandleReentry = rule.allowSameCandleReentry === true;
-        const rawDelay = rule.reentryDelaySec;
-        const delay = rawDelay === null || rawDelay === undefined || rawDelay === '' ? NaN : Number(rawDelay);
-        normalized.reentryDelaySec = Number.isFinite(delay) ? Math.min(3600, Math.max(0, Math.floor(delay))) : 0;
-        normalized.signalSource = normalized.signalSource === 'SPOT' ? 'SPOT' : 'CONTRACT';
-        // Chart type is fixed to 1-min Heikin-Ashi for HA Hold.
-        normalized.chartType = 'heikin';
+        normalized.reentryDelaySec = isMissingNumber(rule.reentryDelaySec)
+            ? null
+            : Math.min(3600, Math.max(0, Math.floor(Number(rule.reentryDelaySec))));
+
+        // Strictly contract's own original 1-min candle (never SPOT, never Heikin-Ashi).
+        normalized.signalSource = 'CONTRACT';
+        normalized.chartType = 'candle';
         normalized.timeframe = 'ONE_MINUTE';
         normalized.accountId = normalized.accountId ? String(normalized.accountId).trim() : null;
         normalized.symboltoken = String(normalized.symboltoken || '').trim();
@@ -214,24 +282,14 @@ export class HaHoldRuleStore {
             .filter((f) => FILTER_INDICATORS.includes(f.indicator) && !seenFilters.has(f.indicator) && seenFilters.add(f.indicator))
             .slice(0, FILTER_INDICATORS.length);
 
-        if (!HA_HOLD_ENTRY_MODES.includes(normalized.entryTrigger.mode)) {
-            normalized.entryTrigger.mode = DEFAULT_HA_HOLD_RULE.entryTrigger.mode;
-        }
+        normalized.entryTrigger.mode = normalizeEntryMode(normalized.entryTrigger.mode) || DEFAULT_HA_HOLD_RULE.entryTrigger.mode;
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
 
-        const hh = normalized.haHold;
-        hh.costBufferPts = Number.isFinite(Number(hh.costBufferPts)) && Number(hh.costBufferPts) >= 0
-            ? Number(hh.costBufferPts)
-            : DEFAULT_HA_HOLD_RULE.haHold.costBufferPts;
-        hh.armPts = Number.isFinite(Number(hh.armPts)) && Number(hh.armPts) > hh.costBufferPts
-            ? Number(hh.armPts)
-            : Math.max(DEFAULT_HA_HOLD_RULE.haHold.armPts, hh.costBufferPts + 1);
-        hh.postCostSLPts = Number.isFinite(Number(hh.postCostSLPts)) && Number(hh.postCostSLPts) >= 0
-            ? Number(hh.postCostSLPts)
-            : DEFAULT_HA_HOLD_RULE.haHold.postCostSLPts;
-        if (!HA_HOLD_EXIT_MODES.includes(hh.preArmExit)) hh.preArmExit = DEFAULT_HA_HOLD_RULE.haHold.preArmExit;
-        if (!HA_HOLD_EXIT_MODES.includes(hh.postCostExit)) hh.postCostExit = DEFAULT_HA_HOLD_RULE.haHold.postCostExit;
-        if (!HA_HOLD_DISPLAY_MODES.includes(hh.holdDisplayMode)) hh.holdDisplayMode = DEFAULT_HA_HOLD_RULE.haHold.holdDisplayMode;
+        const rawHh = rule.haHold || {};
+        normalized.haHold = {
+            stopBufferPts: isMissingNumber(rawHh.stopBufferPts) ? null : Math.max(0, Number(rawHh.stopBufferPts)),
+            targetPts: isMissingNumber(rawHh.targetPts) ? 0 : Math.max(0, Number(rawHh.targetPts))
+        };
 
         const sel = normalized.strikeSelection;
         sel.enabled = Boolean(sel.enabled);
@@ -258,6 +316,8 @@ export class HaHoldRuleStore {
             const rawRules = Array.isArray(parsed?.rules) ? parsed.rules : [];
             this.rules = rawRules.map((rule) => this.normalizeRule(rule));
             this.masterEnabled = typeof parsed?.masterEnabled === 'boolean' ? parsed.masterEnabled : true;
+            this.entriesPaused = parsed?.entriesPaused === true;
+            this.pauseReason = this.entriesPaused ? (parsed?.pauseReason || 'PAUSED') : null;
             const seededRisk = this.seedDefaultRisk();
             this.settings = {
                 allowSameContractAcrossStrategies: parsed?.settings?.allowSameContractAcrossStrategies === true,
@@ -267,6 +327,8 @@ export class HaHoldRuleStore {
             if (error?.code !== 'ENOENT') throw error;
             this.rules = [];
             this.masterEnabled = true;
+            this.entriesPaused = false;
+            this.pauseReason = null;
             this.settings = {
                 allowSameContractAcrossStrategies: false,
                 risk: this.seedDefaultRisk()
@@ -284,6 +346,8 @@ export class HaHoldRuleStore {
             namespace: this.namespace,
             updatedAt: new Date().toISOString(),
             masterEnabled: this.masterEnabled,
+            entriesPaused: this.entriesPaused,
+            pauseReason: this.pauseReason,
             settings: this.settings,
             rules: this.rules
         }, null, 2), { mode: 0o600 });
@@ -310,11 +374,18 @@ export class HaHoldRuleStore {
 
     async saveSettings(patch = {}) {
         await this.load();
+        if (patch.risk && typeof patch.risk === 'object') {
+            const errors = validateHaHoldRisk(patch.risk, this.settings.risk);
+            if (errors.length) {
+                const error = new Error(errors.join(' '));
+                error.statusCode = 400;
+                error.validation = errors;
+                throw error;
+            }
+            this.settings.risk = normalizeHaHoldRisk(patch.risk, this.settings.risk);
+        }
         if (patch.allowSameContractAcrossStrategies !== undefined) {
             this.settings.allowSameContractAcrossStrategies = Boolean(patch.allowSameContractAcrossStrategies);
-        }
-        if (patch.risk && typeof patch.risk === 'object') {
-            this.settings.risk = normalizeHaHoldRisk(patch.risk, this.settings.risk);
         }
         await this.enqueuePersist();
         return this.getSettings();
@@ -340,8 +411,20 @@ export class HaHoldRuleStore {
     async setMasterEnabled(enabled) {
         await this.load();
         this.masterEnabled = Boolean(enabled);
+        if (this.masterEnabled) {
+            this.entriesPaused = false;
+            this.pauseReason = null;
+        }
         await this.enqueuePersist();
         return this.masterEnabled;
+    }
+
+    async setEntriesPaused(paused, reason = null) {
+        await this.load();
+        this.entriesPaused = Boolean(paused);
+        this.pauseReason = this.entriesPaused ? (reason || 'MANUAL_EXIT_ALL') : null;
+        await this.enqueuePersist();
+        return this.entriesPaused;
     }
 
     async deleteRule(id) {

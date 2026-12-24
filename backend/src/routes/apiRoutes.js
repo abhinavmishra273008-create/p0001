@@ -809,6 +809,15 @@ export async function registerApiRoutes(app, deps) {
         const body = z.object({
             risk: z.record(z.any())
         }).parse(request.body || {});
+        const ctcEnabled = body.risk?.ctc_enabled === true;
+        const ctcTrigger = Number(body.risk?.ctc_trigger_points ?? 0);
+        const ctcLock = Number(body.risk?.ctc_lock_points ?? 0);
+        if ((ctcEnabled || ctcTrigger > 0 || ctcLock > 0) && ctcLock >= ctcTrigger) {
+            return reply.status(400).send({
+                ok: false,
+                error: `ctc_lock_points (${ctcLock}) must be strictly less than ctc_trigger_points (${ctcTrigger}).`
+            });
+        }
         const current = deps.indicatorSettingsStore.getSettings('default', 'default')?.settings || {};
         const saved = deps.indicatorSettingsStore.saveSettings({
             userId: 'default',
@@ -839,6 +848,9 @@ export async function registerApiRoutes(app, deps) {
         if (!deps.riskManagementService) {
             return reply.status(503).send({ ok: false, error: 'Risk management unavailable' });
         }
+        // Pause BOTH algos FIRST (persisted across restarts; blocks new entries while exits keep running), THEN close positions.
+        await deps.signalManager?.pauseEntries?.('MANUAL_EXIT_ALL');
+        await deps.haHoldManager?.pauseEntries?.('MANUAL_EXIT_ALL');
         await deps.riskManagementService.exitAll('MANUAL_RISK_EXIT');
         return deps.riskManagementService.getStatus();
     });
@@ -1066,13 +1078,22 @@ export async function registerApiRoutes(app, deps) {
         };
     });
 
-    app.delete('/api/algo/rules/:id', async (request) => {
+    app.delete('/api/algo/rules/:id', async (request, reply) => {
         const params = z.object({ id: z.string().min(1) }).parse(request.params);
         if (deps.signalManager?.deleteRule) {
-            return await deps.signalManager.deleteRule(params.id);
+            try {
+                return await deps.signalManager.deleteRule(params.id);
+            } catch (error) {
+                return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            }
         }
         await deps.algoRuleStore?.deleteRule(params.id);
         return deps.signalManager?.getStatus?.() || { ok: true };
+    });
+
+    app.post('/api/algo/resume', async (_request, reply) => {
+        if (!deps.signalManager) return reply.status(503).send({ ok: false, error: 'Signal manager unavailable' });
+        return await deps.signalManager.resumeEntries();
     });
 
     // ---- Algo 2: HA Hold Strategy Endpoints (independent namespace) ----
@@ -1086,6 +1107,11 @@ export async function registerApiRoutes(app, deps) {
         } catch (error) {
             return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
+    });
+
+    app.post('/api/ha-hold/resume', async (_request, reply) => {
+        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
+        return await deps.haHoldManager.resumeEntries();
     });
 
     app.post('/api/ha-hold/settings', async (request, reply) => {
@@ -1107,8 +1133,8 @@ export async function registerApiRoutes(app, deps) {
             enabled: z.boolean().optional(),
             accountId: z.string().nullable().optional(),
             lots: z.number().int().min(1).optional(),
-            maxEntriesPerDay: z.number().int().min(0).optional(),
-            reentryDelaySec: z.number().int().min(0).max(3600).optional(),
+            maxEntriesPerDay: z.number().int().min(1).nullable().optional(),
+            reentryDelaySec: z.number().int().min(0).max(3600).nullable().optional(),
             allowSameCandleReentry: z.boolean().optional(),
             filterBar: z.enum(['auto', 'forming', 'closed']).optional(),
             signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
@@ -1131,23 +1157,20 @@ export async function registerApiRoutes(app, deps) {
                 squareOffTime: z.string().optional()
             }).optional(),
             entryTrigger: z.object({
-                mode: z.enum(['HA_GREEN_TICK', 'HA_GREEN_CLOSE']).optional(),
+                mode: z.enum(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'HA_GREEN_TICK', 'HA_GREEN_CLOSE']).optional(),
                 tickBufferPoints: z.number().optional()
             }).optional(),
             haHold: z.object({
-                costBufferPts: z.number().min(0).optional(),
-                armPts: z.number().positive().optional(),
-                preArmExit: z.enum(['HA_RED_TICK', 'HA_RED_CLOSE']).optional(),
-                postCostExit: z.enum(['HA_RED_TICK', 'HA_RED_CLOSE']).optional(),
-                postCostSLPts: z.number().min(0).optional(),
-                holdDisplayMode: z.enum(['REAL_WITH_SHADING', 'PAINT_GREEN']).optional()
+                stopBufferPts: z.number().min(0).nullable().optional(),
+                targetPts: z.number().min(0).nullable().optional()
             }).optional(),
             entryFilters: z.array(z.object({ indicator: z.string(), enabled: z.boolean().optional() })).max(20).optional()
         }).parse(request.body);
         if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
         try {
             const saved = await deps.haHoldManager.saveRule(body);
-            return { ok: true, rule: saved };
+            const warnings = Array.isArray(saved?._warnings) ? saved._warnings : [];
+            return { ok: true, rule: saved, warnings };
         } catch (error) {
             return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -1156,7 +1179,11 @@ export async function registerApiRoutes(app, deps) {
     app.delete('/api/ha-hold/rules/:id', async (request, reply) => {
         const params = z.object({ id: z.string().min(1) }).parse(request.params);
         if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
-        return await deps.haHoldManager.deleteRule(params.id);
+        try {
+            return await deps.haHoldManager.deleteRule(params.id);
+        } catch (error) {
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
     });
 
     app.get('/api/paper/settings', async () => {
@@ -1322,7 +1349,12 @@ export async function registerApiRoutes(app, deps) {
         backtestRunning = true;
         try {
             const algo1Rule = await pickRule(body.algo1RuleId, deps.algoRuleStore, DEFAULT_ALGO_RULE);
-            const haHoldRule = await pickRule(body.haHoldRuleId, deps.haHoldRuleStore, DEFAULT_HA_HOLD_RULE);
+            const haHoldRule = await pickRule(body.haHoldRuleId, deps.haHoldRuleStore, {
+                ...DEFAULT_HA_HOLD_RULE,
+                maxEntriesPerDay: 20,
+                reentryDelaySec: 0,
+                haHold: { stopBufferPts: 2, targetPts: 10 }
+            });
             const instrumentFor = (symbol) => deps.instrumentService?.getBySymbol?.(symbol) || null;
             const filePath = path.join(body.type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR, name);
             let recording;

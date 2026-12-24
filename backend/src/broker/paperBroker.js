@@ -77,7 +77,7 @@ export class PaperBroker {
             this.executeFill(order, price);
         }
 
-        return { status: true, data: { orderid, pending: !isMarket }, message: 'Paper order accepted' };
+        return { status: true, data: { orderid, pending: !isMarket, fillPrice: isMarket ? price : null }, message: 'Paper order accepted' };
     }
 
     /** Run `callback(order, fillPrice)` once when a pending order fills. */

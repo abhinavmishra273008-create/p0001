@@ -1,9 +1,8 @@
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { env } from '../config.js';
 import { isDebugEnabled, logDebug, logInfo, logWarn } from '../logger.js';
-import { heikinAshiBars } from '../../../shared/indicators/chartTypes.js';
 import { candleDirection } from '../../../shared/indicators/candleColor.js';
 import { evaluateIndicatorState } from './indicatorEvaluator.js';
 import { marketableLimitPrice } from './signalManager.js';
@@ -12,31 +11,29 @@ import {
     resolveOptionContractByDelta,
     resolveOptionContractByStrike
 } from '../services/optionStrikeService.js';
-import { HA_HOLD_STRATEGY_ID } from './haHoldRuleStore.js';
-
-export const HA_HOLD_PHASES = {
-    PRE_ARM: 'PRE_ARM',
-    HOLD: 'HOLD',
-    NORMAL: 'NORMAL'
-};
+import {
+    HA_HOLD_STRATEGY_ID,
+    getHaHoldWarnings,
+    validateHaHoldRule
+} from './haHoldRuleStore.js';
 
 export const HA_HOLD_EXIT_REASONS = {
-    PREARM_RED: 'HA_PREARM_RED',
-    SL_HIT: 'SL_HIT',
-    HOLD_COST_RED: 'HA_HOLD_COST_RED',
-    RED_AFTER_COST: 'HA_HOLD_RED_AFTER_COST',
-    POSTCOST_SL: 'HA_POSTCOST_SL',
-    PROFIT_LOCK_EXIT: 'PROFIT_LOCK_EXIT',
+    INITIAL_STOP: 'INITIAL_STOP',
+    PROFIT_TARGET_HIT: 'PROFIT_TARGET_HIT',
+    CTC_COST_EXIT: 'CTC_COST_EXIT',
     SQUARE_OFF_TIME: 'SQUARE_OFF_TIME',
-    UNIVERSAL_PROFIT: 'HA_UNIVERSAL_PROFIT'
+    UNIVERSAL_PROFIT: 'HA_UNIVERSAL_PROFIT',
+    UNIVERSAL_EXIT: 'UNIVERSAL_EXIT',
+    MANUAL_RISK_EXIT: 'MANUAL_RISK_EXIT',
+    CLOSED_DURING_DOWNTIME: 'CLOSED_DURING_DOWNTIME'
 };
 
-// Flat legs after Algo 2's universal profit was reached: no new entry until the next day.
 export const PROFIT_TARGET_DONE = 'PROFIT_TARGET_DONE';
 const CAPITAL_RETRY_MS = 30_000;
+const EXIT_RETRY_MS = 1_000;
 
 const POSITION_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING']);
-const SCHEDULE_LOCKED_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING', 'RISK_LOCKED', 'DISABLED', 'MAX_TRADES_DONE', PROFIT_TARGET_DONE]);
+const SCHEDULE_LOCKED_STATES = new Set(['IN_POSITION', 'ENTERING', 'EXITING', 'RISK_LOCKED', 'DISABLED', 'PAUSED', 'MAX_TRADES_DONE', PROFIT_TARGET_DONE]);
 const LOCKABLE_STATES = new Set(['WAITING_FOR_START_TIME', 'SCANNING_GREEN_ENTRY', 'NO_NEW_ENTRIES']);
 const TICK_INTERVAL = 'ONE_MINUTE';
 
@@ -52,33 +49,32 @@ function istClockMs(ms = Date.now()) {
     return new Date(Number(ms) + 19_800_000).toISOString().slice(11, 23);
 }
 
-const round2 = (n) => Math.round(Number(n) * 100) / 100;
+function minuteBucketSec(ms = Date.now()) {
+    return Math.floor(Number(ms) / 60_000) * 60;
+}
 
-/** Realized P&L of a trade log: each BUY paired with the next SELL of the same leg. */
+const round2 = (n) => Math.round(Number(n) * 100) / 100;
+const makeTradeId = () => `A2-${crypto.randomUUID().slice(0, 12)}`;
+
+/** Realized P&L of a trade log: each BUY paired with the next SELL of the same tradeId or leg. */
 export function realizedPnlFromTradeLog(tradeLog) {
     const open = new Map();
     let pnl = 0;
     for (const row of Array.isArray(tradeLog) ? tradeLog : []) {
-        const key = String(row?.legKey || row?.ruleId || '');
-        if (row?.side === 'BUY') open.set(key, row);
-        else if (row?.side === 'SELL' && open.has(key)) {
+        const key = String(row?.tradeId || row?.legKey || row?.ruleId || '');
+        if (row?.side === 'BUY') {
+            open.set(key, row);
+        } else if (row?.side === 'SELL' && open.has(key)) {
             const buy = open.get(key);
             open.delete(key);
-            pnl += (Number(row.price) - Number(buy.price)) * Number(buy.quantity || row.quantity || 0);
+            const buyPx = Number(buy.fillPrice ?? buy.price);
+            const sellPx = Number(row.fillPrice ?? row.price);
+            if (Number.isFinite(buyPx) && Number.isFinite(sellPx)) {
+                pnl += (sellPx - buyPx) * Number(buy.quantity || row.quantity || 0);
+            }
         }
     }
     return round2(pnl);
-}
-
-/**
- * Purely visual display colour for logging/UI.
- * NEVER read by any entry, phase, or exit decision!
- */
-export function computeHaHoldDisplayColor(trueColor, phase, holdDisplayMode = 'REAL_WITH_SHADING') {
-    if (phase === HA_HOLD_PHASES.HOLD && holdDisplayMode === 'PAINT_GREEN') {
-        return 'green';
-    }
-    return trueColor || 'neutral';
 }
 
 export class HaHoldManager extends EventEmitter {
@@ -119,12 +115,13 @@ export class HaHoldManager extends EventEmitter {
         this.dayKey = istDayKey();
         this.ruleStates = new Map();
         this.inFlightRules = new Set();
-        this.activeEntries = new Map(); // legKey -> position with phase state
+        this.activeEntries = new Map(); // legKey -> open trade state
+        this.pendingExitRetries = new Map(); // legKey -> { reason, attempts, nextRetryAt, lastError }
         this.lastExitedCandleTime = new Map();
         this.lastExitAt = new Map();
         this.entriesToday = new Map();
         this.tradeLog = [];
-        this.holdRanges = []; // { ruleId, legKey, symbol, startTime, endTime }
+        this.alerts = [];
         this.resolvedLegContracts = new Map();
         this.subscribedLegContracts = new Set();
         this.spotInstrumentCache = new Map();
@@ -135,14 +132,32 @@ export class HaHoldManager extends EventEmitter {
         this.statusThrottleMs = 500;
         this.stateWriteQueue = Promise.resolve();
         this.lastSkipKey = new Map();
-        // Algo 2 universal profit (strategy-wide, per IST day)
         this.realizedPnlToday = 0;
-        this.universalHit = null; // { at, pnl, target, mode, value } once reached today
-        this.dayCapital = null; // { day, value } trading capital for a % target
+        this.universalHit = null;
+        this.dayCapital = null;
         this.capitalLoading = null;
         this.lastCapitalAttempt = 0;
         this.capitalWarned = false;
         this.enforcingUniversal = false;
+    }
+
+    // ---------------------------------------------------------------- alerts
+
+    emitAlert(code, message, meta = {}) {
+        const alert = {
+            at: Date.now(),
+            istTime: istClockMs(Date.now()),
+            strategyId: this.strategyId,
+            code,
+            message,
+            ...meta
+        };
+        this.alerts.unshift(alert);
+        if (this.alerts.length > 100) this.alerts.length = 100;
+        logWarn(`ALGO2 ALERT [${code}]: ${message}`, meta);
+        this.riskService?.record?.(code, message, { strategyId: this.strategyId, ...meta });
+        this.emit('haHold:alert', alert);
+        return alert;
     }
 
     // ---------------------------------------------------------------- lifecycle & persistence
@@ -165,10 +180,11 @@ export class HaHoldManager extends EventEmitter {
                 }
                 this.syncAggregateRuleState(rule);
             }
-            if (this.isRuleActive(rule)) void this.prepareRuleData(rule);
+            if (this.isRuleActive(rule) && !this.isEntriesPaused()) void this.prepareRuleData(rule);
         }
         if (this.riskService?.on) {
             this.riskService.on('risk:force_exit', (event) => void this.handleRiskForceExit(event));
+            this.riskService.on('risk:position_closed', (event) => void this.handleRiskPositionClosed(event));
             this.riskService.on('risk:locked', (event) => this.handleRiskLocked(event));
             this.riskService.on('risk:unlocked', () => this.handleRiskUnlocked());
             this.riskService.on('risk:fill_confirmed', (event) => this.handleFillConfirmed(event));
@@ -176,59 +192,112 @@ export class HaHoldManager extends EventEmitter {
         this.emitStatus();
     }
 
+    /**
+     * On restart, restore ONLY persisted trades that match an actual open position
+     * in `riskService.positions` (which reflects restored / broker-synced positions).
+     * Any stale persisted trade whose position is no longer open is reconciled with a
+     * SELL row (fillPrice = 'UNKNOWN') + alert, never resurrected as a phantom trade.
+     */
     async loadPersistedState() {
         if (!this.stateFile) return;
         try {
             const parsed = JSON.parse(await readFile(this.stateFile, 'utf8'));
             if (parsed?.dayKey !== this.dayKey) return;
             if (Array.isArray(parsed.tradeLog)) this.tradeLog = parsed.tradeLog.slice(-500);
-            if (Array.isArray(parsed.holdRanges)) this.holdRanges = parsed.holdRanges.slice(-200);
             if (parsed.entriesToday && typeof parsed.entriesToday === 'object') {
                 this.entriesToday = new Map(Object.entries(parsed.entriesToday).map(([k, v]) => [k, Number(v) || 0]));
+            }
+            if (parsed.lastExitedCandleTime && typeof parsed.lastExitedCandleTime === 'object') {
+                this.lastExitedCandleTime = new Map(Object.entries(parsed.lastExitedCandleTime).map(([k, v]) => [k, Number(v)]));
+            }
+            if (parsed.lastExitAt && typeof parsed.lastExitAt === 'object') {
+                this.lastExitAt = new Map(Object.entries(parsed.lastExitAt).map(([k, v]) => [k, Number(v)]));
             }
             this.realizedPnlToday = Number.isFinite(Number(parsed.realizedPnlToday))
                 ? Number(parsed.realizedPnlToday)
                 : realizedPnlFromTradeLog(this.tradeLog);
             this.universalHit = parsed.universalHit && typeof parsed.universalHit === 'object' ? parsed.universalHit : null;
+
+            let reconciledStale = false;
             if (parsed.activeEntries && typeof parsed.activeEntries === 'object') {
                 for (const [legKey, entry] of Object.entries(parsed.activeEntries)) {
                     if (!entry?.symbol) continue;
-                    this.activeEntries.set(legKey, { ...entry });
-                    // Re-register with riskService if not already present so global exits cover restored positions
-                    if (this.riskService && !this.riskService.positions?.has(String(entry.symbol).toUpperCase())) {
-                        this.riskService.registerEntry?.({
-                            symbol: entry.symbol,
-                            side: entry.side || 'BUY',
-                            quantity: entry.quantity,
-                            entryPrice: entry.costPrice || entry.entryPrice,
-                            exchange: entry.exchange || 'NFO',
-                            token: entry.token || '',
-                            productType: 'INTRADAY',
-                            accountId: entry.accountId || 'PRIMARY',
-                            strategyId: this.strategyId,
-                            ruleId: entry.ruleId || legKey.split(':')[0],
-                            legId: legKey,
-                            manageOwnStops: true
+                    const symUpper = String(entry.symbol).toUpperCase();
+                    const openPos = this.riskService?.positions?.get(symUpper) || null;
+                    const hasOpenPosition = this.riskService
+                        ? Boolean(openPos && Number(openPos.quantity || 0) > 0 && this.riskService.getStrategyQuantity(symUpper, this.strategyId) > 0)
+                        : true;
+
+                    if (hasOpenPosition) {
+                        const initialPoint = Number(entry.initialPoint ?? entry.costPrice ?? entry.entryPrice ?? openPos?.entryPrice ?? 0);
+                        this.activeEntries.set(legKey, {
+                            ...entry,
+                            tradeId: entry.tradeId || makeTradeId(),
+                            initialPoint,
+                            costPrice: initialPoint,
+                            entryPrice: initialPoint,
+                            stopBufferPts: Math.max(0, Number(entry.stopBufferPts ?? 0)),
+                            targetPts: Math.max(0, Number(entry.targetPts ?? 0)),
+                            ctcArmed: Boolean(entry.ctcArmed),
+                            fillConfirmed: entry.fillConfirmed !== false
                         });
+                    } else {
+                        reconciledStale = true;
+                        const nowMs = Date.now();
+                        this.appendUnknownSell(entry, legKey, HA_HOLD_EXIT_REASONS.CLOSED_DURING_DOWNTIME, nowMs);
+                        this.emitAlert(
+                            'RESTART_STALE_TRADE_RECONCILED',
+                            `Algo 2 persisted trade ${entry.tradeId || legKey} (${symUpper}) had no matching open position on restart; logged SELL with UNKNOWN fill price.`,
+                            { legKey, symbol: symUpper, tradeId: entry.tradeId || null }
+                        );
                     }
                 }
             }
+            if (reconciledStale) void this.persistState();
         } catch {
             // No saved state for today yet
         }
     }
 
+    appendUnknownSell(entry, legKey, exitReason, nowMs = Date.now()) {
+        const candleTime = minuteBucketSec(nowMs);
+        this.tradeLog.push({
+            tradeId: entry.tradeId || makeTradeId(),
+            strategyId: this.strategyId,
+            ruleId: entry.ruleId || legKey.split(':')[0],
+            legKey,
+            symbol: String(entry.symbol || '').toUpperCase(),
+            side: entry.side === 'SELL' ? 'BUY' : 'SELL',
+            quantity: Number(entry.quantity || 0),
+            triggerPrice: null,
+            triggerAt: nowMs,
+            orderSentAt: null,
+            fillAt: nowMs,
+            fillPrice: 'UNKNOWN',
+            slippage: null,
+            price: null,
+            reason: exitReason,
+            exitReason,
+            candleTime,
+            time: nowMs
+        });
+        if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
+        this.lastExitedCandleTime.set(legKey, candleTime);
+        this.lastExitAt.set(legKey, nowMs);
+    }
+
     persistState() {
         if (!this.stateFile) return Promise.resolve();
         const payload = {
-            version: 1,
+            version: 2,
             strategyId: this.strategyId,
             dayKey: this.dayKey,
             updatedAt: new Date().toISOString(),
             activeEntries: Object.fromEntries(this.activeEntries.entries()),
             entriesToday: Object.fromEntries(this.entriesToday.entries()),
+            lastExitedCandleTime: Object.fromEntries(this.lastExitedCandleTime.entries()),
+            lastExitAt: Object.fromEntries(this.lastExitAt.entries()),
             tradeLog: this.tradeLog.slice(-500),
-            holdRanges: this.holdRanges.slice(-200),
             realizedPnlToday: this.realizedPnlToday,
             universalHit: this.universalHit
         };
@@ -246,6 +315,47 @@ export class HaHoldManager extends EventEmitter {
         this.stopAll = Boolean(value);
         this.emitStatus();
         return this.stopAll;
+    }
+
+    isEntriesPaused() {
+        return Boolean(this.ruleStore?.entriesPaused);
+    }
+
+    /**
+     * Pause new entries ONLY (exits and exit retries keep running!).
+     * Persisted to disk so the pause survives a server restart.
+     */
+    async pauseEntries(reason = 'MANUAL_EXIT_ALL') {
+        if (this.ruleStore?.setEntriesPaused) {
+            await this.ruleStore.setEntriesPaused(true, reason);
+        }
+        for (const rule of this.ruleStore?.rules || []) {
+            for (const key of this.getLegKeys(rule)) {
+                if (!this.activeEntries.has(key) && !POSITION_STATES.has(this.ruleStates.get(key))) {
+                    this.ruleStates.set(key, 'PAUSED');
+                }
+            }
+            this.syncAggregateRuleState(rule);
+        }
+        this.emitStatus({ type: 'PAUSED', reason });
+        return this.getStatus();
+    }
+
+    async resumeEntries() {
+        if (this.ruleStore?.setEntriesPaused) {
+            await this.ruleStore.setEntriesPaused(false, null);
+        }
+        for (const rule of this.ruleStore?.rules || []) {
+            for (const key of this.getLegKeys(rule)) {
+                if (!this.activeEntries.has(key) && !POSITION_STATES.has(this.ruleStates.get(key))) {
+                    this.ruleStates.set(key, this.initialLegState(rule, key));
+                }
+            }
+            this.syncAggregateRuleState(rule);
+            if (this.isRuleActive(rule)) void this.prepareRuleData(rule);
+        }
+        this.emitStatus({ type: 'RESUMED' });
+        return this.getStatus();
     }
 
     isMasterEnabled() {
@@ -322,6 +432,7 @@ export class HaHoldManager extends EventEmitter {
 
     initialLegState(rule, legKey = rule?.id) {
         if (!this.isRuleActive(rule)) return 'DISABLED';
+        if (this.isEntriesPaused()) return 'PAUSED';
         if (this.universalHit) return PROFIT_TARGET_DONE;
         if (this.riskService?.canTrade?.() === false) return 'RISK_LOCKED';
         if (this.maxEntriesReached(rule, legKey)) return 'MAX_TRADES_DONE';
@@ -331,6 +442,7 @@ export class HaHoldManager extends EventEmitter {
     postExitState(rule, legKey, reason = '') {
         const why = String(reason || '');
         if (why === 'SQUARE_OFF_TIME') return 'SQUARED_OFF';
+        if (this.isEntriesPaused()) return 'PAUSED';
         if (why.includes('RISK') || why === 'UNIVERSAL_EXIT' || this.riskService?.canTrade?.() === false) return 'RISK_LOCKED';
         if (!this.isRuleActive(rule)) return 'DISABLED';
         if (this.universalHit) return PROFIT_TARGET_DONE;
@@ -340,13 +452,14 @@ export class HaHoldManager extends EventEmitter {
 
     syncAggregateRuleState(rule) {
         if (!this.isDualLegRule(rule)) return;
-        const fallback = this.isRuleActive(rule) ? 'WAITING_FOR_START_TIME' : 'DISABLED';
+        const fallback = this.isRuleActive(rule) ? (this.isEntriesPaused() ? 'PAUSED' : 'WAITING_FOR_START_TIME') : 'DISABLED';
         const ceState = this.ruleStates.get(`${rule.id}:CE`) || fallback;
         const peState = this.ruleStates.get(`${rule.id}:PE`) || fallback;
         const states = [ceState, peState];
         let agg = fallback;
         if (states.includes('IN_POSITION')) agg = 'IN_POSITION';
         else if (states.includes('ENTERING') || states.includes('EXITING')) agg = 'ENTERING';
+        else if (states.includes('PAUSED')) agg = 'PAUSED';
         else if (states.includes('RISK_LOCKED')) agg = 'RISK_LOCKED';
         else if (states.includes('SCANNING_GREEN_ENTRY')) agg = 'SCANNING_GREEN_ENTRY';
         else if (states.includes('SQUARED_OFF')) agg = 'SQUARED_OFF';
@@ -365,7 +478,6 @@ export class HaHoldManager extends EventEmitter {
         this.lastExitAt.clear();
         this.entriesToday.clear();
         this.tradeLog = [];
-        this.holdRanges = [];
         this.realizedPnlToday = 0;
         this.universalHit = null;
         this.dayCapital = null;
@@ -384,7 +496,7 @@ export class HaHoldManager extends EventEmitter {
         void this.persistState();
     }
 
-    // ---------------------------------------------------------------- instrument & strike helpers (shared services)
+    // ---------------------------------------------------------------- instrument & strike helpers
 
     resolveInstrument({ tradingsymbol = '', symboltoken = '', exchange = 'NSE' } = {}) {
         if (!this.instrumentService) return null;
@@ -457,7 +569,9 @@ export class HaHoldManager extends EventEmitter {
         if (!(spotPrice > 0) && this.optionChainService?.getOptionChain && sel.mode !== 'EXACT_STRIKE') {
             try {
                 const chain = await this.optionChainService.getOptionChain(underlying, expiry, 12);
-                if (Number(chain?.spotPrice) > 0) spotPrice = Number(chain.spotPrice);
+                if (Number(chain?.spotPrice) > 0 && chain?.spotSource !== 'estimated') {
+                    spotPrice = Number(chain.spotPrice);
+                }
             } catch {
                 // fallback
             }
@@ -530,9 +644,6 @@ export class HaHoldManager extends EventEmitter {
     }
 
     getSignalSourceInstrument(rule) {
-        if (rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT') {
-            return this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
-        }
         return this.resolveInstrument(rule);
     }
 
@@ -554,7 +665,6 @@ export class HaHoldManager extends EventEmitter {
         for (const entry of this.activeEntries.values()) push(entry);
         for (const rule of this.ruleStore?.rules || []) {
             if (!this.isRuleActive(rule)) continue;
-            push(this.getSignalSourceInstrument(rule));
             if (rule.strikeSelection?.enabled) {
                 push(this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying));
                 const mem = this.resolvedLegContracts.get(rule.id) || rule.resolvedContracts || {};
@@ -569,8 +679,6 @@ export class HaHoldManager extends EventEmitter {
 
     async prepareRuleData(rule) {
         const instruments = [];
-        const signalInst = this.getSignalSourceInstrument(rule);
-        if (signalInst) instruments.push(signalInst);
         if (rule?.strikeSelection?.enabled) {
             const spotInst = this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
             if (spotInst) instruments.push(spotInst);
@@ -585,7 +693,7 @@ export class HaHoldManager extends EventEmitter {
             if (res?.ok && res.contract) instruments.push(res.contract);
         } else {
             const tradeInst = this.resolveInstrument(rule);
-            if (tradeInst && tradeInst.symbol !== signalInst?.symbol) instruments.push(tradeInst);
+            if (tradeInst) instruments.push(tradeInst);
         }
 
         const seen = new Set();
@@ -618,7 +726,7 @@ export class HaHoldManager extends EventEmitter {
         }
     }
 
-    // ---------------------------------------------------------------- Heikin-Ashi true computation (NEVER display color!)
+    // ---------------------------------------------------------------- original candle helpers (NEVER Heikin-Ashi!)
 
     buildSeries(symbol, candle = null) {
         const history = this.candleAggregator?.getHistory?.(symbol, TICK_INTERVAL) || [];
@@ -630,54 +738,27 @@ export class HaHoldManager extends EventEmitter {
         return Array.from(map.values()).sort((a, b) => a.time - b.time);
     }
 
-    /**
-     * Computes the TRUE Heikin-Ashi series and bar color using the exact shared
-     * `heikinAshiBars` and `candleDirection` functions used by the chart.
-     */
-    computeTrueHa(symbol, candle = null, buffer = 0) {
-        const rawSeries = this.buildSeries(symbol, candle);
-        if (!rawSeries.length) return { haSeries: [], bar: null, color: null };
-        const haSeries = heikinAshiBars(rawSeries);
-        const bar = haSeries[haSeries.length - 1] || null;
-        const color = bar ? (candleDirection(bar, { chartType: 'heikin', buffer }) || 'neutral') : null;
-        return { haSeries, bar, color };
+    /** Evaluates strictly the original traded 1-minute OHLC candle (never Heikin-Ashi). */
+    originalCandleColor(candle, buffer = 0) {
+        if (!candle) return 'neutral';
+        return candleDirection(candle, { chartType: 'candle', buffer }) || 'neutral';
     }
 
-    /** Direction a leg reads signal candles: PE on SPOT source is mirrored (bearish index = bullish PE). */
-    isMirroredPe(rule, optionType) {
-        return Boolean(
-            rule?.strikeSelection?.enabled
-            && rule?.signalSource === 'SPOT'
-            && String(optionType || '').toUpperCase() === 'PE'
-        );
-    }
-
-    /** True if the HA bar is an entry-direction candle (green normally, red on index for mirrored PE). */
-    isHaEntryColor(trueColor, mirroredPe) {
-        return mirroredPe ? trueColor === 'red' : trueColor === 'green';
-    }
-
-    /** True if the HA bar is an exit-direction candle (red normally, green on index for mirrored PE). */
-    isHaExitColor(trueColor, mirroredPe) {
-        return mirroredPe ? trueColor === 'green' : trueColor === 'red';
-    }
-
-    checkOptionalEntryFilters(rule, signalSymbol, candle, mirroredPe, tickMode) {
+    checkOptionalEntryFilters(rule, symbol, candle, tickMode) {
         const filters = (rule?.entryFilters || []).filter((f) => f?.enabled !== false);
         if (filters.length === 0) return { ok: true, values: null };
-        const { haSeries } = this.computeTrueHa(signalSymbol, candle, 0);
-        const series = rule.filterBar === 'closed' && tickMode && haSeries.length > 1
-            ? haSeries.slice(0, -1)
-            : haSeries;
+        const rawSeries = this.buildSeries(symbol, candle);
+        const series = rule.filterBar === 'closed' && tickMode && rawSeries.length > 1
+            ? rawSeries.slice(0, -1)
+            : rawSeries;
         const indicatorSettings = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
-        const want = mirroredPe ? 'BEARISH' : 'BULLISH';
         const values = {};
         for (const f of filters) {
             const res = evaluateIndicatorState({
                 indicator: f.indicator,
                 candles: series,
                 indicatorSettings,
-                direction: want
+                direction: 'BULLISH'
             });
             values[f.indicator] = res?.state || 'NEUTRAL';
             if (!res?.ok) return { ok: false, values };
@@ -685,7 +766,7 @@ export class HaHoldManager extends EventEmitter {
         return { ok: true, values };
     }
 
-    // ---------------------------------------------------------------- structured logging (Requirement 6)
+    // ---------------------------------------------------------------- structured logging
 
     logEvaluation({
         level = 'debug',
@@ -695,32 +776,29 @@ export class HaHoldManager extends EventEmitter {
         rule = null,
         legKey = null,
         symbol = '',
-        haBar = null,
-        trueColor = null,
+        candle = null,
+        candleColor = null,
         decision = 'HOLD',
         reason = ''
     }) {
         if (level === 'debug' && !isDebugEnabled()) return null;
-        const phase = entry?.phase || 'FLAT';
-        const holdDisplayMode = rule?.haHold?.holdDisplayMode || entry?.holdDisplayMode || 'REAL_WITH_SHADING';
-        const displayColor = computeHaHoldDisplayColor(trueColor, phase, holdDisplayMode);
         const record = {
             istTime: istClockMs(nowMs),
             ts: nowMs,
             ltp: Number(ltp || 0),
-            phase,
-            costPrice: entry?.costPrice ?? null,
-            costLevel: entry?.costLevel ?? null,
-            armLevel: entry?.armLevel ?? null,
-            ha: haBar ? {
-                time: haBar.time,
-                open: Number(haBar.open.toFixed(4)),
-                high: Number(haBar.high.toFixed(4)),
-                low: Number(haBar.low.toFixed(4)),
-                close: Number(haBar.close.toFixed(4)),
-                color: trueColor || 'neutral'
+            tradeId: entry?.tradeId || null,
+            initialPoint: entry?.initialPoint ?? null,
+            stopPrice: entry ? round2(entry.initialPoint - Number(entry.stopBufferPts || 0)) : null,
+            targetPrice: entry && Number(entry.targetPts) > 0 ? round2(entry.initialPoint + Number(entry.targetPts)) : null,
+            ctcArmed: Boolean(entry?.ctcArmed),
+            candle: candle ? {
+                time: candle.time,
+                open: Number(candle.open),
+                high: Number(candle.high),
+                low: Number(candle.low),
+                close: Number(candle.close),
+                color: candleColor || 'neutral'
             } : null,
-            displayColor,
             decision,
             reason,
             strategyId: this.strategyId,
@@ -729,10 +807,10 @@ export class HaHoldManager extends EventEmitter {
             symbol
         };
         if (level === 'info') {
-            logInfo(`HA_HOLD ${decision} ${legKey || ''} ${symbol} [${phase}] ltp=${record.ltp} reason=${reason}`, record);
+            logInfo(`ALGO2 ${decision} ${legKey || ''} ${symbol} ltp=${record.ltp} reason=${reason}`, record);
             this.emit('haHold:decision', record);
         } else {
-            logDebug(`HA_HOLD TICK ${legKey || ''} ${symbol} [${phase}] ltp=${record.ltp}`, record);
+            logDebug(`ALGO2 TICK ${legKey || ''} ${symbol} ltp=${record.ltp}`, record);
         }
         return record;
     }
@@ -746,11 +824,21 @@ export class HaHoldManager extends EventEmitter {
             const configured = (await this.ruleStore.list())
                 .filter((r) => r.tradingsymbol || r.symboltoken || r.strikeSelection?.enabled);
             if (configured.length === 0) {
-                throw new Error('Configure and save at least one HA Hold rule before turning automation ON.');
+                throw new Error('Configure and save at least one Algo 2 rule before turning automation ON.');
             }
-            if (!configured.some((r) => r.enabled)) {
+            const activeSet = configured.filter((r) => r.enabled);
+            const toCheck = activeSet.length > 0 ? activeSet : configured;
+            for (const rule of toCheck) {
+                const errors = validateHaHoldRule(rule, { requireStartFields: true });
+                if (errors.length) {
+                    const err = new Error(errors.join(' '));
+                    err.statusCode = 400;
+                    throw err;
+                }
+            }
+            if (activeSet.length === 0) {
                 for (const rule of configured) {
-                    await this.ruleStore.saveRule({ ...rule, enabled: true }, { liveTradingEnabled: env.ENABLE_TRADING });
+                    await this.ruleStore.saveRule({ ...rule, enabled: true }, { requireStartFields: true });
                 }
             }
         }
@@ -762,7 +850,7 @@ export class HaHoldManager extends EventEmitter {
                 }
             }
             this.syncAggregateRuleState(rule);
-            if (this.isRuleActive(rule)) void this.prepareRuleData(rule);
+            if (this.isRuleActive(rule) && !this.isEntriesPaused()) void this.prepareRuleData(rule);
         }
         this.emitStatus();
         return this.getStatus();
@@ -772,8 +860,6 @@ export class HaHoldManager extends EventEmitter {
         if (!this.ruleStore) throw new Error('HA Hold rule store unavailable');
         const before = JSON.stringify(this.universalProfitSettings());
         await this.ruleStore.saveSettings(patch);
-        // A changed universal profit (raised, switched to %, or off) lets Algo 2 trade again
-        // today; it is checked again against the new target on the next tick.
         if (this.universalHit && JSON.stringify(this.universalProfitSettings()) !== before) {
             this.universalHit = null;
             for (const rule of this.ruleStore.rules || []) {
@@ -800,7 +886,6 @@ export class HaHoldManager extends EventEmitter {
         };
     }
 
-    /** Today's target in rupees, or null when it is off (or a % target's capital is not known yet). */
     universalProfitTarget() {
         const { mode, value } = this.universalProfitSettings();
         if (!(value > 0)) return null;
@@ -809,7 +894,6 @@ export class HaHoldManager extends EventEmitter {
         return capital > 0 ? round2((capital * value) / 100) : null;
     }
 
-    /** Trading capital for a % target (read once a day; a failed read is retried every 30 s). */
     async refreshDayCapital(nowMs = Date.now()) {
         if (this.dayCapital?.day === this.dayKey && this.dayCapital.value > 0) return this.dayCapital.value;
         if (this.capitalLoading) return this.capitalLoading;
@@ -826,7 +910,7 @@ export class HaHoldManager extends EventEmitter {
                 this.dayCapital = { day: this.dayKey, value };
             } else if (!this.capitalWarned) {
                 this.capitalWarned = true;
-                logWarn('HA_HOLD universal profit %: trading capital is not known yet, so the % target is not checked until it is');
+                logWarn('ALGO2 universal profit %: trading capital is not known yet, so the % target is not checked until it is');
             }
             return value;
         })().finally(() => {
@@ -835,7 +919,6 @@ export class HaHoldManager extends EventEmitter {
         return this.capitalLoading;
     }
 
-    /** Today's Algo 2 P&L: closed trades plus open positions at their latest price. */
     dayPnl(priceFor = {}) {
         let pnl = this.realizedPnlToday;
         for (const entry of this.activeEntries.values()) {
@@ -843,12 +926,11 @@ export class HaHoldManager extends EventEmitter {
             const ltp = Number(priceFor[sym]) || this.latestLtp(entry.symbol) || 0;
             if (!(ltp > 0)) continue;
             const dir = entry.side === 'SELL' ? -1 : 1;
-            pnl += dir * (ltp - Number(entry.costPrice || 0)) * Number(entry.quantity || 0);
+            pnl += dir * (ltp - Number(entry.initialPoint ?? entry.costPrice ?? 0)) * Number(entry.quantity || 0);
         }
         return round2(pnl);
     }
 
-    /** True once today's Algo 2 P&L has reached the universal profit (remembered for the day). */
     checkUniversalReached(nowMs = Date.now(), priceFor = {}) {
         if (this.universalHit) return true;
         const target = this.universalProfitTarget();
@@ -867,10 +949,6 @@ export class HaHoldManager extends EventEmitter {
         return true;
     }
 
-    /**
-     * Once the universal profit is reached: close every open Algo 2 position (retried on later
-     * ticks if an exit fails) and stop new Algo 2 entries for the rest of the day.
-     */
     async enforceUniversalProfit(nowMs = Date.now(), priceFor = {}) {
         if (!this.checkUniversalReached(nowMs, priceFor)) return false;
         if (this.enforcingUniversal) return true;
@@ -882,7 +960,7 @@ export class HaHoldManager extends EventEmitter {
                 const rule = rules.find((r) => r.id === entry.ruleId) || null;
                 const sym = String(entry.symbol || '').toUpperCase();
                 await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.UNIVERSAL_PROFIT, {
-                    ltp: Number(priceFor[sym]) || this.latestLtp(entry.symbol) || entry.costPrice,
+                    ltp: Number(priceFor[sym]) || this.latestLtp(entry.symbol) || entry.initialPoint,
                     nowMs
                 });
             }
@@ -891,7 +969,7 @@ export class HaHoldManager extends EventEmitter {
                 for (const key of this.getLegKeys(rule)) {
                     const state = this.ruleStates.get(key);
                     if (this.activeEntries.has(key) || POSITION_STATES.has(state)) continue;
-                    if (state === PROFIT_TARGET_DONE || state === 'DISABLED' || state === 'SQUARED_OFF') continue;
+                    if (state === PROFIT_TARGET_DONE || state === 'DISABLED' || state === 'SQUARED_OFF' || state === 'PAUSED') continue;
                     this.ruleStates.set(key, PROFIT_TARGET_DONE);
                     changed = true;
                 }
@@ -906,7 +984,7 @@ export class HaHoldManager extends EventEmitter {
 
     async saveRule(rule) {
         if (!this.ruleStore) throw new Error('HA Hold rule store unavailable');
-        let enriched = { ...rule, chartType: 'heikin', timeframe: TICK_INTERVAL };
+        let enriched = { ...rule, signalSource: 'CONTRACT', chartType: 'candle', timeframe: TICK_INTERVAL };
         if (this.isDualLegRule(enriched)) {
             const pair = await this.resolveBothStrikesForRule(enriched, true);
             const primaryLeg = pair.CE || pair.PE;
@@ -948,9 +1026,10 @@ export class HaHoldManager extends EventEmitter {
             }
         }
         if (enriched.enabled && !enriched.tradingsymbol && !enriched.symboltoken && !enriched.strikeSelection?.enabled) {
-            throw new Error('Trading symbol or option strike selection is required to enable an HA Hold rule');
+            throw new Error('Trading symbol or option strike selection is required to enable an Algo 2 rule');
         }
-        const saved = await this.ruleStore.saveRule(enriched, { liveTradingEnabled: env.ENABLE_TRADING });
+        const saved = await this.ruleStore.saveRule(enriched, { requireStartFields: Boolean(enriched.enabled) });
+        const warnings = getHaHoldWarnings(saved);
         if (saved.strikeSelection?.enabled && saved.resolvedContracts) {
             this.resolvedLegContracts.set(saved.id, { ...saved.resolvedContracts, at: Date.now() });
         } else {
@@ -962,16 +1041,26 @@ export class HaHoldManager extends EventEmitter {
             }
         }
         this.syncAggregateRuleState(saved);
-        if (this.isRuleActive(saved)) void this.prepareRuleData(saved);
+        if (this.isRuleActive(saved) && !this.isEntriesPaused()) void this.prepareRuleData(saved);
         this.emitStatus();
+        saved._warnings = warnings;
         return saved;
     }
 
+    /** Block rule deletion while any leg of this rule holds an open or in-flight position. */
     async deleteRule(id) {
+        const legKeys = [id, `${id}:CE`, `${id}:PE`];
+        const openLeg = legKeys.find((k) => this.activeEntries.has(k) || this.inFlightRules.has(k));
+        if (openLeg) {
+            const entry = this.activeEntries.get(openLeg);
+            const err = new Error(`Cannot delete Algo 2 rule "${id}" while position ${entry?.symbol || openLeg} is open. Exit the position first.`);
+            err.statusCode = 409;
+            throw err;
+        }
         if (this.ruleStore) await this.ruleStore.deleteRule(id);
-        for (const key of [id, `${id}:CE`, `${id}:PE`]) {
+        for (const key of legKeys) {
             this.ruleStates.delete(key);
-            this.activeEntries.delete(key);
+            this.pendingExitRetries.delete(key);
             this.lastExitedCandleTime.delete(key);
             this.lastExitAt.delete(key);
             this.entriesToday.delete(key);
@@ -989,33 +1078,45 @@ export class HaHoldManager extends EventEmitter {
         if (!event || (event.strategyId && event.strategyId !== this.strategyId)) return;
         const symbol = String(event.symbol || '').toUpperCase();
         const avgPrice = Number(event.avgPrice || 0);
+        const fillAt = Number(event.fillAt || Date.now());
         if (!symbol || !(avgPrice > 0)) return;
 
         let updated = false;
         for (const [legKey, entry] of this.activeEntries.entries()) {
             if (String(entry.symbol || '').toUpperCase() !== symbol) continue;
             if (event.orderId && entry.orderId && String(entry.orderId) !== String(event.orderId)) continue;
+            entry.initialPoint = avgPrice;
             entry.costPrice = avgPrice;
             entry.entryPrice = avgPrice;
-            entry.costLevel = Number((avgPrice + Number(entry.costBufferPts ?? 1.0)).toFixed(4));
-            entry.armLevel = Number((avgPrice + Number(entry.armPts ?? 5.0)).toFixed(4));
+            entry.fillPrice = avgPrice;
+            entry.fillAt = fillAt;
             entry.fillConfirmed = true;
-            // The trade log (chart buy marker / HA Hold chart buy level) shows the filled price too.
+            const slippage = Number.isFinite(Number(entry.triggerPrice))
+                ? round2(avgPrice - Number(entry.triggerPrice))
+                : 0;
+            entry.slippage = slippage;
+
             for (let i = this.tradeLog.length - 1; i >= 0; i -= 1) {
                 const row = this.tradeLog[i];
-                if (row.legKey !== legKey || String(row.symbol || '').toUpperCase() !== symbol) continue;
-                if (row.side === 'BUY') row.price = avgPrice;
+                if (entry.tradeId ? row.tradeId !== entry.tradeId : (row.legKey !== legKey || String(row.symbol || '').toUpperCase() !== symbol)) continue;
+                if (row.side === 'BUY') {
+                    row.price = avgPrice;
+                    row.fillPrice = avgPrice;
+                    row.fillAt = fillAt;
+                    row.slippage = slippage;
+                }
                 break;
             }
             updated = true;
             this.logEvaluation({
                 level: 'info',
+                nowMs: fillAt,
                 ltp: this.latestLtp(entry.symbol) || avgPrice,
                 entry,
                 legKey,
                 symbol: entry.symbol,
                 decision: 'FILL_CONFIRMED',
-                reason: `COST_PRICE_${avgPrice}`
+                reason: `INITIAL_POINT_${avgPrice}`
             });
         }
         if (updated) {
@@ -1047,10 +1148,10 @@ export class HaHoldManager extends EventEmitter {
     }
 
     async handleRiskForceExit(event) {
-        // Ignore partial force exits belonging solely to another strategy (e.g. algo1 SL while sharing contract)
         if (event?.strategyId && event.strategyId !== this.strategyId) return;
         const symbol = String(event?.symbol || '').trim().toUpperCase();
         if (!symbol) return;
+        const nowMs = Number(event?.closedAt || Date.now());
         const rules = this.ruleStore ? await this.ruleStore.list() : [];
         for (const rule of rules) {
             let touched = false;
@@ -1058,11 +1159,50 @@ export class HaHoldManager extends EventEmitter {
                 const active = this.activeEntries.get(legKey);
                 if (!active || String(active.symbol || '').toUpperCase() !== symbol) continue;
                 touched = true;
-                this.closeLegState(rule, legKey, event?.reason || 'RISK_FORCE_EXIT', Number(event?.exitPrice) || this.latestLtp(symbol) || active.costPrice, null, Date.now());
+                const fillPx = Number(event?.exitPrice) > 0 ? Number(event.exitPrice) : null;
+                const candleTime = this.candleAggregator?.getActiveCandle?.(symbol, TICK_INTERVAL)?.time ?? minuteBucketSec(nowMs);
+                this.closeLegState(rule, legKey, event?.reason || 'RISK_FORCE_EXIT', {
+                    triggerPrice: fillPx ?? (this.latestLtp(symbol) || null),
+                    triggerAt: nowMs,
+                    orderSentAt: nowMs,
+                    fillAt: nowMs,
+                    fillPrice: fillPx,
+                    exitCandleTime: candleTime,
+                    nowMs
+                });
             }
             if (touched) this.syncAggregateRuleState(rule);
         }
         this.emitStatus({ type: 'RISK_EXIT', symbol, reason: event?.reason || 'RISK_FORCE_EXIT' });
+    }
+
+    /** Catch any non-force-exit position removal (manual opposite SELL, broker reconciliation). */
+    async handleRiskPositionClosed(event) {
+        const symbol = String(event?.symbol || '').trim().toUpperCase();
+        if (!symbol) return;
+        const nowMs = Number(event?.closedAt || Date.now());
+        const rules = this.ruleStore ? await this.ruleStore.list() : [];
+        for (const rule of rules) {
+            let touched = false;
+            for (const legKey of this.getLegKeys(rule)) {
+                const active = this.activeEntries.get(legKey);
+                if (!active || String(active.symbol || '').toUpperCase() !== symbol) continue;
+                touched = true;
+                const fillPx = Number(event?.exitPrice) > 0 ? Number(event.exitPrice) : null;
+                const candleTime = this.candleAggregator?.getActiveCandle?.(symbol, TICK_INTERVAL)?.time ?? minuteBucketSec(nowMs);
+                this.closeLegState(rule, legKey, event?.reason || 'POSITION_CLOSED', {
+                    triggerPrice: fillPx ?? (this.latestLtp(symbol) || null),
+                    triggerAt: nowMs,
+                    orderSentAt: nowMs,
+                    fillAt: nowMs,
+                    fillPrice: fillPx,
+                    exitCandleTime: candleTime,
+                    nowMs
+                });
+            }
+            if (touched) this.syncAggregateRuleState(rule);
+        }
+        this.emitStatus({ type: 'POSITION_CLOSED', symbol, reason: event?.reason || 'POSITION_CLOSED' });
     }
 
     // ---------------------------------------------------------------- order dispatch
@@ -1078,50 +1218,60 @@ export class HaHoldManager extends EventEmitter {
     resolveTargetAccountId(rule) {
         if (rule?.accountId && this.accountManager?.accounts?.has(rule.accountId)) return rule.accountId;
         if (this.primaryRouter) return null;
-        for (const [id, account] of this.accountManager?.accounts?.entries?.() || []) {
-            if (account?.enabled) return id;
-        }
-        return null;
+        return this.accountManager?.list?.()?.find((a) => a.enabled)?.id || null;
     }
 
-    async dispatchEntry(rule, candle, { legKey = rule.id, optionType = null, preResolvedContract = null, signalSymbol = null, haBar = null, trueColor = null, nowMs = Date.now() } = {}) {
-        if (this.inFlightRules.has(legKey)) return { status: 'SKIPPED', error: 'Order already in flight' };
-        if (this.stopAll) return { status: 'SKIPPED', error: 'Global stop active' };
-        if (this.universalHit) return { status: 'SKIPPED', error: 'Algo 2 universal profit reached for today' };
-        if (!this.canEnterNow(rule, legKey, nowMs)) return { status: 'SKIPPED', error: 'Re-entry delay or max entries reached' };
-        if (this.riskService && !this.riskService.canTrade()) {
-            this.ruleStates.set(legKey, 'RISK_LOCKED');
+    computeSizing(rule, instrument) {
+        const lots = Math.max(1, Math.floor(Number(rule?.lots) || 1));
+        const lotSize = Math.max(1, Math.floor(Number(instrument?.lotSize) || 1));
+        return { lots, lotSize, units: lots * lotSize };
+    }
+
+    async dispatchEntry(rule, candle, { legKey = rule.id, optionType = null, preResolvedContract = null, nowMs = Date.now() } = {}) {
+        if (!rule || this.inFlightRules.has(legKey) || this.activeEntries.has(legKey)) {
+            return { status: 'SKIPPED', error: 'Already in flight or in position' };
+        }
+        if (this.isEntriesPaused()) {
+            return { status: 'SKIPPED', error: 'Entries paused' };
+        }
+        if (this.universalHit || this.checkUniversalReached(nowMs)) {
+            this.ruleStates.set(legKey, PROFIT_TARGET_DONE);
             this.syncAggregateRuleState(rule);
-            return { status: 'RISK_BLOCKED', error: 'RISK_LOCKED' };
+            return { status: 'SKIPPED', error: 'Algo 2 universal profit reached for today' };
         }
 
-        this.inFlightRules.add(legKey);
+        const ruleErrors = validateHaHoldRule(rule, { requireStartFields: true });
+        if (ruleErrors.length) {
+            return { status: 'SKIPPED', error: ruleErrors.join(' ') };
+        }
+
         let trackedInFlightSymbol = null;
+        this.inFlightRules.add(legKey);
+        this.ruleStates.set(legKey, 'ENTERING');
+        this.syncAggregateRuleState(rule);
+
         try {
-            let instrument = preResolvedContract?.symbol && preResolvedContract?.token
-                ? {
-                    symbol: preResolvedContract.symbol,
-                    token: preResolvedContract.token,
-                    exchange: preResolvedContract.exchange || 'NFO',
-                    exchangeType: preResolvedContract.exchangeType,
-                    lotSize: preResolvedContract.lotSize || 1
+            let instrument = preResolvedContract || null;
+            if (!instrument && rule.strikeSelection?.enabled) {
+                const resolved = await this.resolveStrikeForRule(
+                    optionType ? { ...rule, strikeSelection: { ...rule.strikeSelection, optionType } } : rule
+                );
+                if (!resolved?.ok || !resolved.contract) {
+                    this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
+                    return { status: 'SKIPPED', error: resolved?.error || 'Could not resolve option contract' };
                 }
-                : null;
-            if (!instrument && rule?.strikeSelection?.enabled) {
-                const targetOpt = optionType || (rule.strikeSelection.optionType === 'PE' ? 'PE' : 'CE');
-                const res = await this.resolveStrikeForRule({
-                    ...rule,
-                    strikeSelection: { ...rule.strikeSelection, optionType: targetOpt }
-                });
-                if (res?.ok && res.contract) instrument = res.contract;
+                instrument = resolved.contract;
             }
             if (!instrument) instrument = this.resolveInstrument(rule);
-            if (!instrument) return { status: 'REJECTED', error: 'Instrument not found' };
+            if (!instrument) {
+                this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
+                return { status: 'SKIPPED', error: 'Instrument not found' };
+            }
 
-            // Mandatory cross-strategy ownership check (default: BLOCK if other strategy holds or has in-flight order)
             if (!this.allowSameContractAcrossStrategies()) {
                 const conflict = this.riskService?.hasOtherStrategyExposure?.(instrument.symbol, this.strategyId);
                 if (conflict?.blocked) {
+                    this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
                     this.logEvaluation({
                         level: 'info',
                         nowMs,
@@ -1129,52 +1279,29 @@ export class HaHoldManager extends EventEmitter {
                         rule,
                         legKey,
                         symbol: instrument.symbol,
-                        haBar,
-                        trueColor,
+                        candle,
+                        candleColor: this.originalCandleColor(candle),
                         decision: 'ENTRY_BLOCKED',
                         reason: `OTHER_STRATEGY_HOLDS_CONTRACT:${conflict.otherStrategyId}:${conflict.reason}`
                     });
-                    return { status: 'BLOCKED', error: `OTHER_STRATEGY_HOLDS_CONTRACT:${conflict.otherStrategyId}` };
+                    return { status: 'BLOCKED', error: `Blocked: ${conflict.otherStrategyId} already holds/ordered ${instrument.symbol}` };
                 }
             }
 
-            this.riskService?.acquireStrategyInFlight?.(instrument.symbol, this.strategyId);
-            trackedInFlightSymbol = instrument.symbol;
-
-            const latestTickLtp = this.latestLtp(instrument.symbol);
-            const isSpotSignal = rule?.strikeSelection?.enabled && rule?.signalSource === 'SPOT';
-            // PE/CE option position price ALWAYS comes from the option contract's premium, never the spot index!
-            const entryPrice = Number(
-                (isSpotSignal ? (latestTickLtp || 0) : (latestTickLtp || candle?.close || 0))
-            );
-            if (!(entryPrice > 0)) {
-                return { status: 'SKIPPED', error: 'No live option/contract LTP available for entry' };
-            }
-
             const targetAccountId = this.resolveTargetAccountId(rule);
-            const requestedLots = Math.max(1, Math.floor(Number(rule.lots) || 1));
-            const sizing = this.riskService?.validateAndSizeEntry
-                ? this.riskService.validateAndSizeEntry({
-                    accountId: targetAccountId || 'PRIMARY',
-                    symboltoken: instrument.token,
-                    exchange: instrument.exchange,
-                    side: 'BUY',
-                    entryPrice,
-                    candle,
-                    lots: requestedLots
-                })
-                : { allowed: true, units: requestedLots * Math.max(1, Number(instrument.lotSize || 1)) };
-
-            if (!sizing?.allowed) {
-                this.ruleStates.set(legKey, this.riskService?.canTrade?.() === false ? 'RISK_LOCKED' : 'SCANNING_GREEN_ENTRY');
-                this.syncAggregateRuleState(rule);
-                return { status: 'RISK_BLOCKED', error: sizing?.reason || 'RISK_BLOCKED' };
+            const isPaper = this.isPaperTarget(targetAccountId);
+            const triggerPrice = this.latestLtp(instrument.symbol) || Number(candle?.close || 0);
+            if (!(triggerPrice > 0)) {
+                this.ruleStates.set(legKey, 'SCANNING_GREEN_ENTRY');
+                return { status: 'SKIPPED', error: 'No live price available for entry' };
             }
 
-            this.ruleStates.set(legKey, 'ENTERING');
-            this.syncAggregateRuleState(rule);
+            const sizing = this.computeSizing(rule, instrument);
+            trackedInFlightSymbol = instrument.symbol;
+            this.riskService?.acquireStrategyInFlight?.(trackedInFlightSymbol, this.strategyId);
 
-            const isPaper = this.isPaperTarget(targetAccountId);
+            const tradeId = makeTradeId();
+            const orderSentAt = Date.now();
             const params = {
                 variety: 'NORMAL',
                 tradingsymbol: instrument.symbol,
@@ -1185,7 +1312,7 @@ export class HaHoldManager extends EventEmitter {
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: String(isPaper ? entryPrice : marketableLimitPrice(entryPrice, 'BUY')),
+                price: String(isPaper ? triggerPrice : marketableLimitPrice(triggerPrice, 'BUY')),
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(sizing.units)
@@ -1198,10 +1325,11 @@ export class HaHoldManager extends EventEmitter {
                         accountId: targetAccountId,
                         primaryRouter: this.primaryRouter,
                         riskService: this.riskService,
-                        entryPrice,
+                        entryPrice: triggerPrice,
                         strategyId: this.strategyId,
                         ruleId: rule.id,
                         legId: legKey,
+                        tradeId,
                         manageOwnStops: true,
                         params
                     })
@@ -1212,15 +1340,16 @@ export class HaHoldManager extends EventEmitter {
 
             if (executed.status === 'SUBMITTED') {
                 const hh = rule.haHold || {};
-                const costBufferPts = Number(hh.costBufferPts ?? 1.0);
-                const armPts = Number(hh.armPts ?? 5.0);
-                const postCostSLPts = Number(hh.postCostSLPts ?? 10.0);
-                const costPrice = entryPrice;
-                const costLevel = Number((costPrice + costBufferPts).toFixed(4));
-                const armLevel = Number((costPrice + armPts).toFixed(4));
-                const fillConfirmed = isPaper; // Live orders wait for broker average fill price before arming
+                const stopBufferPts = Math.max(0, Number(hh.stopBufferPts ?? 0));
+                const targetPts = Math.max(0, Number(hh.targetPts ?? 0));
+                const reportedFill = Number(executed.fillPrice || executed.response?.data?.fillPrice || 0);
+                const fillPrice = reportedFill > 0 ? reportedFill : triggerPrice;
+                const fillAt = isPaper ? Date.now() : null;
+                const slippage = round2(fillPrice - triggerPrice);
+                const fillConfirmed = isPaper;
 
                 const entry = {
+                    tradeId,
                     strategyId: this.strategyId,
                     ruleId: rule.id,
                     legKey,
@@ -1230,24 +1359,23 @@ export class HaHoldManager extends EventEmitter {
                     exchange: instrument.exchange || 'NFO',
                     exchangeType: instrument.exchangeType,
                     lotSize: instrument.lotSize || 1,
-                    signalSymbol: signalSymbol || instrument.symbol,
                     side: 'BUY',
                     quantity: sizing.units,
-                    entryPrice: costPrice,
-                    costPrice,
-                    costBufferPts,
-                    armPts,
-                    postCostSLPts,
-                    costLevel,
-                    armLevel,
-                    phase: HA_HOLD_PHASES.PRE_ARM,
+                    initialPoint: fillPrice,
+                    entryPrice: fillPrice,
+                    costPrice: fillPrice,
+                    triggerPrice,
+                    triggerAt: nowMs,
+                    orderSentAt,
+                    fillAt: fillAt ?? nowMs,
+                    fillPrice,
+                    slippage,
+                    stopBufferPts,
+                    targetPts,
+                    ctcArmed: false,
                     fillConfirmed,
                     orderId: executed.orderId || null,
                     enteredAt: nowMs,
-                    armedAt: null,
-                    costHitAt: null,
-                    profitLockArmed: false,
-                    holdDisplayMode: hh.holdDisplayMode || 'REAL_WITH_SHADING',
                     accountId: targetAccountId
                 };
 
@@ -1255,17 +1383,24 @@ export class HaHoldManager extends EventEmitter {
                 this.ruleStates.set(legKey, 'IN_POSITION');
                 this.entriesToday.set(legKey, (this.entriesToday.get(legKey) || 0) + 1);
                 this.tradeLog.push({
+                    tradeId,
                     strategyId: this.strategyId,
                     ruleId: rule.id,
                     legKey,
                     symbol: instrument.symbol,
                     side: 'BUY',
-                    price: costPrice,
                     quantity: sizing.units,
-                    reason: rule.entryTrigger?.mode || 'HA_GREEN_TICK',
-                    phase: HA_HOLD_PHASES.PRE_ARM,
-                    candleTime: candle?.time ?? null,
-                    time: nowMs
+                    triggerPrice,
+                    triggerAt: nowMs,
+                    orderSentAt,
+                    fillAt: fillAt ?? nowMs,
+                    fillPrice,
+                    slippage,
+                    price: fillPrice,
+                    reason: rule.entryTrigger?.mode || 'CANDLE_GREEN_TICK',
+                    exitReason: null,
+                    candleTime: candle?.time ?? minuteBucketSec(nowMs),
+                    time: fillAt ?? nowMs
                 });
                 if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
 
@@ -1277,7 +1412,7 @@ export class HaHoldManager extends EventEmitter {
                         symbol: instrument.symbol,
                         side: 'BUY',
                         quantity: sizing.units,
-                        entryPrice: costPrice,
+                        entryPrice: fillPrice,
                         exchange: instrument.exchange,
                         token: instrument.token,
                         productType: 'INTRADAY',
@@ -1292,15 +1427,15 @@ export class HaHoldManager extends EventEmitter {
                 this.logEvaluation({
                     level: 'info',
                     nowMs,
-                    ltp: costPrice,
+                    ltp: fillPrice,
                     entry,
                     rule,
                     legKey,
                     symbol: instrument.symbol,
-                    haBar,
-                    trueColor,
+                    candle,
+                    candleColor: this.originalCandleColor(candle),
                     decision: 'ENTRY',
-                    reason: rule.entryTrigger?.mode || 'HA_GREEN_TICK'
+                    reason: rule.entryTrigger?.mode || 'CANDLE_GREEN_TICK'
                 });
                 void this.persistState();
             } else {
@@ -1308,18 +1443,18 @@ export class HaHoldManager extends EventEmitter {
                 this.logEvaluation({
                     level: 'info',
                     nowMs,
-                    ltp: entryPrice,
+                    ltp: triggerPrice,
                     rule,
                     legKey,
                     symbol: instrument.symbol,
-                    haBar,
-                    trueColor,
+                    candle,
+                    candleColor: this.originalCandleColor(candle),
                     decision: 'ENTRY_REJECTED',
                     reason: executed.error || executed.status
                 });
             }
             this.syncAggregateRuleState(rule);
-            this.emitStatus({ type: 'ENTRY', symbol: instrument.symbol, price: entryPrice, result: executed.status });
+            this.emitStatus({ type: 'ENTRY', symbol: instrument.symbol, price: triggerPrice, result: executed.status });
             return executed;
         } finally {
             if (trackedInFlightSymbol) this.riskService?.releaseStrategyInFlight?.(trackedInFlightSymbol, this.strategyId);
@@ -1334,12 +1469,17 @@ export class HaHoldManager extends EventEmitter {
         return {
             status: ok ? 'SUBMITTED' : 'REJECTED',
             orderId: response?.data?.orderid || null,
+            fillPrice: Number(response?.data?.fillPrice || 0) || null,
             error: ok ? null : (response?.message || 'Broker rejected order'),
             response
         };
     }
 
-    async dispatchExit(rule, legKey, reason, { ltp = 0, candle = null, haBar = null, trueColor = null, nowMs = Date.now() } = {}) {
+    /**
+     * One active exit order per leg/symbol.
+     * If exit fails: releases lock, schedules retry, and emits an alert.
+     */
+    async dispatchExit(rule, legKey, reason, { ltp = 0, candle = null, nowMs = Date.now() } = {}) {
         const entry = this.activeEntries.get(legKey);
         if (!entry) return { status: 'SKIPPED', error: 'No active position' };
         if (this.inFlightRules.has(legKey)) return { status: 'SKIPPED', error: 'Exit already in flight' };
@@ -1355,9 +1495,9 @@ export class HaHoldManager extends EventEmitter {
         try {
             const targetAccountId = entry.accountId || this.resolveTargetAccountId(rule);
             const isPaper = this.isPaperTarget(targetAccountId);
-            const exitPrice = Number(ltp || this.latestLtp(entry.symbol) || entry.costPrice || 0);
-            // Sell ONLY haHold's owned quantity!
+            const triggerPrice = Number(ltp || this.latestLtp(entry.symbol) || 0);
             const ownedQty = Math.max(1, Number(entry.quantity || this.riskService?.getStrategyQuantity?.(symbolKey, this.strategyId) || 1));
+            const orderSentAt = Date.now();
 
             const params = {
                 variety: 'NORMAL',
@@ -1369,7 +1509,7 @@ export class HaHoldManager extends EventEmitter {
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: exitPrice > 0 ? String(isPaper ? exitPrice : marketableLimitPrice(exitPrice, 'SELL')) : '0',
+                price: triggerPrice > 0 ? String(isPaper ? triggerPrice : marketableLimitPrice(triggerPrice, 'SELL')) : '0',
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(ownedQty)
@@ -1387,6 +1527,7 @@ export class HaHoldManager extends EventEmitter {
                         strategyId: this.strategyId,
                         ruleId: rule?.id || entry.ruleId,
                         legId: legKey,
+                        tradeId: entry.tradeId,
                         params
                     })
                     : await this.placeViaRouter(params);
@@ -1395,36 +1536,62 @@ export class HaHoldManager extends EventEmitter {
             }
 
             if (executed.status === 'SUBMITTED') {
+                this.pendingExitRetries.delete(legKey);
+                const fillAt = Date.now();
+                const reportedFill = Number(executed.fillPrice || executed.response?.data?.fillPrice || 0);
+                const fillPrice = reportedFill > 0 ? reportedFill : (triggerPrice > 0 ? triggerPrice : null);
+                const exitCandleTime = candle?.time
+                    ?? this.candleAggregator?.getActiveCandle?.(entry.symbol, TICK_INTERVAL)?.time
+                    ?? minuteBucketSec(nowMs);
+
                 this.logEvaluation({
                     level: 'info',
                     nowMs,
-                    ltp: exitPrice,
+                    ltp: fillPrice ?? triggerPrice,
                     entry,
                     rule,
                     legKey,
                     symbol: entry.symbol,
-                    haBar,
-                    trueColor,
+                    candle,
+                    candleColor: this.originalCandleColor(candle),
                     decision: 'EXIT',
                     reason
                 });
-                const exitCandleTime = candle?.time
-                    ?? this.candleAggregator?.getActiveCandle?.(entry.signalSymbol || entry.symbol, TICK_INTERVAL)?.time
-                    ?? null;
-                this.closeLegState(rule, legKey, reason, exitPrice, exitCandleTime, nowMs);
+
+                this.closeLegState(rule, legKey, reason, {
+                    triggerPrice: triggerPrice > 0 ? triggerPrice : null,
+                    triggerAt: nowMs,
+                    orderSentAt,
+                    fillAt,
+                    fillPrice,
+                    exitCandleTime,
+                    nowMs
+                });
+
                 if (typeof this.riskService?.removeStrategyPosition === 'function') {
-                    this.riskService.removeStrategyPosition(entry.symbol, this.strategyId, ownedQty, reason, exitPrice);
+                    this.riskService.removeStrategyPosition(entry.symbol, this.strategyId, ownedQty, reason, fillPrice);
                 } else {
-                    this.riskService?.removePosition?.(entry.symbol, reason, exitPrice);
-                }
-                if (reason === HA_HOLD_EXIT_REASONS.SL_HIT || reason === HA_HOLD_EXIT_REASONS.POSTCOST_SL) {
-                    this.riskService?.onSlExit?.();
+                    this.riskService?.removePosition?.(entry.symbol, reason, fillPrice);
                 }
             } else {
+                // Exit failed: release lock in finally, queue retry, and alert!
                 this.ruleStates.set(legKey, 'IN_POSITION');
+                const prev = this.pendingExitRetries.get(legKey);
+                const attempts = (prev?.attempts || 0) + 1;
+                this.pendingExitRetries.set(legKey, {
+                    reason,
+                    attempts,
+                    nextRetryAt: nowMs + EXIT_RETRY_MS,
+                    lastError: executed.error || executed.status
+                });
+                this.emitAlert(
+                    'EXIT_ORDER_FAILED',
+                    `Algo 2 exit (${reason}) failed for ${entry.symbol} (attempt ${attempts}): ${executed.error || executed.status}. Lock released; retry scheduled.`,
+                    { legKey, symbol: entry.symbol, tradeId: entry.tradeId, reason, attempts, error: executed.error || executed.status }
+                );
             }
             if (rule) this.syncAggregateRuleState(rule);
-            this.emitStatus({ type: 'EXIT', symbol: entry.symbol, reason, price: exitPrice, result: executed.status });
+            this.emitStatus({ type: 'EXIT', symbol: entry.symbol, reason, price: triggerPrice, result: executed.status });
             return executed;
         } finally {
             this.riskService?.releaseExit?.(symbolKey);
@@ -1432,194 +1599,160 @@ export class HaHoldManager extends EventEmitter {
         }
     }
 
-    closeLegState(rule, legKey, reason, exitPrice, exitCandleTime, nowMs = Date.now()) {
+    closeLegState(rule, legKey, reason, {
+        triggerPrice = null,
+        triggerAt = null,
+        orderSentAt = null,
+        fillAt = null,
+        fillPrice = null,
+        exitCandleTime = null,
+        nowMs = Date.now()
+    } = {}) {
         const entry = this.activeEntries.get(legKey);
+        const resolvedCandleTime = exitCandleTime != null ? Number(exitCandleTime) : minuteBucketSec(nowMs);
         if (entry) {
-            // If exiting while still in HOLD (e.g. square-off / profit lock / Exit-all), close the shading window
-            if (entry.phase === HA_HOLD_PHASES.HOLD && entry.armedAt && !entry.costHitAt) {
-                this.holdRanges.push({
-                    ruleId: entry.ruleId,
-                    legKey,
-                    symbol: entry.symbol,
-                    startTime: Math.floor(entry.armedAt / 1000),
-                    endTime: Math.floor(nowMs / 1000)
-                });
-                if (this.holdRanges.length > 200) this.holdRanges.splice(0, this.holdRanges.length - 200);
+            const hasRealFill = Number.isFinite(Number(fillPrice)) && Number(fillPrice) > 0;
+            const actualFill = hasRealFill ? Number(fillPrice) : 'UNKNOWN';
+            if (!hasRealFill) {
+                this.emitAlert(
+                    'EXIT_FILL_UNKNOWN',
+                    `Algo 2 closed ${entry.symbol} (${reason}) without a confirmed fill price; logged SELL as UNKNOWN.`,
+                    { legKey, symbol: entry.symbol, tradeId: entry.tradeId, reason }
+                );
+            } else {
+                const dir = entry.side === 'SELL' ? -1 : 1;
+                this.realizedPnlToday = round2(this.realizedPnlToday + dir * (actualFill - Number(entry.initialPoint ?? entry.costPrice ?? 0)) * Number(entry.quantity || 0));
             }
-            const closedAt = Number(exitPrice || entry.costPrice || 0);
-            const dir = entry.side === 'SELL' ? -1 : 1;
-            this.realizedPnlToday = round2(this.realizedPnlToday + dir * (closedAt - Number(entry.costPrice || 0)) * Number(entry.quantity || 0));
+            const slippage = hasRealFill && Number.isFinite(Number(triggerPrice)) && Number(triggerPrice) > 0
+                ? round2(Number(triggerPrice) - actualFill) // for SELL: positive means filled lower than trigger (adverse)
+                : null;
             this.tradeLog.push({
+                tradeId: entry.tradeId || makeTradeId(),
                 strategyId: this.strategyId,
                 ruleId: entry.ruleId || rule?.id || legKey.split(':')[0],
                 legKey,
                 symbol: entry.symbol,
                 side: entry.side === 'SELL' ? 'BUY' : 'SELL',
-                price: Number(exitPrice || entry.costPrice || 0),
                 quantity: entry.quantity,
+                triggerPrice: Number.isFinite(Number(triggerPrice)) && Number(triggerPrice) > 0 ? Number(triggerPrice) : null,
+                triggerAt: triggerAt ?? nowMs,
+                orderSentAt: orderSentAt ?? nowMs,
+                fillAt: fillAt ?? nowMs,
+                fillPrice: actualFill,
+                slippage,
+                price: hasRealFill ? actualFill : null,
                 reason,
-                phase: entry.phase,
-                candleTime: exitCandleTime,
-                time: nowMs
+                exitReason: reason,
+                candleTime: resolvedCandleTime,
+                time: fillAt ?? nowMs
             });
             if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
         }
-        if (exitCandleTime != null) this.lastExitedCandleTime.set(legKey, exitCandleTime);
+        this.lastExitedCandleTime.set(legKey, resolvedCandleTime);
         this.lastExitAt.set(legKey, nowMs);
+        this.pendingExitRetries.delete(legKey);
         this.activeEntries.delete(legKey);
-        // A closed trade can take today's Algo 2 P&L to the universal profit: stop and close the rest.
         if (!this.universalHit && this.checkUniversalReached(nowMs)) void this.enforceUniversalProfit(nowMs);
         if (rule) this.ruleStates.set(legKey, this.postExitState(rule, legKey, reason));
         void this.persistState();
     }
 
-    // ---------------------------------------------------------------- PHASE STATE MACHINE (tick & candle)
+    // ---------------------------------------------------------------- unified original-price exit evaluation
 
     /**
-     * Evaluates price-based phase transitions and risk stops for any open HA Hold position
-     * on `symbol` on every incoming tick (before candle events).
+     * Evaluates all exits on the traded contract's original LTP (never Heikin-Ashi).
+     * First hit wins; strictly one exit order per leg.
      */
+    async evaluateOpenExits(rule, legKey, entry, price, candle, nowMs) {
+        if (!entry || !(price > 0) || this.inFlightRules.has(legKey)) return false;
+        // Never evaluate exits on the exact same tick that opened the position
+        // (e.g. a minute-boundary tick emits candle:close then candle:tick with identical nowMs).
+        if (Number(entry.enteredAt) > 0 && nowMs <= Number(entry.enteredAt)) return false;
+
+        // Retry a previously failed exit once retry backoff has elapsed; while cooling down do not double-trigger
+        const pendingRetry = this.pendingExitRetries.get(legKey);
+        if (pendingRetry) {
+            if (nowMs >= pendingRetry.nextRetryAt) {
+                await this.dispatchExit(rule, legKey, pendingRetry.reason, { ltp: price, candle, nowMs });
+                return true;
+            }
+            return false;
+        }
+
+        const initialPoint = Number(entry.initialPoint ?? entry.costPrice ?? entry.entryPrice ?? 0);
+        if (!(initialPoint > 0)) return false;
+
+        const strategyRisk = this.getStrategyRisk();
+        const stopBufferPts = Math.max(0, Number(entry.stopBufferPts ?? rule?.haHold?.stopBufferPts ?? 0));
+        const targetPts = Math.max(0, Number(entry.targetPts ?? rule?.haHold?.targetPts ?? 0));
+        const ctcEnabled = Boolean(strategyRisk.ctc_enabled);
+        const ctcTrigger = Number(strategyRisk.ctc_trigger_points || 0);
+        const ctcLock = Number(strategyRisk.ctc_lock_points || 0);
+
+        // 1) Profit Target check (if set)
+        if (targetPts > 0 && price >= initialPoint + targetPts) {
+            await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.PROFIT_TARGET_HIT, { ltp: price, candle, nowMs });
+            return true;
+        }
+
+        // 2) C2C (Cost-to-Cost): arms once price >= initialPoint + ctcTrigger (never arm+exit same tick!)
+        if (ctcEnabled && ctcTrigger > 0 && ctcLock < ctcTrigger && entry.fillConfirmed) {
+            if (!entry.ctcArmed && price >= initialPoint + ctcTrigger) {
+                entry.ctcArmed = true;
+                this.logEvaluation({
+                    level: 'info', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
+                    candle, candleColor: this.originalCandleColor(candle),
+                    decision: 'CTC_ARMED', reason: `STOP_MOVED_TO_${round2(initialPoint + ctcLock)}`
+                });
+                void this.persistState();
+                this.emitStatus();
+                return false;
+            }
+            if (entry.ctcArmed && price <= initialPoint + ctcLock) {
+                await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.CTC_COST_EXIT, { ltp: price, candle, nowMs });
+                return true;
+            }
+        }
+
+        // 3) Initial Stop (active when C2C is not armed): stopPrice = initialPoint - stopBufferPts
+        if (!entry.ctcArmed) {
+            const stopPrice = round2(initialPoint - stopBufferPts);
+            if (price <= stopPrice) {
+                await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.INITIAL_STOP, { ltp: price, candle, nowMs });
+                return true;
+            }
+        }
+
+        this.logEvaluation({
+            level: 'debug', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
+            candle, candleColor: this.originalCandleColor(candle),
+            decision: 'HOLD', reason: 'INSIDE_BOUNDS'
+        });
+        return false;
+    }
+
+    /** Called on every incoming tick for fast exit evaluation (even when paused!). */
     async processTick(symbol, ltp, nowMs = Date.now()) {
         this.resetDayIfNeeded(new Date(nowMs));
         const symUpper = String(symbol || '').toUpperCase();
         const price = Number(ltp || 0);
         if (!symUpper || !(price > 0) || this.activeEntries.size === 0) return;
 
-        // Algo 2 universal profit first: once reached, every position is closed and nothing else runs.
         const up = this.universalProfitSettings();
         if (up.mode === 'PERCENT' && up.value > 0 && !this.dayCapital) await this.refreshDayCapital(nowMs);
         if (await this.enforceUniversalProfit(nowMs, { [symUpper]: price })) return;
 
         const rules = this.ruleStore ? this.ruleStore.rules : [];
-        const strategyRisk = this.getStrategyRisk();
-
         for (const [legKey, entry] of Array.from(this.activeEntries.entries())) {
             if (String(entry.symbol || '').toUpperCase() !== symUpper) continue;
             if (this.inFlightRules.has(legKey)) continue;
             const rule = rules.find((r) => r.id === entry.ruleId) || null;
-            const signalSym = entry.signalSymbol || entry.symbol;
-            const mirroredPe = this.isMirroredPe(rule, entry.optionType);
-            const { bar: haBar, color: trueColor } = this.computeTrueHa(signalSym, null, 0);
-
-            // Per-strategy Profit Lock (active in PRE_ARM, HOLD, and NORMAL)
-            if (strategyRisk.pl_enabled && Number(strategyRisk.pl_trigger_amount || 0) > 0 && entry.fillConfirmed) {
-                const pnl = (price - entry.costPrice) * Number(entry.quantity || 0);
-                if (!entry.profitLockArmed && pnl >= Number(strategyRisk.pl_trigger_amount)) {
-                    entry.profitLockArmed = true;
-                    this.logEvaluation({
-                        level: 'info', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
-                        haBar, trueColor, decision: 'PROFIT_LOCK_ARMED', reason: `PNL_${pnl.toFixed(2)}`
-                    });
-                    void this.persistState();
-                } else if (entry.profitLockArmed && pnl <= Number(strategyRisk.pl_lock_amount || 0)) {
-                    await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.PROFIT_LOCK_EXIT, {
-                        ltp: price, haBar, trueColor, nowMs
-                    });
-                    continue;
-                }
-            }
-
-            // PHASE A: PRE_ARM
-            if (entry.phase === HA_HOLD_PHASES.PRE_ARM) {
-                // 1) Arm into PHASE B when fill is confirmed and LTP >= armLevel.
-                //    NEVER arm and exit on the same tick!
-                if (entry.fillConfirmed && price >= entry.armLevel) {
-                    entry.phase = HA_HOLD_PHASES.HOLD;
-                    entry.armedAt = nowMs;
-                    this.logEvaluation({
-                        level: 'info', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
-                        haBar, trueColor, decision: 'PHASE_TRANSITION', reason: 'ARM_LEVEL_REACHED'
-                    });
-                    void this.persistState();
-                    this.emitStatus();
-                    continue;
-                }
-
-                // 2) Per-strategy Stop Loss active in PRE_ARM
-                if (strategyRisk.sl_enabled && Number(strategyRisk.sl_points || 0) > 0) {
-                    const slPrice = entry.costPrice - Number(strategyRisk.sl_points);
-                    if (price <= slPrice) {
-                        await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.SL_HIT, {
-                            ltp: price, haBar, trueColor, nowMs
-                        });
-                        continue;
-                    }
-                }
-
-                this.logEvaluation({
-                    level: 'debug', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
-                    haBar, trueColor, decision: 'HOLD_PRE_ARM', reason: 'WAITING_FOR_ARM_OR_EXIT'
-                });
-                continue;
-            }
-
-            // PHASE B: HOLD (armed — ignores HA red completely; SL replaced by costLevel)
-            if (entry.phase === HA_HOLD_PHASES.HOLD) {
-                if (price <= entry.costLevel) {
-                    entry.phase = HA_HOLD_PHASES.NORMAL;
-                    entry.costHitAt = nowMs;
-                    if (entry.armedAt) {
-                        this.holdRanges.push({
-                            ruleId: entry.ruleId,
-                            legKey,
-                            symbol: entry.symbol,
-                            startTime: Math.floor(entry.armedAt / 1000),
-                            endTime: Math.floor(nowMs / 1000)
-                        });
-                        if (this.holdRanges.length > 200) this.holdRanges.splice(0, this.holdRanges.length - 200);
-                    }
-                    this.logEvaluation({
-                        level: 'info', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
-                        haBar, trueColor, decision: 'PHASE_TRANSITION', reason: 'COST_LEVEL_HIT'
-                    });
-                    void this.persistState();
-                    this.emitStatus();
-
-                    // On entering PHASE C, immediately evaluate the TRUE current HA candle color
-                    if (this.isHaExitColor(trueColor, mirroredPe)) {
-                        await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.HOLD_COST_RED, {
-                            ltp: price, haBar, trueColor, nowMs
-                        });
-                        continue;
-                    }
-                    // Also check hard safety stop in case price gapped straight through costLevel AND postCostSL
-                    const hardSlPts = env.ENABLE_TRADING ? Math.max(0.05, Number(entry.postCostSLPts || 10)) : Number(entry.postCostSLPts ?? 10);
-                    if (hardSlPts > 0 && price <= entry.costPrice - hardSlPts) {
-                        await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.POSTCOST_SL, {
-                            ltp: price, haBar, trueColor, nowMs
-                        });
-                        continue;
-                    }
-                    continue;
-                }
-
-                this.logEvaluation({
-                    level: 'debug', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
-                    haBar, trueColor, decision: 'HOLD_ARMED', reason: 'IGNORING_HA_RED_IN_HOLD'
-                });
-                continue;
-            }
-
-            // PHASE C: NORMAL (permanent for this trade — NEVER returns to HOLD even if price >= armLevel!)
-            if (entry.phase === HA_HOLD_PHASES.NORMAL) {
-                const hardSlPts = env.ENABLE_TRADING ? Math.max(0.05, Number(entry.postCostSLPts || 10)) : Number(entry.postCostSLPts ?? 10);
-                if (hardSlPts > 0 && price <= entry.costPrice - hardSlPts) {
-                    await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.POSTCOST_SL, {
-                        ltp: price, haBar, trueColor, nowMs
-                    });
-                    continue;
-                }
-                this.logEvaluation({
-                    level: 'debug', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
-                    haBar, trueColor, decision: 'HOLD_NORMAL', reason: 'WAITING_FOR_HA_RED_OR_HARD_SL'
-                });
-            }
+            const activeCandle = this.candleAggregator?.getActiveCandle?.(entry.symbol, TICK_INTERVAL) || null;
+            await this.evaluateOpenExits(rule, legKey, entry, price, activeCandle, nowMs);
         }
     }
 
-    /**
-     * Evaluates 1-minute Heikin-Ashi candle events (tick & close) for entries and candle-based exits.
-     */
+    /** Evaluates 1-minute original traded candles (strictly contract's own candle for both CE and PE). */
     async processCandleEvent({ type, symbol, interval, candle, now = null, receivedAt = null }) {
         if (interval !== TICK_INTERVAL) return;
         const nowMs = now ?? receivedAt ?? Date.now();
@@ -1638,12 +1771,7 @@ export class HaHoldManager extends EventEmitter {
             const hasOpenLeg = this.getLegKeys(rule).some((k) => this.activeEntries.has(k));
             if (!this.isRuleActive(rule) && !hasOpenLeg) continue;
 
-            const isSpotSource = Boolean(rule.strikeSelection?.enabled && rule.signalSource === 'SPOT');
-            if (isSpotSource) {
-                const spotInst = this.getSignalSourceInstrument(rule);
-                if (!spotInst || String(spotInst.symbol).toUpperCase() !== incomingUpper) continue;
-                await this.evaluateSpotLegs(rule, spotInst.symbol, candle, isTick, nowMinutes, nowMs);
-            } else if (this.isDualLegRule(rule)) {
+            if (this.isDualLegRule(rule)) {
                 const pair = await this.resolveBothStrikesForRule(rule, false);
                 this.ensureLegSubscriptions(pair);
                 for (const optType of ['CE', 'PE']) {
@@ -1674,36 +1802,17 @@ export class HaHoldManager extends EventEmitter {
         }
     }
 
-    async evaluateSpotLegs(rule, spotSymbol, candle, isTick, nowMinutes, nowMs) {
-        const legTypes = this.isDualLegRule(rule)
-            ? ['CE', 'PE']
-            : [rule.strikeSelection?.optionType === 'PE' ? 'PE' : 'CE'];
-        const pair = this.isDualLegRule(rule) ? await this.resolveBothStrikesForRule(rule, false) : null;
-        if (pair) this.ensureLegSubscriptions(pair);
-
-        for (const optType of legTypes) {
-            const legKey = this.isDualLegRule(rule) ? `${rule.id}:${optType}` : rule.id;
-            const contract = pair ? pair[optType] : await this.resolveSingleStrikeCached(rule);
-            await this.evaluateLegOnCandle(rule, legKey, optType, spotSymbol, contract, candle, isTick, nowMinutes, nowMs);
-        }
-    }
-
-    async evaluateLegOnCandle(rule, legKey, optionType, signalSymbol, contract, candle, isTick, nowMinutes, nowMs) {
+    async evaluateLegOnCandle(rule, legKey, optionType, contractSymbol, contract, candle, isTick, nowMinutes, nowMs) {
         if (this.inFlightRules.has(legKey)) return;
         const { start, noEntry, squareOff } = this.getScheduleMinutes(rule);
-        const mirroredPe = this.isMirroredPe(rule, optionType);
-        const buffer = Math.max(0, Number(rule.entryTrigger?.tickBufferPoints || 0));
-        const { bar: haBar, color: trueColor } = this.computeTrueHa(signalSymbol, candle, buffer);
         const entry = this.activeEntries.get(legKey);
 
-        // Square-off check (active in EVERY phase!)
+        // Square-off time check (runs even if paused!)
         if (nowMinutes >= squareOff) {
             if (entry) {
                 await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.SQUARE_OFF_TIME, {
-                    ltp: this.latestLtp(entry.symbol) || (signalSymbol === entry.symbol ? Number(candle?.close || 0) : 0),
+                    ltp: this.latestLtp(entry.symbol) || Number(candle?.close || 0),
                     candle,
-                    haBar,
-                    trueColor,
                     nowMs
                 });
             } else {
@@ -1713,116 +1822,22 @@ export class HaHoldManager extends EventEmitter {
             return;
         }
 
-        // Open position candle-based exit logic (phase-aware!)
+        // Open position: evaluate exits on original traded price (exits KEEP RUNNING even if entries are paused!)
         if (entry) {
-            const contractLtp = this.latestLtp(entry.symbol)
-                || (String(signalSymbol).toUpperCase() === String(entry.symbol).toUpperCase() ? Number(candle?.close || 0) : 0);
-
-            // Evaluate tick-level phase transitions & stops FIRST with the current bar's exact HA color!
-            if (isTick && contractLtp > 0) {
-                const strategyRisk = this.getStrategyRisk();
-                // 1) PRE_ARM -> HOLD arming (never arm and exit on the same tick)
-                if (entry.phase === HA_HOLD_PHASES.PRE_ARM) {
-                    if (entry.fillConfirmed && contractLtp >= entry.armLevel) {
-                        entry.phase = HA_HOLD_PHASES.HOLD;
-                        entry.armedAt = nowMs;
-                        this.logEvaluation({
-                            level: 'info', nowMs, ltp: contractLtp, entry, rule, legKey, symbol: entry.symbol,
-                            haBar, trueColor, decision: 'PHASE_TRANSITION', reason: 'ARM_LEVEL_REACHED'
-                        });
-                        void this.persistState();
-                        this.emitStatus();
-                        return;
-                    }
-                    if (strategyRisk.sl_enabled && Number(strategyRisk.sl_points || 0) > 0 && contractLtp <= entry.costPrice - Number(strategyRisk.sl_points)) {
-                        await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.SL_HIT, {
-                            ltp: contractLtp, candle, haBar, trueColor, nowMs
-                        });
-                        return;
-                    }
-                } else if (entry.phase === HA_HOLD_PHASES.HOLD) {
-                    if (contractLtp <= entry.costLevel) {
-                        entry.phase = HA_HOLD_PHASES.NORMAL;
-                        entry.costHitAt = nowMs;
-                        if (entry.armedAt) {
-                            this.holdRanges.push({
-                                ruleId: entry.ruleId,
-                                legKey,
-                                symbol: entry.symbol,
-                                startTime: Math.floor(entry.armedAt / 1000),
-                                endTime: Math.floor(nowMs / 1000)
-                            });
-                            if (this.holdRanges.length > 200) this.holdRanges.splice(0, this.holdRanges.length - 200);
-                        }
-                        this.logEvaluation({
-                            level: 'info', nowMs, ltp: contractLtp, entry, rule, legKey, symbol: entry.symbol,
-                            haBar, trueColor, decision: 'PHASE_TRANSITION', reason: 'COST_LEVEL_HIT'
-                        });
-                        void this.persistState();
-                        this.emitStatus();
-                        if (this.isHaExitColor(trueColor, mirroredPe)) {
-                            await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.HOLD_COST_RED, {
-                                ltp: contractLtp, candle, haBar, trueColor, nowMs
-                            });
-                            return;
-                        }
-                        const hardSlPts = env.ENABLE_TRADING ? Math.max(0.05, Number(entry.postCostSLPts || 10)) : Number(entry.postCostSLPts ?? 10);
-                        if (hardSlPts > 0 && contractLtp <= entry.costPrice - hardSlPts) {
-                            await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.POSTCOST_SL, {
-                                ltp: contractLtp, candle, haBar, trueColor, nowMs
-                            });
-                            return;
-                        }
-                        return;
-                    }
-                } else if (entry.phase === HA_HOLD_PHASES.NORMAL) {
-                    const hardSlPts = env.ENABLE_TRADING ? Math.max(0.05, Number(entry.postCostSLPts || 10)) : Number(entry.postCostSLPts ?? 10);
-                    if (hardSlPts > 0 && contractLtp <= entry.costPrice - hardSlPts) {
-                        await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.POSTCOST_SL, {
-                            ltp: contractLtp, candle, haBar, trueColor, nowMs
-                        });
-                        return;
-                    }
-                }
-            }
-
-            // PHASE B (HOLD): IGNORE HA red candles completely!
-            if (entry.phase === HA_HOLD_PHASES.HOLD) {
-                this.logEvaluation({
-                    level: 'debug', nowMs, ltp: contractLtp, entry, rule, legKey, symbol: entry.symbol,
-                    haBar, trueColor, decision: 'HOLD_IGNORE_RED', reason: 'PHASE_B_IGNORES_HA_RED'
-                });
-                return;
-            }
-
-            // PHASE A (PRE_ARM): exit on HA red (preArmExit: HA_RED_TICK or HA_RED_CLOSE)
-            if (entry.phase === HA_HOLD_PHASES.PRE_ARM) {
-                const mode = rule.haHold?.preArmExit || 'HA_RED_TICK';
-                const rightTiming = (mode === 'HA_RED_TICK' && isTick) || (mode === 'HA_RED_CLOSE' && !isTick);
-                if (rightTiming && this.isHaExitColor(trueColor, mirroredPe)) {
-                    await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.PREARM_RED, {
-                        ltp: contractLtp, candle, haBar, trueColor, nowMs
-                    });
-                }
-                return;
-            }
-
-            // PHASE C (NORMAL): exit on first HA red (postCostExit: HA_RED_TICK or HA_RED_CLOSE)
-            if (entry.phase === HA_HOLD_PHASES.NORMAL) {
-                const mode = rule.haHold?.postCostExit || 'HA_RED_TICK';
-                const rightTiming = (mode === 'HA_RED_TICK' && isTick) || (mode === 'HA_RED_CLOSE' && !isTick);
-                if (rightTiming && this.isHaExitColor(trueColor, mirroredPe)) {
-                    await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.RED_AFTER_COST, {
-                        ltp: contractLtp, candle, haBar, trueColor, nowMs
-                    });
-                }
-                return;
+            const contractLtp = this.latestLtp(entry.symbol) || Number(candle?.close || 0);
+            if (contractLtp > 0) {
+                await this.evaluateOpenExits(rule, legKey, entry, contractLtp, candle, nowMs);
             }
             return;
         }
 
         // Flat leg: check entry gates
         if (!this.isRuleActive(rule)) return;
+        if (this.isEntriesPaused()) {
+            this.ruleStates.set(legKey, 'PAUSED');
+            this.syncAggregateRuleState(rule);
+            return;
+        }
         if (this.universalHit || this.checkUniversalReached(nowMs)) {
             this.ruleStates.set(legKey, PROFIT_TARGET_DONE);
             this.syncAggregateRuleState(rule);
@@ -1859,17 +1874,28 @@ export class HaHoldManager extends EventEmitter {
         }
         if (!this.canEnterNow(rule, legKey, nowMs)) return;
 
-        const entryMode = rule.entryTrigger?.mode || 'HA_GREEN_TICK';
-        const rightTiming = (entryMode === 'HA_GREEN_TICK' && isTick) || (entryMode === 'HA_GREEN_CLOSE' && !isTick);
+        // Approved green signal definition on the contract's own original 1-min OHLC candle:
+        //   CANDLE_GREEN_TICK: first tick in forming candle with close > open (+ optional tickBufferPoints)
+        //   CANDLE_GREEN_CLOSE: closed candle with close > open
+        const entryMode = rule.entryTrigger?.mode || 'CANDLE_GREEN_TICK';
+        const rightTiming = (entryMode === 'CANDLE_GREEN_TICK' && isTick) || (entryMode === 'CANDLE_GREEN_CLOSE' && !isTick);
         if (!rightTiming) return;
-        if (!this.isHaEntryColor(trueColor, mirroredPe)) return;
 
-        // Optional existing entry filters
-        const filterCheck = this.checkOptionalEntryFilters(rule, signalSymbol, candle, mirroredPe, isTick);
+        // A closed candle that formed BEFORE startTime must not trigger an entry at the startTime boundary.
+        if (!isTick && Number.isFinite(Number(candle?.time))) {
+            const candleMin = this.istMinutes(new Date(Number(candle.time) * 1000));
+            if (candleMin < start) return;
+        }
+
+        const buffer = Math.max(0, Number(rule.entryTrigger?.tickBufferPoints || 0));
+        const color = this.originalCandleColor(candle, buffer);
+        if (color !== 'green') return;
+
+        const filterCheck = this.checkOptionalEntryFilters(rule, contractSymbol, candle, isTick);
         if (!filterCheck.ok) {
             this.logEvaluation({
                 level: 'debug', nowMs, ltp: Number(candle?.close || 0), rule, legKey,
-                symbol: contract?.symbol || signalSymbol, haBar, trueColor,
+                symbol: contract?.symbol || contractSymbol, candle, candleColor: color,
                 decision: 'ENTRY_FILTER_BLOCKED', reason: JSON.stringify(filterCheck.values)
             });
             return;
@@ -1879,9 +1905,6 @@ export class HaHoldManager extends EventEmitter {
             legKey,
             optionType,
             preResolvedContract: contract,
-            signalSymbol,
-            haBar,
-            trueColor,
             nowMs
         });
     }
@@ -1898,12 +1921,26 @@ export class HaHoldManager extends EventEmitter {
             const nowMs = now.getTime();
             let changed = false;
 
-            // Universal profit: read the capital for a % target early in the day, and check the
-            // target every second too (a closed trade, or an open one between its ticks).
             const up = this.universalProfitSettings();
             if (up.mode === 'PERCENT' && up.value > 0 && !this.dayCapital) void this.refreshDayCapital(nowMs);
             if (!this.universalHit && this.checkUniversalReached(nowMs)) changed = true;
             if (this.universalHit) await this.enforceUniversalProfit(nowMs);
+
+            // Retry any failed exit orders every 1s
+            for (const [legKey, retry] of Array.from(this.pendingExitRetries.entries())) {
+                if (nowMs < retry.nextRetryAt) continue;
+                const entry = this.activeEntries.get(legKey);
+                if (!entry) {
+                    this.pendingExitRetries.delete(legKey);
+                    continue;
+                }
+                const rule = rules.find((r) => r.id === entry.ruleId) || null;
+                await this.dispatchExit(rule, legKey, retry.reason, {
+                    ltp: this.latestLtp(entry.symbol) || entry.initialPoint,
+                    nowMs
+                });
+                changed = true;
+            }
 
             for (const rule of rules) {
                 const { start, noEntry, squareOff } = this.getScheduleMinutes(rule);
@@ -1911,13 +1948,20 @@ export class HaHoldManager extends EventEmitter {
                     const entry = this.activeEntries.get(legKey);
                     if (entry && nowMinutes >= squareOff) {
                         await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.SQUARE_OFF_TIME, {
-                            ltp: this.latestLtp(entry.symbol) || entry.costPrice,
+                            ltp: this.latestLtp(entry.symbol) || entry.initialPoint,
                             nowMs
                         });
                         changed = true;
                         continue;
                     }
                     if (!this.isRuleActive(rule) || this.inFlightRules.has(legKey)) continue;
+                    if (this.isEntriesPaused()) {
+                        if (this.ruleStates.get(legKey) !== 'PAUSED') {
+                            this.ruleStates.set(legKey, 'PAUSED');
+                            changed = true;
+                        }
+                        continue;
+                    }
                     const current = this.ruleStates.get(legKey) || 'WAITING_FOR_START_TIME';
                     if (SCHEDULE_LOCKED_STATES.has(current)) continue;
                     let next = current;
@@ -1958,7 +2002,10 @@ export class HaHoldManager extends EventEmitter {
         const legContracts = {};
         const spotInstruments = {};
         const entriesToday = {};
+        const warningsByRule = {};
         for (const rule of rules) {
+            const w = getHaHoldWarnings(rule);
+            if (w.length) warningsByRule[rule.id] = w;
             if (rule.strikeSelection?.enabled) {
                 const spot = this.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying);
                 if (spot?.symbol) {
@@ -1974,58 +2021,51 @@ export class HaHoldManager extends EventEmitter {
             }
         }
         const masterEnabled = this.isMasterEnabled();
-        const activeRules = rules.filter((r) => this.isRuleActive(r));
+        const entriesPaused = this.isEntriesPaused();
+        const activeRuleCount = masterEnabled && !entriesPaused ? rules.filter((r) => r.enabled).length : 0;
+        const up = this.universalProfitSettings();
         return {
+            ok: true,
             strategyId: this.strategyId,
-            stopAll: this.stopAll,
             enabled: masterEnabled,
             masterEnabled,
-            activeRuleCount: activeRules.length,
+            entriesPaused,
+            pauseReason: this.ruleStore?.pauseReason || null,
+            activeRuleCount,
+            stopAll: this.stopAll,
             ruleStates: Object.fromEntries(this.ruleStates.entries()),
             legContracts,
             spotInstruments,
             entriesToday,
-            tradeLog: this.tradeLog.slice(-200),
-            holdRanges: this.holdRanges.slice(-100),
-            activeEntries: Object.fromEntries(Array.from(this.activeEntries.entries()).map(([key, e]) => [key, {
-                symbol: e.symbol,
-                token: e.token,
-                exchange: e.exchange,
-                quantity: e.quantity,
-                entryPrice: e.costPrice,
-                costPrice: e.costPrice,
-                costLevel: e.costLevel,
-                armLevel: e.armLevel,
-                postCostSLPts: e.postCostSLPts,
-                phase: e.phase,
-                fillConfirmed: e.fillConfirmed,
-                enteredAt: e.enteredAt,
-                armedAt: e.armedAt,
-                costHitAt: e.costHitAt,
-                holdDisplayMode: e.holdDisplayMode
-            }])),
-            settings: this.getStrategySettings(),
+            tradeLog: this.tradeLog.slice(-100),
+            alerts: this.alerts.slice(0, 30),
+            warningsByRule,
+            activeEntries: Object.fromEntries(this.activeEntries.entries()),
+            pendingExitRetries: Object.fromEntries(this.pendingExitRetries.entries()),
             universalProfit: {
-                ...this.universalProfitSettings(),
-                target: this.universalProfitTarget(),
+                mode: up.mode,
+                value: up.value,
+                targetRupees: this.universalProfitTarget(),
                 capital: this.dayCapital?.day === this.dayKey ? this.dayCapital.value : null,
                 dayPnl: this.dayPnl(),
                 realizedPnl: this.realizedPnlToday,
-                hit: this.universalHit
+                reached: this.universalHit
             },
+            settings: this.getStrategySettings(),
             rules,
             risk: this.riskService?.getStatus?.() || null
         };
     }
 
-    emitStatus(lastSignal = null, riskBlockReason = null) {
-        this.lastStatusBroadcast = Date.now();
+    emitStatus(lastEvent = null, riskReason = null) {
+        const now = Date.now();
+        if (!lastEvent && !riskReason && now - this.lastStatusBroadcast < this.statusThrottleMs) return;
+        this.lastStatusBroadcast = now;
         const status = this.getStatus();
         this.emit('haHold:status', {
-            type: 'haHold:status',
             ...status,
-            lastSignal,
-            riskBlockReason
+            ...(lastEvent ? { lastEvent } : {}),
+            ...(riskReason ? { riskReason } : {})
         });
     }
 }

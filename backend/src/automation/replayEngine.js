@@ -279,7 +279,7 @@ export async function runReplay({
         if (haHold) {
             const status = haHold.getStatus();
             out.haHoldTradeLog = haHold.tradeLog.slice();
-            out.haHoldHoldRanges = haHold.holdRanges.slice();
+            out.haHoldHoldRanges = Array.isArray(haHold.holdRanges) ? haHold.holdRanges.slice() : [];
             out.haHoldOpen = status.activeEntries || {};
         }
         for (const [symbol, record] of Object.entries(latestTicks)) out.lastPrices[symbol] = Number(record?.tick?.ltp || 0);

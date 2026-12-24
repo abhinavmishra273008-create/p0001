@@ -131,6 +131,9 @@ export class AlgoRuleStore {
         // Master switch: a rule runs only while this is on AND the rule is on.
         // Turning the master off never rewrites the per-rule switches.
         this.masterEnabled = true;
+        // Persisted pause (set by Exit All): blocks new entries only while exits keep running.
+        this.entriesPaused = false;
+        this.pauseReason = null;
         this.loaded = false;
         this.writeQueue = Promise.resolve();
     }
@@ -219,10 +222,14 @@ export class AlgoRuleStore {
                 return this.normalizeRule(version < 5 && candleRule ? { ...rule, reentryDelaySec: 0 } : rule);
             });
             this.masterEnabled = typeof parsed?.masterEnabled === 'boolean' ? parsed.masterEnabled : true;
+            this.entriesPaused = parsed?.entriesPaused === true;
+            this.pauseReason = this.entriesPaused ? (parsed?.pauseReason || 'PAUSED') : null;
         } catch (error) {
             if (error?.code !== 'ENOENT') throw error;
             this.rules = [];
             this.masterEnabled = true;
+            this.entriesPaused = false;
+            this.pauseReason = null;
         }
         this.loaded = true;
         return this.rules;
@@ -235,6 +242,8 @@ export class AlgoRuleStore {
             version: STORE_VERSION,
             updatedAt: new Date().toISOString(),
             masterEnabled: this.masterEnabled,
+            entriesPaused: this.entriesPaused,
+            pauseReason: this.pauseReason,
             rules: this.rules
         }, null, 2), { mode: 0o600 });
         await rename(tempPath, this.filePath);
@@ -271,8 +280,20 @@ export class AlgoRuleStore {
     async setMasterEnabled(enabled) {
         await this.load();
         this.masterEnabled = Boolean(enabled);
+        if (this.masterEnabled) {
+            this.entriesPaused = false;
+            this.pauseReason = null;
+        }
         await this.enqueuePersist();
         return this.masterEnabled;
+    }
+
+    async setEntriesPaused(paused, reason = null) {
+        await this.load();
+        this.entriesPaused = Boolean(paused);
+        this.pauseReason = this.entriesPaused ? (reason || 'MANUAL_EXIT_ALL') : null;
+        await this.enqueuePersist();
+        return this.entriesPaused;
     }
 
     /** Sets every rule's own switch (used when the master is turned on with no rule switched on). */

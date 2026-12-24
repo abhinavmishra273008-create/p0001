@@ -146,7 +146,16 @@ describe('recording backtest with the real engines (worker thread)', () => {
         const out = await runRecordingBacktest({
             recording,
             algo1Rule: { ...DEFAULT_ALGO_RULE, id: 'a1' },
-            haHoldRule: { ...DEFAULT_HA_HOLD_RULE, id: 'h1' },
+            haHoldRule: {
+                ...DEFAULT_HA_HOLD_RULE,
+                id: 'h1',
+                maxEntriesPerDay: 5,
+                reentryDelaySec: 0,
+                haHold: { stopBufferPts: 2, targetPts: 0 }
+            },
+            haHoldSettings: {
+                risk: { ctc_enabled: true, ctc_trigger_points: 5, ctc_lock_points: 1 }
+            },
             instrument: { lotSize: 65 },
             seedBars
         });
@@ -161,9 +170,9 @@ describe('recording backtest with the real engines (worker thread)', () => {
         expect(a1[0].entryAt).toBe(istMs('10:00', 10) + 50);
 
         const hh = out.haHold.trades;
-        expect(hh[0]).toMatchObject({ entryPrice: 102, quantity: 65, open: false });
-        expect(out.haHold.events.some((e) => e.action === 'PHASE_TRANSITION' && e.reason === 'ARM_LEVEL_REACHED')).toBe(true);
-        expect(out.haHold.events.some((e) => e.action === 'PHASE_TRANSITION' && e.reason === 'COST_LEVEL_HIT')).toBe(true);
+        expect(hh[0]).toMatchObject({ entryPrice: 102, exitPrice: 103, exitReason: 'CTC_COST_EXIT', quantity: 65, open: false });
+        expect(out.haHold.events.some((e) => e.action === 'CTC_ARMED')).toBe(true);
+        expect(out.haHold.events.some((e) => e.action === 'EXIT' && e.reason === 'CTC_COST_EXIT')).toBe(true);
         expect(out.algo1.notes).toEqual([]);
     }, 60_000);
 
@@ -172,7 +181,13 @@ describe('recording backtest with the real engines (worker thread)', () => {
         const recording = { symbol: SYM, token: '58678', exchange: 'NFO', exchangeType: 2, source: 'ticks', day: '2026-12-18', ticks, seedBars: [] };
         const out = await runRecordingBacktest({
             recording,
-            haHoldRule: { ...DEFAULT_HA_HOLD_RULE, id: 'h1' },
+            haHoldRule: {
+                ...DEFAULT_HA_HOLD_RULE,
+                id: 'h1',
+                maxEntriesPerDay: 5,
+                reentryDelaySec: 0,
+                haHold: { stopBufferPts: 2, targetPts: 0 }
+            },
             haHoldSettings: { risk: { universal_profit_mode: 'PERCENT', universal_profit_value: 0.05 } },
             instrument: { lotSize: 65 },
             seedBars: [{ time: Math.floor(istMs('09:59') / 1000), open: 100, high: 100, low: 100, close: 100 }],

@@ -14,9 +14,8 @@ const envSchema = z.object({
     ANGELONE_CLIENT_CODE: z.string().min(1),
     ANGELONE_PIN: z.string().min(1),
     ANGELONE_TOTP_SECRET: z.string().min(1),
-    ACCOUNT_ENCRYPTION_KEY: z.string().min(32)
-        .refine((key) => !key.startsWith('generate-with'), 'replace the placeholder from .env.example with a generated key')
-        .optional(),
+    ACCOUNT_ENCRYPTION_KEY: z.string().min(32, 'ACCOUNT_ENCRYPTION_KEY is required and must be at least 32 characters')
+        .refine((key) => !key.startsWith('generate-with') && key !== 'change-this-encryption-key', 'replace the placeholder from .env.example with a generated key'),
     ENABLE_TRADING: z.string().default('false'),
     // Record every raw tick to .data/ticks/<SYMBOL>-<IST date>.jsonl for replay (scripts/replayTicks.js).
     TICK_RECORD: z.string().default('false'),

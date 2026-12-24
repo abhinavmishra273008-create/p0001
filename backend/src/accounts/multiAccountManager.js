@@ -312,6 +312,7 @@ export class MultiAccountManager extends EventEmitter {
             accountId: accountId || 'PRIMARY',
             status: success ? 'SUBMITTED' : 'REJECTED',
             orderId: response?.data?.orderid || response?.orderId || null,
+            fillPrice: Number(response?.data?.fillPrice || 0) || null,
             error: success ? null : (response?.message || 'Broker rejected order'),
             response
         };

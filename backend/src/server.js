@@ -48,7 +48,7 @@ const app = Fastify({
 });
 const sessionManager = new SessionManager();
 const accountStore = new SecureAccountStore({
-    encryptionKey: env.ACCOUNT_ENCRYPTION_KEY || crypto.createHash('sha256').update(env.COOKIE_SECRET).digest('hex')
+    encryptionKey: env.ACCOUNT_ENCRYPTION_KEY
 });
 const accountManager = new MultiAccountManager({
     store: accountStore,

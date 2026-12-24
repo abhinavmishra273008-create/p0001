@@ -117,13 +117,19 @@ export function pairTrades(tradeLog, lastPrice = 0) {
     const trades = [];
     const open = new Map();
     for (const row of Array.isArray(tradeLog) ? tradeLog : []) {
-        const key = String(row?.legKey || row?.ruleId || '');
+        const key = String(row?.tradeId || row?.legKey || row?.ruleId || '');
         if (row?.side === 'BUY') {
+            const fillPx = Number(row.fillPrice ?? row.price) || 0;
             const trade = {
-                legKey: key,
+                tradeId: row.tradeId || null,
+                legKey: row.legKey || key,
                 symbol: row.symbol,
-                entryAt: Number(row.time),
-                entryPrice: Number(row.price) || 0,
+                entryAt: Number(row.fillAt ?? row.time),
+                triggerAt: row.triggerAt ?? null,
+                orderSentAt: row.orderSentAt ?? null,
+                triggerPrice: row.triggerPrice ?? null,
+                entryPrice: fillPx,
+                slippage: row.slippage ?? null,
                 quantity: Number(row.quantity) || 0,
                 entryReason: row.reason || 'ENTRY',
                 exitAt: null,
@@ -138,11 +144,13 @@ export function pairTrades(tradeLog, lastPrice = 0) {
         } else if (row?.side === 'SELL' && open.has(key)) {
             const trade = open.get(key);
             open.delete(key);
-            trade.exitAt = Number(row.time);
-            trade.exitPrice = Number(row.price) || 0;
-            trade.exitReason = row.reason || 'EXIT';
+            const rawExit = row.fillPrice ?? row.price;
+            const hasExit = rawExit !== 'UNKNOWN' && Number.isFinite(Number(rawExit)) && Number(rawExit) > 0;
+            trade.exitAt = Number(row.fillAt ?? row.time);
+            trade.exitPrice = hasExit ? Number(rawExit) : null;
+            trade.exitReason = row.exitReason || row.reason || 'EXIT';
             trade.exitPhase = row.phase || null;
-            trade.pnl = round2((trade.exitPrice - trade.entryPrice) * trade.quantity);
+            trade.pnl = hasExit ? round2((trade.exitPrice - trade.entryPrice) * trade.quantity) : null;
             trade.open = false;
         }
     }
