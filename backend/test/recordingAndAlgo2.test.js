@@ -87,11 +87,8 @@ function createRig({ dir, haHoldSettings = {}, capital = 100_000 } = {}) {
         stateFile: path.join(dir, 'ha-hold-state.json')
     });
 
-    haHold.on('haHold:status', (status) => {
-        if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
-            const latest = status.tradeLog?.[status.tradeLog.length - 1];
-            if (latest) recorder.recordTradeEvent(latest, Date.now());
-        }
+    haHold.on('trade:recorded', (row) => {
+        recorder.recordTradeEvent(row, Date.now());
     });
 
     const pipeline = new AutomationPipeline({
@@ -196,6 +193,10 @@ describe('Task 1: Full-Day Backend Recording Fixes', () => {
             });
             await restarted.loadState();
             const openMs = istMs('09:20', 0);
+            // If feed starts DISCONNECTED before WS connects, displayStatus MUST be 'Reconnecting' (not 'Recording')
+            restarted.feedState = 'DISCONNECTED';
+            expect(restarted.getDisplayStatus(openMs)).toBe('Reconnecting');
+            restarted.recordFeedState('LIVE', openMs);
             expect(restarted.getDisplayStatus(openMs)).toBe('Recording');
             expect(restarted.getPinnedInstruments(openMs).map((p) => p.symbol)).toEqual([
                 'NIFTY22DEC2625750CE',

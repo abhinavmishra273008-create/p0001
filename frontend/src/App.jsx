@@ -577,6 +577,7 @@ export default function App() {
                         <ReplayDashboard
                             selectedSymbol={selectedSymbol || ''}
                             ticks={ticks}
+                            recorderState={recorderState}
                             subscribeChart={subscribeChart}
                             unsubscribeChart={unsubscribeChart}
                             addCandleListener={addCandleListener}

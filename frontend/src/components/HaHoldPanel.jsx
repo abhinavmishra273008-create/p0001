@@ -374,7 +374,7 @@ export function HaHoldPanel({
             schedule: { ...DEFAULT_RULE.schedule, ...(stored.schedule || {}) },
             entryTrigger: { ...DEFAULT_RULE.entryTrigger, ...(stored.entryTrigger || {}) },
             haHold: {
-                initialStopEnabled: stored.haHold?.initialStopEnabled !== false,
+                initialStopEnabled: stored.haHold?.initialStopEnabled ?? (stored.haHold?.stopBufferPts != null),
                 stopBufferPts: stored.haHold?.stopBufferPts ?? '',
                 targetPts: stored.haHold?.targetPts ?? 0
             }

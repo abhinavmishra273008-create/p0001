@@ -161,6 +161,7 @@ function EventsTable({ events }) {
 export function ReplayDashboard({
     selectedSymbol = '',
     ticks = {},
+    recorderState = null,
     subscribeChart,
     unsubscribeChart,
     addCandleListener
@@ -237,6 +238,24 @@ export function ReplayDashboard({
             // keep last status
         }
     };
+
+    useEffect(() => {
+        if (!recorderState || typeof recorderState !== 'object') return;
+        setRecStatus((prev) => ({
+            ...prev,
+            recording: recorderState.recording ?? prev.recording,
+            displayStatus: recorderState.displayStatus ?? prev.displayStatus,
+            feedState: recorderState.feedState ?? prev.feedState,
+            lastSavedAt: recorderState.lastSavedAt ?? prev.lastSavedAt,
+            recordedTicks: recorderState.recordedTicks ?? prev.recordedTicks,
+            recordedTrades: recorderState.recordedTrades ?? prev.recordedTrades,
+            gapsLogged: recorderState.gapsLogged ?? prev.gapsLogged,
+            buffered: recorderState.buffered ?? prev.buffered,
+            errors: recorderState.errors ?? prev.errors,
+            lastError: recorderState.lastError !== undefined ? recorderState.lastError : prev.lastError,
+            pinned: Array.isArray(recorderState.pinned) ? recorderState.pinned : prev.pinned
+        }));
+    }, [recorderState]);
 
     useEffect(() => {
         void refreshStatus();
@@ -495,7 +514,7 @@ export function ReplayDashboard({
             lineStyle: 'dashed',
             title: `Entry ₹${entryPx.toFixed(2)}`
         }];
-        if (open && Number(hh.stopBufferPts) >= 0) {
+        if (open && hh.initialStopEnabled !== false && hh.stopBufferPts != null && Number(hh.stopBufferPts) >= 0) {
             lines.push({ price: entryPx - Number(hh.stopBufferPts), color: '#f43f5e', lineWidth: 1, lineStyle: 'dashed', title: `Stop −${hh.stopBufferPts}` });
         }
         if (open && Number(hh.targetPts) > 0) {
@@ -885,7 +904,7 @@ export function ReplayDashboard({
                             )}
                             {applyAlgo2 && result?.rules?.haHold?.haHold && (
                                 <p className="text-[10px] text-slate-500">
-                                    Initial Stop buffer: {result.rules.haHold.haHold.stopBufferPts ?? 0} pts · Target: {result.rules.haHold.haHold.targetPts || 'off'}
+                                    Initial Stop: {result.rules.haHold.haHold.initialStopEnabled !== false && result.rules.haHold.haHold.stopBufferPts != null ? `${result.rules.haHold.haHold.stopBufferPts} pts` : 'off'} · Target: {result.rules.haHold.haHold.targetPts || 'off'}
                                 </p>
                             )}
                         </div>
@@ -895,6 +914,44 @@ export function ReplayDashboard({
                         <div className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-1.5 text-[11px] text-amber-200">
                             Logged {loaded.gaps.length} feed gap(s) in this recording (no interpolated/fake data).
                         </div>
+                    )}
+
+                    {loaded.recordedTrades?.length > 0 && (
+                        <details className="rounded-lg border border-emerald-500/30 bg-emerald-950/15 px-3 py-1.5 text-[11px] text-emerald-100">
+                            <summary className="cursor-pointer font-semibold">
+                                Recorded Live Trades &amp; Exits in File ({loaded.recordedTrades.length})
+                            </summary>
+                            <div className="mt-2 max-h-40 overflow-y-auto">
+                                <table className="w-full text-[11px]">
+                                    <thead>
+                                        <tr className="border-b border-slate-800 text-left text-slate-400">
+                                            <th className="py-1 pr-2">Time (IST)</th>
+                                            <th className="py-1 pr-2">Event</th>
+                                            <th className="py-1 pr-2">Strategy</th>
+                                            <th className="py-1 pr-2">Fill ₹</th>
+                                            <th className="py-1 pr-2">Qty</th>
+                                            <th className="py-1 pr-2">Net P&amp;L</th>
+                                            <th className="py-1">Exit Reason</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {loaded.recordedTrades.map((rt, idx) => (
+                                            <tr key={`${rt.rt}-${idx}`} className="border-b border-slate-800/50 text-slate-200">
+                                                <td className="py-0.5 pr-2 font-mono">{formatIstMs(rt.rt)}</td>
+                                                <td className="py-0.5 pr-2 font-bold">{rt.type} ({rt.side})</td>
+                                                <td className="py-0.5 pr-2 text-slate-400">{rt.strategyId || '—'}</td>
+                                                <td className="py-0.5 pr-2 font-mono">{rt.fillPrice === 'UNKNOWN' ? 'UNKNOWN' : (rt.fillPrice != null ? `₹${Number(rt.fillPrice).toFixed(2)}` : '—')}</td>
+                                                <td className="py-0.5 pr-2 font-mono">{rt.quantity ?? '—'}</td>
+                                                <td className={`py-0.5 pr-2 font-mono font-bold ${rt.netPnl != null ? pnlClass(rt.netPnl) : 'text-slate-400'}`}>
+                                                    {rt.netPnl != null ? money(rt.netPnl) : (rt.pnl != null ? money(rt.pnl) : '—')}
+                                                </td>
+                                                <td className="py-0.5 text-slate-300">{rt.exitReason || '—'}</td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </details>
                     )}
 
                     {/* Dual Replaying Charts */}

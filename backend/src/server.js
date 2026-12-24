@@ -148,6 +148,7 @@ async function restoreWatchlist() {
         const ref = instrumentService.getBySymbol(name);
         if (!ref) continue;
         watchlist.set(ref.symbol, ref);
+        tickRecorder.pinContract(ref);
         void streamClient.upsertSubscription(ref, 3).catch((error) => {
             logError('Watchlist subscription failed', { symbol: ref.symbol, error: error instanceof Error ? error.message : String(error) });
         });
@@ -261,6 +262,7 @@ const tickRecorder = new TickRecorder({
     stateFile: path.join(process.cwd(), '.data', 'recorder-state.json'),
     onStatusChange: (state) => broadcastRecorderStatus(state)
 });
+tickRecorder.feedState = feedHealthManager.getState().state;
 const automationPipeline = new AutomationPipeline({
     candleAggregator,
     signalManager,
@@ -817,6 +819,7 @@ async function bootstrap() {
         getWatchlist: () => Array.from(watchlist.values()),
         addToWatchlist: (symbolRef) => {
             watchlist.set(symbolRef.symbol, symbolRef);
+            tickRecorder.pinContract(symbolRef);
             broadcastWatchlist();
             if (Date.now() >= historicalCandleService.rateLimitedUntil) {
                 void historicalCandleService.getCandles({
