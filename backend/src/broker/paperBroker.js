@@ -1,4 +1,5 @@
 import { extractBidAskFromTick } from '../services/optionStrikeService.js';
+import { DEFAULT_NSE_OPTIONS_CHARGES, calculateOrderCharges, normalizeChargeRates } from '../../../shared/charges.js';
 
 const FNO_EXCHANGES = new Set(['NFO', 'BFO', 'MCX', 'CDS']);
 const VALID_ORDER_TYPES = new Set(['MARKET', 'LIMIT', 'STOPLOSS_LIMIT', 'STOPLOSS_MARKET']);
@@ -18,16 +19,19 @@ export class PaperBroker {
     startingBalance = 10000;
     virtualBalance = 10000;
     realizedPnl = 0;
+    chargesPaid = 0;
+    chargeRates = { ...DEFAULT_NSE_OPTIONS_CHARGES };
     // symbol -> { ltp, bid, ask, updatedAt }
     quotes = new Map();
     // orderid -> callback(order, fillPrice), for async / pending LIMIT orders.
     fillCallbacks = new Map();
     pendingTimers = new Set();
 
-    constructor(startingBalance = 10000, { instrumentService = null, simulation = {} } = {}) {
+    constructor(startingBalance = 10000, { instrumentService = null, simulation = {}, chargeRates = null } = {}) {
         this.startingBalance = Number(startingBalance || 10000);
         this.virtualBalance = this.startingBalance;
         this.instrumentService = instrumentService || null;
+        this.chargeRates = normalizeChargeRates(chargeRates);
         this.simulation = {
             fillDelayMs: Math.max(0, Number(simulation.fillDelayMs || 0)),
             partialFillRatio: simulation.partialFillRatio != null ? Number(simulation.partialFillRatio) : 1,
@@ -44,6 +48,11 @@ export class PaperBroker {
         return { ...this.simulation };
     }
 
+    setChargeRates(rates) {
+        this.chargeRates = normalizeChargeRates(rates);
+        return { ...this.chargeRates };
+    }
+
     async reset(startingBalance = 10000) {
         for (const timer of this.pendingTimers) clearTimeout(timer);
         this.pendingTimers.clear();
@@ -54,6 +63,7 @@ export class PaperBroker {
         this.startingBalance = startingBalance;
         this.virtualBalance = startingBalance;
         this.realizedPnl = 0;
+        this.chargesPaid = 0;
         this.fillCallbacks.clear();
         return this.getAccountSummary();
     }
@@ -345,6 +355,13 @@ export class PaperBroker {
         const execQty = Math.max(1, Number(filledQuantity || order.quantity));
         const tradeid = `TR-${order.orderid}`;
         const fillValue = fillPrice * execQty;
+        const chargeBreakdown = calculateOrderCharges({
+            side: order.transactiontype,
+            price: fillPrice,
+            quantity: execQty,
+            rates: this.chargeRates
+        });
+        this.chargesPaid = Math.round((this.chargesPaid + chargeBreakdown.total) * 100) / 100;
         const trade = {
             tradeid,
             orderid: order.orderid,
@@ -356,6 +373,8 @@ export class PaperBroker {
             price: fillPrice,
             quantity: execQty,
             tradevalue: fillValue,
+            charges: chargeBreakdown.total,
+            chargeBreakdown,
             filltime: Date.now()
         };
         this.trades.unshift(trade);
@@ -502,8 +521,11 @@ export class PaperBroker {
                 unrealizedPnl += (p.sellavgprice - (p.ltp || p.sellavgprice)) * Math.abs(net);
             }
         }
-        const totalPnl = this.realizedPnl + unrealizedPnl;
-        const currentBalance = this.virtualBalance + this.realizedPnl;
+        const grossDayPnl = this.realizedPnl + unrealizedPnl;
+        const chargesPaid = Math.round(this.chargesPaid * 100) / 100;
+        const netRealizedPnl = this.realizedPnl - chargesPaid;
+        const netDayPnl = grossDayPnl - chargesPaid;
+        const currentBalance = this.virtualBalance + netRealizedPnl;
 
         return {
             status: true,
@@ -515,11 +537,17 @@ export class PaperBroker {
                 balance: Math.round(currentBalance * 100) / 100,
                 usedMargin: 0,
                 availableFunds: Math.round(currentBalance * 100) / 100,
+                grossRealizedPnl: Math.round(this.realizedPnl * 100) / 100,
                 realizedPnl: Math.round(this.realizedPnl * 100) / 100,
+                netRealizedPnl: Math.round(netRealizedPnl * 100) / 100,
                 unrealizedPnl: Math.round(unrealizedPnl * 100) / 100,
-                dayPnl: Math.round(totalPnl * 100) / 100,
-                totalPnl: Math.round(totalPnl * 100) / 100,
-                chargesPaid: 0
+                grossDayPnl: Math.round(grossDayPnl * 100) / 100,
+                chargesPaid,
+                netDayPnl: Math.round(netDayPnl * 100) / 100,
+                // Universal Exit and displayed Day P&L use Net P&L (after statutory + brokerage charges)
+                dayPnl: Math.round(netDayPnl * 100) / 100,
+                totalPnl: Math.round(netDayPnl * 100) / 100,
+                chargeRates: { ...this.chargeRates }
             }
         };
     }

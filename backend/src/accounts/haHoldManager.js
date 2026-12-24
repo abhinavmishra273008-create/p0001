@@ -4,6 +4,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDebugEnabled, logDebug, logInfo, logWarn } from '../logger.js';
 import { candleDirection } from '../../../shared/indicators/candleColor.js';
+import { calculateOrderCharges, normalizeChargeRates, sumTradeLogCharges } from '../../../shared/charges.js';
 import { evaluateIndicatorState } from './indicatorEvaluator.js';
 import { marketableLimitPrice } from './signalManager.js';
 import {
@@ -1011,31 +1012,72 @@ export class HaHoldManager extends EventEmitter {
         return this.capitalLoading;
     }
 
-    dayPnl(priceFor = {}) {
-        let pnl = this.realizedPnlToday;
+    getChargeRates() {
+        const stored = this.indicatorStore?.getSettings?.('default', 'default')?.settings;
+        return normalizeChargeRates(stored?.charges || this.riskService?.getChargeRates?.() || null);
+    }
+
+    dayPnlBreakdown(priceFor = {}) {
+        const rates = this.getChargeRates();
+        let unrealized = 0;
+        let openExitCharges = 0;
         for (const entry of this.activeEntries.values()) {
             const sym = String(entry.symbol || '').toUpperCase();
             const ltp = Number(priceFor[sym]) || this.latestLtp(entry.symbol) || 0;
             if (!(ltp > 0)) continue;
             const dir = entry.side === 'SELL' ? -1 : 1;
-            pnl += dir * (ltp - Number(entry.initialPoint ?? entry.costPrice ?? 0)) * Number(entry.quantity || 0);
+            const qty = Number(entry.quantity || 0);
+            unrealized += dir * (ltp - Number(entry.initialPoint ?? entry.costPrice ?? 0)) * qty;
+            openExitCharges += calculateOrderCharges({
+                side: entry.side === 'SELL' ? 'BUY' : 'SELL',
+                price: ltp,
+                quantity: qty,
+                rates
+            }).total;
         }
-        return round2(pnl);
+        const grossDayPnl = round2(this.realizedPnlToday + unrealized);
+        const chargesPaid = sumTradeLogCharges(this.tradeLog, rates);
+        const totalCharges = round2(chargesPaid + openExitCharges);
+        const netDayPnl = round2(grossDayPnl - totalCharges);
+        return {
+            grossRealizedPnl: round2(this.realizedPnlToday),
+            unrealizedPnl: round2(unrealized),
+            grossDayPnl,
+            chargesPaid,
+            openExitCharges: round2(openExitCharges),
+            totalCharges,
+            netDayPnl
+        };
+    }
+
+    /** Universal Exit evaluates Net P&L (gross P&L minus brokerage + statutory charges). */
+    dayPnl(priceFor = {}) {
+        return this.dayPnlBreakdown(priceFor).netDayPnl;
     }
 
     checkUniversalReached(nowMs = Date.now(), priceFor = {}) {
         if (this.universalHit) return true;
         const target = this.universalProfitTarget();
         if (target == null) return false;
-        const pnl = this.dayPnl(priceFor);
+        const breakdown = this.dayPnlBreakdown(priceFor);
+        const pnl = breakdown.netDayPnl;
         if (pnl < target) return false;
         const { mode, value } = this.universalProfitSettings();
-        this.universalHit = { at: nowMs, pnl, target, mode, value };
+        this.universalHit = {
+            at: nowMs,
+            pnl,
+            grossPnl: breakdown.grossDayPnl,
+            charges: breakdown.totalCharges,
+            netPnl: pnl,
+            target,
+            mode,
+            value
+        };
         this.logEvaluation({
             level: 'info',
             nowMs,
             decision: 'UNIVERSAL_PROFIT_HIT',
-            reason: `DAY_PNL_${pnl.toFixed(2)}>=TARGET_${target.toFixed(2)}${mode === 'PERCENT' ? `(${value}%)` : ''}`
+            reason: `NET_PNL_${pnl.toFixed(2)}>=TARGET_${target.toFixed(2)}(gross=${breakdown.grossDayPnl.toFixed(2)},chg=${breakdown.totalCharges.toFixed(2)})${mode === 'PERCENT' ? `(${value}%)` : ''}`
         });
         void this.persistState();
         return true;
@@ -2199,6 +2241,7 @@ export class HaHoldManager extends EventEmitter {
         const entriesPaused = this.isEntriesPaused();
         const activeRuleCount = masterEnabled && !entriesPaused ? rules.filter((r) => r.enabled).length : 0;
         const up = this.universalProfitSettings();
+        const pnlStats = this.dayPnlBreakdown();
         return {
             ok: true,
             strategyId: this.strategyId,
@@ -2222,10 +2265,15 @@ export class HaHoldManager extends EventEmitter {
                 value: up.value,
                 targetRupees: this.universalProfitTarget(),
                 capital: this.dayCapital?.day === this.dayKey ? this.dayCapital.value : null,
-                dayPnl: this.dayPnl(),
+                dayPnl: pnlStats.netDayPnl,
+                grossDayPnl: pnlStats.grossDayPnl,
+                chargesPaid: pnlStats.totalCharges,
+                netDayPnl: pnlStats.netDayPnl,
                 realizedPnl: this.realizedPnlToday,
-                reached: this.universalHit
+                reached: this.universalHit,
+                hit: this.universalHit
             },
+            chargeRates: this.getChargeRates(),
             settings: this.getStrategySettings(),
             rules,
             risk: this.riskService?.getStatus?.() || null

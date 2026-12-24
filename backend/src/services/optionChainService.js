@@ -371,7 +371,8 @@ export class OptionChainService {
                 gamma: greeks.gamma,
                 vega: greeks.vega,
                 moneyness,
-                estimated: !hasLive && !hasQuote
+                estimated: !hasLive && !hasQuote,
+                tradable: hasLive || hasQuote
             };
         };
 
@@ -408,11 +409,14 @@ export class OptionChainService {
             }
         }
 
+        const hasEstimatedValues = spotSource === 'estimated'
+            || visibleStrikes.some((s) => s.call?.estimated || s.put?.estimated);
         return {
             ok: true,
             underlying: targetUnderlying,
             spotPrice: +spotPrice.toFixed(2),
             spotSource,
+            hasEstimatedValues,
             lastUpdated: now,
             expiry: selectedExpiry,
             expiries,

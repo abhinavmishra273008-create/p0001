@@ -191,11 +191,13 @@ describe('recording backtest with the real engines (worker thread)', () => {
             haHoldSettings: { risk: { universal_profit_mode: 'PERCENT', universal_profit_value: 0.05 } },
             instrument: { lotSize: 65 },
             seedBars: [{ time: Math.floor(istMs('09:59') / 1000), open: 100, high: 100, low: 100, close: 100 }],
-            capital: 1_000_000 // 0.05 % = ₹500; (110 - 102) x 65 = ₹520 reaches it
+            capital: 1_000_000 // 0.05 % = ₹500 net; at 110 gross=₹520 but net=₹456 (<₹500); at 111 gross=₹585, net=₹521 >= ₹500!
         });
         expect(out.capital).toBe(1_000_000);
         expect(out.haHold.trades).toHaveLength(1);
-        expect(out.haHold.trades[0]).toMatchObject({ entryPrice: 102, exitPrice: 110, exitReason: 'HA_UNIVERSAL_PROFIT', pnl: 520 });
+        expect(out.haHold.trades[0]).toMatchObject({ entryPrice: 102, exitPrice: 111, exitReason: 'HA_UNIVERSAL_PROFIT', grossPnl: 585 });
+        expect(out.haHold.trades[0].charges).toBeGreaterThan(60);
+        expect(out.haHold.trades[0].netPnl).toBeGreaterThanOrEqual(500);
         expect(out.haHold.events.some((e) => e.action === 'UNIVERSAL_PROFIT_HIT')).toBe(true);
     }, 60_000);
 

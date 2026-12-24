@@ -73,7 +73,15 @@ function noTradeHint(result, rule) {
 
 function StatGrid({ stats }) {
     return (
-        <div className="grid grid-cols-3 gap-2 text-[11px]">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+            <div>
+                <span className="text-slate-400">Gross P&amp;L</span>
+                <div className={`font-mono font-bold ${pnlClass(stats.grossPnl ?? stats.netPnl)}`}>{money(stats.grossPnl ?? stats.netPnl)}</div>
+            </div>
+            <div>
+                <span className="text-slate-400">Charges</span>
+                <div className="font-mono font-bold text-amber-300">₹{Number(stats.charges || 0).toFixed(2)}</div>
+            </div>
             <div>
                 <span className="text-slate-400">Net P&amp;L</span>
                 <div className={`font-mono font-bold ${pnlClass(stats.netPnl)}`}>{money(stats.netPnl)}</div>
@@ -81,12 +89,6 @@ function StatGrid({ stats }) {
             <div>
                 <span className="text-slate-400">Trades / Win%</span>
                 <div className="font-mono font-bold text-slate-100">{stats.totalTrades} ({stats.winRate}%)</div>
-            </div>
-            <div>
-                <span className="text-slate-400">Position</span>
-                <div className="font-mono font-bold text-amber-200 truncate">
-                    {stats.open ? `IN ₹${Number(stats.open.entryPrice).toFixed(2)} (${money(stats.open.pnl)})` : 'FLAT'}
-                </div>
             </div>
         </div>
     );
@@ -104,8 +106,10 @@ function TradesTable({ trades, showPhase = false }) {
                         <th className="py-1 pr-2">Buy ₹</th>
                         <th className="py-1 pr-2">Sell ₹</th>
                         <th className="py-1 pr-2">Qty</th>
-                        <th className="py-1 pr-2">P&amp;L</th>
-                        <th className="py-1">Exit reason{showPhase ? ' (phase)' : ''}</th>
+                        <th className="py-1 pr-2">Gross</th>
+                        <th className="py-1 pr-2">Charges</th>
+                        <th className="py-1 pr-2">Net P&amp;L</th>
+                        <th className="py-1">Exit reason</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -116,10 +120,11 @@ function TradesTable({ trades, showPhase = false }) {
                             <td className="py-1 pr-2 font-mono">₹{Number(t.entryPrice).toFixed(2)}</td>
                             <td className="py-1 pr-2 font-mono">{t.open ? `(₹${Number(t.lastPrice).toFixed(2)})` : `₹${Number(t.exitPrice).toFixed(2)}`}</td>
                             <td className="py-1 pr-2 font-mono">{t.quantity}</td>
-                            <td className={`py-1 pr-2 font-mono font-bold ${pnlClass(t.pnl)}`}>{money(t.pnl)}</td>
+                            <td className={`py-1 pr-2 font-mono ${pnlClass(t.grossPnl ?? t.pnl)}`}>{money(t.grossPnl ?? t.pnl)}</td>
+                            <td className="py-1 pr-2 font-mono text-amber-300">₹{Number(t.charges || 0).toFixed(2)}</td>
+                            <td className={`py-1 pr-2 font-mono font-bold ${pnlClass(t.netPnl ?? t.pnl)}`}>{money(t.netPnl ?? t.pnl)}</td>
                             <td className="py-1 text-slate-400">
                                 {t.open ? 'still open' : reasonText(t.exitReason)}
-                                {showPhase && t.exitPhase ? ` (${t.exitPhase})` : ''}
                             </td>
                         </tr>
                     ))}

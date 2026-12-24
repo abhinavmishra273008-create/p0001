@@ -525,7 +525,11 @@ describe('Algo 2 – Unified Original-Price Strategy (Paper Mode)', () => {
 
             await rig.feedTick(sym, 100, istMs('09:21', 1));
             await rig.feedTick(sym, 102, istMs('09:21', 5)); // BUY 75 @ 102
-            await rig.feedTick(sym, 110, istMs('09:21', 20)); // +8 * 75 = ₹600 -> HA_UNIVERSAL_PROFIT!
+            // At 110: Gross = +₹600, Net = ~₹534 (< ₹600 after brokerage+STT+NSE+GST) -> keeps holding!
+            await rig.feedTick(sym, 110, istMs('09:21', 15));
+            expect(rig.haHold.activeEntries.has('hh-1')).toBe(true);
+            // At 111: Gross = +₹675, Net = ~₹609 >= ₹600 -> HA_UNIVERSAL_PROFIT fires on NET P&L!
+            await rig.feedTick(sym, 111, istMs('09:21', 20));
 
             expect(rig.haHold.activeEntries.has('hh-1')).toBe(false);
             expect(rig.haHold.ruleStates.get('hh-1')).toBe(PROFIT_TARGET_DONE);

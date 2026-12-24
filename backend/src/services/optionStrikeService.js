@@ -202,20 +202,35 @@ export async function resolveOptionContractByDelta({
     let chainRows = [];
     let chainSpot = Number(spotPrice || 0);
     let chainAtm = 0;
+    let chainHadOnlyEstimated = false;
     if (optionChainService?.getOptionChain) {
         try {
             const chain = await optionChainService.getOptionChain(underlying, expiry, 12);
             const rows = Array.isArray(chain?.rows) && chain.rows.length > 0
                 ? chain.rows
                 : (Array.isArray(chain?.strikes) ? chain.strikes : []);
+            const isEstimatedSpot = chain?.spotSource === 'estimated';
             if (rows.length > 0) {
-                chainRows = rows;
-                if (Number(chain.spotPrice) > 0) chainSpot = Number(chain.spotPrice);
-                if (Number(chain.atmStrike) > 0) chainAtm = Number(chain.atmStrike);
+                const liveRows = rows.filter((row) => {
+                    const leg = type === 'CE' ? (row.ce || row.call) : (row.pe || row.put);
+                    return leg && leg.estimated !== true;
+                });
+                if (liveRows.length > 0 && !isEstimatedSpot) {
+                    chainRows = liveRows;
+                    if (Number(chain.spotPrice) > 0) chainSpot = Number(chain.spotPrice);
+                    if (Number(chain.atmStrike) > 0) chainAtm = Number(chain.atmStrike);
+                } else if (isEstimatedSpot || liveRows.length === 0) {
+                    // Never trade on estimated option chain values!
+                    chainHadOnlyEstimated = true;
+                }
             }
         } catch {
-            // Fall back to Black-Scholes delta over instrument directory
+            // Fall back to Black-Scholes delta over instrument directory only when live spotPrice is provided
         }
+    }
+
+    if (chainHadOnlyEstimated && !(Number(spotPrice) > 0)) {
+        return { ok: false, error: `ESTIMATED_OPTION_DATA_BLOCKED: option chain for ${underlying} contains only estimated values (no live quote); trading blocked.` };
     }
 
     if (chainRows.length > 0) {

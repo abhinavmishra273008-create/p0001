@@ -360,11 +360,20 @@ export function OptionChain({
                 </div>
             </div>
 
+            {/* Estimated data safety banner: never trade on estimated option chain values */}
+            {(chainData?.spotSource === 'estimated' || chainData?.hasEstimatedValues) && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-950/35 px-3 py-2 text-xs text-amber-200">
+                    <strong>ESTIMATED OPTION CHAIN DATA</strong> — {chainData?.spotSource === 'estimated' ? 'Spot price and ' : ''}some contract premiums marked <span className="rounded bg-amber-500/25 px-1 font-bold text-amber-300">EST</span> are model estimates (no live quote yet). Display only — trading and automation on estimated rows are blocked.
+                </div>
+            )}
+
             {/* F&O Analytics Summary Cards */}
             {chainData && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="panel p-3 border-cyan-500/20">
-                        <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">{underlying} Spot</div>
+                        <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">
+                            {underlying} Spot {chainData.spotSource === 'estimated' && <span className="ml-1 rounded bg-amber-500/25 px-1 py-0.2 text-[9px] font-bold text-amber-300">EST</span>}
+                        </div>
                         <div className="text-xl font-bold text-cyan-400 mt-1">₹{chainData.spotPrice?.toLocaleString('en-IN')}</div>
                         <div className="text-[10px] text-slate-500">ATM: ₹{chainData.atmStrike}</div>
                     </div>
@@ -411,9 +420,15 @@ export function OptionChain({
                                         <h3 className="font-bold text-slate-100 text-sm">
                                             {activeContract.symbol}
                                         </h3>
-                                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 animate-pulse">
-                                            ● LIVE
-                                        </span>
+                                        {activeContract.estimated ? (
+                                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                                ESTIMATED (NO LIVE QUOTE · TRADE BLOCKED)
+                                            </span>
+                                        ) : (
+                                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 animate-pulse">
+                                                ● LIVE
+                                            </span>
+                                        )}
                                         {activeContract.moneyness && (
                                             <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
                                                 activeContract.moneyness === 'ATM'
@@ -466,16 +481,20 @@ export function OptionChain({
                                     )}
                                     {onTradeOption && (
                                         <button
-                                            onClick={() => onTradeOption(activeContract.symbol, 'BUY', activeContract.lotSize || 1, activeContract.ltp)}
-                                            className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors"
+                                            disabled={Boolean(activeContract.estimated)}
+                                            onClick={() => !activeContract.estimated && onTradeOption(activeContract.symbol, 'BUY', activeContract.lotSize || 1, activeContract.ltp)}
+                                            title={activeContract.estimated ? 'Estimated price — trading blocked until live quote arrives' : undefined}
+                                            className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                                         >
-                                            Buy {activeContract.symbol.endsWith('PE') ? 'Put' : 'Call'}
+                                            {activeContract.estimated ? 'Estimated (Blocked)' : `Buy ${activeContract.symbol.endsWith('PE') ? 'Put' : 'Call'}`}
                                         </button>
                                     )}
                                     {onAutomateOption && (
                                         <button
                                             type="button"
-                                            onClick={() => onAutomateOption({
+                                            disabled={Boolean(activeContract.estimated)}
+                                            title={activeContract.estimated ? 'Estimated price — automation blocked until live quote arrives' : undefined}
+                                            onClick={() => !activeContract.estimated && onAutomateOption({
                                                 underlying,
                                                 expiry: selectedExpiry,
                                                 optionType: activeContract.symbol.endsWith('PE') ? 'PE' : 'CE',
@@ -484,7 +503,7 @@ export function OptionChain({
                                                 token: activeContract.token,
                                                 exchange: activeContract.exchange || 'NFO'
                                             })}
-                                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1.5 text-xs font-bold text-cyan-300"
+                                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1.5 text-xs font-bold text-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed"
                                         >
                                             ⚡ Automate
                                         </button>
@@ -677,6 +696,11 @@ export function OptionChain({
                                                             </span>
                                                         )}
                                                         <LivePrice value={c?.ltp} />
+                                                        {c?.estimated && (
+                                                            <span className="text-[9px] font-bold px-1 rounded bg-amber-500/25 text-amber-300 border border-amber-500/40" title="Estimated model value (no live quote) — cannot trade">
+                                                                EST
+                                                            </span>
+                                                        )}
                                                     </div>
                                                     {c?.change != null && (
                                                         <div className="text-[9px] font-medium tabular-nums opacity-90">{formatPct(c.changePct)}</div>
@@ -696,7 +720,8 @@ export function OptionChain({
                                                             {onAutomateOption && (
                                                                 <button
                                                                     type="button"
-                                                                    onClick={() => onAutomateOption({
+                                                                    disabled={Boolean(c.estimated)}
+                                                                    onClick={() => !c.estimated && onAutomateOption({
                                                                         underlying,
                                                                         expiry: selectedExpiry,
                                                                         optionType: 'CE',
@@ -705,8 +730,8 @@ export function OptionChain({
                                                                         token: c.token,
                                                                         exchange: c.exchange || 'NFO'
                                                                     })}
-                                                                    className="text-[10px] text-amber-300 hover:text-amber-200 px-1 py-0.5 rounded bg-amber-950/50 border border-amber-700/40"
-                                                                    title={`Automate ${c.symbol}`}
+                                                                    className="text-[10px] text-amber-300 hover:text-amber-200 px-1 py-0.5 rounded bg-amber-950/50 border border-amber-700/40 disabled:opacity-30 disabled:cursor-not-allowed"
+                                                                    title={c.estimated ? 'Estimated price — trading blocked' : `Automate ${c.symbol}`}
                                                                 >
                                                                     ⚡
                                                                 </button>
@@ -737,7 +762,8 @@ export function OptionChain({
                                                             {onAutomateOption && (
                                                                 <button
                                                                     type="button"
-                                                                    onClick={() => onAutomateOption({
+                                                                    disabled={Boolean(p.estimated)}
+                                                                    onClick={() => !p.estimated && onAutomateOption({
                                                                         underlying,
                                                                         expiry: selectedExpiry,
                                                                         optionType: 'PE',
@@ -746,8 +772,8 @@ export function OptionChain({
                                                                         token: p.token,
                                                                         exchange: p.exchange || 'NFO'
                                                                     })}
-                                                                    className="text-[10px] text-amber-300 hover:text-amber-200 px-1 py-0.5 rounded bg-amber-950/50 border border-amber-700/40"
-                                                                    title={`Automate ${p.symbol}`}
+                                                                    className="text-[10px] text-amber-300 hover:text-amber-200 px-1 py-0.5 rounded bg-amber-950/50 border border-amber-700/40 disabled:opacity-30 disabled:cursor-not-allowed"
+                                                                    title={p.estimated ? 'Estimated price — trading blocked' : `Automate ${p.symbol}`}
                                                                 >
                                                                     ⚡
                                                                 </button>
@@ -762,6 +788,11 @@ export function OptionChain({
                                                     title={p ? `${p.symbol} day change ${formatSigned(p.change)} ${formatPct(p.changePct)}` : undefined}
                                                 >
                                                     <div className="flex items-center justify-center gap-1">
+                                                        {p?.estimated && (
+                                                            <span className="text-[9px] font-bold px-1 rounded bg-amber-500/25 text-amber-300 border border-amber-500/40" title="Estimated model value (no live quote) — cannot trade">
+                                                                EST
+                                                            </span>
+                                                        )}
                                                         <LivePrice value={p?.ltp} />
                                                         {p?.moneyness && (
                                                             <span className={`text-[9px] font-bold px-1 rounded ${

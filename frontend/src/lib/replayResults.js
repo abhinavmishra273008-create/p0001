@@ -13,6 +13,8 @@ export const barEndMs = (sec) => (Number(sec) + 60) * 1000;
 export const EXIT_REASON_TEXT = {
     ALGO_EXIT_TRIGGER: 'Exit rule',
     SL_HIT: 'Stop loss',
+    INITIAL_STOP: 'Initial stop',
+    PROFIT_TARGET_HIT: 'Profit target',
     CTC_COST_EXIT: 'Cost-to-cost',
     PROFIT_LOCK_EXIT: 'Profit lock',
     SQUARE_OFF_TIME: 'Square-off time',
@@ -20,10 +22,6 @@ export const EXIT_REASON_TEXT = {
     MANUAL_RISK_EXIT: 'Exit all',
     RISK_FORCE_EXIT: 'Risk exit',
     POSITION_CLOSED: 'Position closed',
-    HA_PREARM_RED: 'HA red before arm',
-    HA_HOLD_COST_RED: 'Cost level hit (HA red)',
-    HA_HOLD_RED_AFTER_COST: 'HA red after cost',
-    HA_POSTCOST_SL: 'Hard SL after cost',
     HA_UNIVERSAL_PROFIT: 'Algo 2 universal profit'
 };
 
@@ -61,18 +59,26 @@ export function tradeStats(trades) {
     const closed = (trades || []).filter((t) => !t.open);
     const openTrades = (trades || []).filter((t) => t.open);
     let equity = 0;
+    let totalCharges = 0;
     let peak = 0;
     let maxDrawdown = 0;
     let wins = 0;
     let losses = 0;
     for (const t of closed) {
-        equity += Number(t.pnl) || 0;
-        if (equity > peak) peak = equity;
-        maxDrawdown = Math.max(maxDrawdown, peak - equity);
-        if (t.pnl > 0) wins += 1;
-        else if (t.pnl < 0) losses += 1;
+        const gross = Number(t.grossPnl ?? t.pnl) || 0;
+        const chg = Number(t.charges) || 0;
+        equity += gross;
+        totalCharges += chg;
+        const netSoFar = equity - totalCharges;
+        if (netSoFar > peak) peak = netSoFar;
+        maxDrawdown = Math.max(maxDrawdown, peak - netSoFar);
+        if ((t.netPnl ?? gross) > 0) wins += 1;
+        else if ((t.netPnl ?? gross) < 0) losses += 1;
     }
     const openPnl = openTrades.reduce((sum, t) => sum + (Number(t.pnl) || 0), 0);
+    const openCharges = openTrades.reduce((sum, t) => sum + (Number(t.charges) || 0), 0);
+    const grossPnl = round2(equity + openPnl);
+    const charges = round2(totalCharges + openCharges);
     return {
         totalTrades: closed.length,
         wins,
@@ -80,7 +86,9 @@ export function tradeStats(trades) {
         winRate: closed.length ? Number(((wins / closed.length) * 100).toFixed(1)) : 0,
         realizedPnl: round2(equity),
         openPnl: round2(openPnl),
-        netPnl: round2(equity + openPnl),
+        grossPnl,
+        charges,
+        netPnl: round2(grossPnl - charges),
         maxDrawdown: round2(maxDrawdown),
         open: openTrades[0] || null
     };

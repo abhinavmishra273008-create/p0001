@@ -883,7 +883,8 @@ export class CentralSignalManager extends EventEmitter {
         if (!(spotPrice > 0) && this.optionChainService?.getOptionChain && sel.mode !== 'EXACT_STRIKE') {
             try {
                 const chain = await this.optionChainService.getOptionChain(underlying, expiry, 12);
-                if (Number(chain?.spotPrice) > 0) {
+                // Never trade on estimated option chain spot values!
+                if (Number(chain?.spotPrice) > 0 && chain?.spotSource !== 'estimated') {
                     spotPrice = Number(chain.spotPrice);
                 }
             } catch {

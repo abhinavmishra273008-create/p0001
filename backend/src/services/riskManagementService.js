@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { calculateOrderCharges, normalizeChargeRates } from '../../../shared/charges.js';
 
 // Exit retry pacing: a refused exit retries after 2s; an exit with an unknown outcome is
 // re-checked against broker positions after their 5s cache has expired.
@@ -59,6 +60,9 @@ export class RiskManagementService extends EventEmitter {
         this.dayKey = istDayKey();
         this.lastUniversalCheck = 0;
         this.lastDayPnl = 0;
+        this.lastGrossDayPnl = 0;
+        this.lastChargesPaid = 0;
+        this.chargeRates = normalizeChargeRates();
         this.eventLog = [];
 
         this.stateFile = path.join(process.cwd(), '.data', 'risk-state.json');
@@ -275,11 +279,25 @@ export class RiskManagementService extends EventEmitter {
             consecutiveSlHits: this.consecutiveSlHits,
             dayKey: this.dayKey,
             dayPnl: Number(dayPnl.toFixed(2)),
+            grossDayPnl: Number((this.lastGrossDayPnl || dayPnl).toFixed(2)),
+            chargesPaid: Number((this.lastChargesPaid || 0).toFixed(2)),
+            netDayPnl: Number(dayPnl.toFixed(2)),
+            chargeRates: this.getChargeRates(),
             positions,
             pendingExits: Array.from(this.pendingExits.values()),
             settings: this.getSettings(),
             events: this.eventLog.slice(0, 100)
         };
+    }
+
+    getChargeRates() {
+        const stored = this.settingsStore?.getSettings?.('default', 'default')?.settings;
+        return normalizeChargeRates(stored?.charges || this.chargeRates);
+    }
+
+    setChargeRates(rates) {
+        this.chargeRates = normalizeChargeRates(rates);
+        return { ...this.chargeRates };
     }
 
     record(type, message, extra = {}) {
@@ -1020,22 +1038,50 @@ export class RiskManagementService extends EventEmitter {
         const settings = this.getSettings();
         if (!settings.ue_enabled) return;
 
-        let dayPnl = 0;
+        let grossDayPnl = 0;
+        let chargesPaid = 0;
+        let netDayPnl = 0;
         let capital = 0;
         const snapshot = this.accountService?.getSnapshot?.();
+        const rates = this.getChargeRates();
         try {
             const summary = await this.brokerRouter?.getAccountSummary?.();
-            // Paper reports dayPnl directly; live returns the position rows, made live here.
-            const livePnl = summary?.data?.dayPnl == null ? this.liveDayPnlFromPositions(summary?.positions) : null;
-            dayPnl = Number(summary?.data?.dayPnl ?? livePnl ?? summary?.dayPnl ?? 0);
-            if (!Number.isFinite(dayPnl) || (dayPnl === 0 && livePnl == null)) {
-                dayPnl = Number(snapshot?.dayPnl || 0);
+            // Paper already reports grossDayPnl, chargesPaid, and netDayPnl; live returns position rows.
+            if (summary?.data?.netDayPnl != null) {
+                grossDayPnl = Number(summary.data.grossDayPnl ?? summary.data.dayPnl ?? 0);
+                chargesPaid = Number(summary.data.chargesPaid ?? 0);
+                netDayPnl = Number(summary.data.netDayPnl);
+            } else {
+                const livePnl = summary?.data?.dayPnl == null ? this.liveDayPnlFromPositions(summary?.positions) : null;
+                grossDayPnl = Number(summary?.data?.dayPnl ?? livePnl ?? summary?.dayPnl ?? 0);
+                if (!Number.isFinite(grossDayPnl) || (grossDayPnl === 0 && livePnl == null)) {
+                    grossDayPnl = Number(snapshot?.dayPnl || 0);
+                }
+                chargesPaid = Number(summary?.data?.chargesPaid || 0);
+                // If live broker does not report charges directly, estimate charges on open positions' entry leg
+                if (chargesPaid === 0 && Array.isArray(summary?.positions?.data)) {
+                    for (const row of summary.positions.data) {
+                        const buyQty = Math.abs(Number(row?.buyqty || 0));
+                        const buyPx = Number(row?.buyavgprice || 0);
+                        const sellQty = Math.abs(Number(row?.sellqty || 0));
+                        const sellPx = Number(row?.sellavgprice || 0);
+                        if (buyQty > 0 && buyPx > 0) chargesPaid += calculateOrderCharges({ side: 'BUY', price: buyPx, quantity: buyQty, rates }).total;
+                        if (sellQty > 0 && sellPx > 0) chargesPaid += calculateOrderCharges({ side: 'SELL', price: sellPx, quantity: sellQty, rates }).total;
+                    }
+                    chargesPaid = Math.round(chargesPaid * 100) / 100;
+                }
+                netDayPnl = Math.round((grossDayPnl - chargesPaid) * 100) / 100;
             }
             capital = capitalFromSummary(summary, snapshot);
         } catch {
-            dayPnl = Number(snapshot?.dayPnl || 0);
+            grossDayPnl = Number(snapshot?.dayPnl || 0);
+            netDayPnl = grossDayPnl;
             capital = Number(snapshot?.margin?.netMargin ?? snapshot?.margin?.availableCash ?? 0);
         }
+        // Universal Exit evaluates Net P&L (gross P&L minus brokerage + statutory charges).
+        const dayPnl = netDayPnl;
+        this.lastGrossDayPnl = grossDayPnl;
+        this.lastChargesPaid = chargesPaid;
         this.lastDayPnl = dayPnl;
 
         const maxLoss = Number(settings.ue_max_loss || 0);
@@ -1049,8 +1095,11 @@ export class RiskManagementService extends EventEmitter {
         if (!lossHit && !profitHit) return;
 
         const reason = lossHit ? 'UNIVERSAL_MAX_LOSS' : 'UNIVERSAL_MAX_PROFIT';
-        this.record(reason, `Universal exit triggered; day P&L is ₹${dayPnl.toFixed(2)}`, {
+        this.record(reason, `Universal exit triggered; net day P&L is ₹${dayPnl.toFixed(2)} (gross ₹${grossDayPnl.toFixed(2)}, charges ₹${chargesPaid.toFixed(2)})`, {
             dayPnl,
+            grossDayPnl,
+            chargesPaid,
+            netDayPnl: dayPnl,
             maxLoss,
             maxProfit,
             profitMode,

@@ -69,26 +69,6 @@ const DEFAULT_STRATEGY_RISK = {
 const FALLBACK_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
 const MONEYNESS_OPTIONS = ['ITM5', 'ITM4', 'ITM3', 'ITM2', 'ITM1', 'ATM', 'OTM1', 'OTM2', 'OTM3', 'OTM4', 'OTM5'];
 
-const PHASE_BADGE = {
-    PRE_ARM: { label: 'PHASE A · PRE_ARM', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' },
-    HOLD: { label: 'PHASE B · HOLD (ARMED)', cls: 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300' },
-    NORMAL: { label: 'PHASE C · NORMAL (POST-COST)', cls: 'border-rose-500/40 bg-rose-500/15 text-rose-300' }
-};
-
-const REASON_LABELS = {
-    HA_GREEN_TICK: 'HA Green Tick',
-    HA_GREEN_CLOSE: 'HA Green Close',
-    HA_PREARM_RED: 'Pre-Arm HA Red',
-    SL_HIT: 'Stop Loss',
-    HA_HOLD_COST_RED: 'Cost Hit (HA Red)',
-    HA_HOLD_RED_AFTER_COST: 'Post-Cost HA Red',
-    HA_POSTCOST_SL: 'Post-Cost Hard SL',
-    PROFIT_LOCK_EXIT: 'Profit Lock',
-    SQUARE_OFF_TIME: 'Square-Off',
-    UNIVERSAL_EXIT: 'Universal Exit',
-    MANUAL_RISK_EXIT: 'Exit All'
-};
-
 const sameSym = (a, b) => String(a || '').toUpperCase() === String(b || '').toUpperCase();
 const formatTime = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' });
 
@@ -760,12 +740,14 @@ export function HaHoldPanel({
     const up = status.universalProfit || null;
     const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
     const universalNote = !(universalValue > 0)
-        ? 'Off (0). All Algo 2 trades today; closes them all and stops Algo 2 for the day.'
+        ? 'Off (0). Uses Net P&L (gross − charges) across all Algo 2 trades today.'
         : up?.hit
-            ? `Reached at ${formatTime(up.hit.at)} (${inr(up.hit.pnl)}). Algo 2 stopped for today.`
+            ? `Reached at ${formatTime(up.hit.at)} (Net ${inr(up.hit.pnl)}). Algo 2 stopped for today.`
             : universalMode === 'PERCENT'
-                ? (up?.target != null ? `${universalValue}% of ${inr(up.capital)} = ${inr(up.target)} · today ${inr(up.dayPnl)}` : `${universalValue}% of capital (capital not read yet)`)
-                : `Today ${inr(up?.dayPnl)} of ${inr(universalValue)}`;
+                ? (up?.targetRupees != null
+                    ? `${universalValue}% of ${inr(up.capital)} = ${inr(up.targetRupees)} · Net ${inr(up.netDayPnl ?? up.dayPnl)} (Gross ${inr(up.grossDayPnl)}, Chg ${inr(up.chargesPaid)})`
+                    : `${universalValue}% of capital (capital not read yet)`)
+                : `Net ${inr(up?.netDayPnl ?? up?.dayPnl)} of ${inr(universalValue)} (Gross ${inr(up?.grossDayPnl)}, Chg ${inr(up?.chargesPaid)})`;
     const masterOn = Boolean(status.masterEnabled ?? status.enabled);
     const savedRules = Array.isArray(status.rules) ? status.rules : [];
 
@@ -1052,6 +1034,9 @@ export function HaHoldPanel({
                                 {Number(chainData?.spotPrice) > 0 && (
                                     <span className="font-mono text-slate-300">
                                         Spot: <strong className="text-slate-100">₹{Number(chainData.spotPrice).toFixed(2)}</strong>
+                                        {chainData?.spotSource === 'estimated' && (
+                                            <span className="ml-1 rounded bg-amber-500/25 px-1 text-[9px] font-bold text-amber-300">EST · NO TRADE</span>
+                                        )}
                                     </span>
                                 )}
                                 {Number(chainData?.atmStrike) > 0 && (
@@ -1130,17 +1115,20 @@ export function HaHoldPanel({
                                                         </td>
                                                         <td className={`py-1 px-2 text-right font-mono font-semibold text-emerald-300 ${ceSelected ? 'bg-emerald-500/15' : ''}`}>
                                                             {row.call?.ltp > 0 ? `₹${Number(row.call.ltp).toFixed(2)}` : '—'}
+                                                            {row.call?.estimated && <span className="ml-1 rounded bg-amber-500/25 px-1 text-[9px] font-bold text-amber-300">EST</span>}
                                                         </td>
                                                         <td className={`py-1 px-1.5 text-center ${ceSelected ? 'bg-emerald-500/15' : ''}`}>
                                                             {row.call && (
                                                                 <button
                                                                     type="button"
+                                                                    disabled={Boolean(row.call.estimated)}
                                                                     onClick={() => {
+                                                                        if (row.call.estimated) return;
                                                                         updateStrike({ mode: 'EXACT_STRIKE', strikePrice: row.strikePrice, optionType: 'CE' });
                                                                         setSelectedChartLeg('CE');
                                                                     }}
-                                                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${ceSelected ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-emerald-300 hover:bg-emerald-500/30'}`}
-                                                                    title={`Select ${row.call.symbol} (CE)`}
+                                                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold disabled:opacity-35 disabled:cursor-not-allowed ${ceSelected ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-emerald-300 hover:bg-emerald-500/30'}`}
+                                                                    title={row.call.estimated ? 'Estimated price — cannot trade without live quote' : `Select ${row.call.symbol} (CE)`}
                                                                 >
                                                                     CE
                                                                 </button>
@@ -1151,8 +1139,9 @@ export function HaHoldPanel({
                                                         <td className="py-1 px-2 text-center bg-slate-900/70">
                                                             <button
                                                                 type="button"
+                                                                disabled={Boolean(row.call?.estimated && row.put?.estimated)}
                                                                 onClick={() => updateStrike({ mode: 'EXACT_STRIKE', strikePrice: row.strikePrice, optionType: 'BOTH' })}
-                                                                className={`rounded px-2 py-0.5 font-mono font-bold ${
+                                                                className={`rounded px-2 py-0.5 font-mono font-bold disabled:opacity-35 disabled:cursor-not-allowed ${
                                                                     ceSelected && peSelected
                                                                         ? 'bg-cyan-500 text-slate-950'
                                                                         : isAtm
@@ -1170,12 +1159,14 @@ export function HaHoldPanel({
                                                             {row.put && (
                                                                 <button
                                                                     type="button"
+                                                                    disabled={Boolean(row.put.estimated)}
                                                                     onClick={() => {
+                                                                        if (row.put.estimated) return;
                                                                         updateStrike({ mode: 'EXACT_STRIKE', strikePrice: row.strikePrice, optionType: 'PE' });
                                                                         setSelectedChartLeg('PE');
                                                                     }}
-                                                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${peSelected ? 'bg-rose-500 text-slate-950' : 'bg-slate-800 text-rose-300 hover:bg-rose-500/30'}`}
-                                                                    title={`Select ${row.put.symbol} (PE)`}
+                                                                    className={`rounded px-1.5 py-0.5 text-[10px] font-bold disabled:opacity-35 disabled:cursor-not-allowed ${peSelected ? 'bg-rose-500 text-slate-950' : 'bg-slate-800 text-rose-300 hover:bg-rose-500/30'}`}
+                                                                    title={row.put.estimated ? 'Estimated price — cannot trade without live quote' : `Select ${row.put.symbol} (PE)`}
                                                                 >
                                                                     PE
                                                                 </button>
@@ -1183,6 +1174,7 @@ export function HaHoldPanel({
                                                         </td>
                                                         <td className={`py-1 px-2 text-left font-mono font-semibold text-rose-300 ${peSelected ? 'bg-rose-500/15' : ''}`}>
                                                             {row.put?.ltp > 0 ? `₹${Number(row.put.ltp).toFixed(2)}` : '—'}
+                                                            {row.put?.estimated && <span className="ml-1 rounded bg-amber-500/25 px-1 text-[9px] font-bold text-amber-300">EST</span>}
                                                         </td>
                                                         <td className={`py-1 px-2 text-left font-mono text-slate-400 ${peSelected ? 'bg-rose-500/15' : ''}`}>
                                                             {row.put?.delta != null ? Number(row.put.delta).toFixed(2) : '—'}

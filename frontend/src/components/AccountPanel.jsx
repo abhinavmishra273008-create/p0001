@@ -71,7 +71,10 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
             }
         }
     }
-    const dayPnl = safeNumber(snapshot?.dayPnl) + unrealizedDelta;
+    const chargesPaid = safeNumber(snapshot?.chargesPaid, 0);
+    const grossDayPnl = safeNumber(snapshot?.grossDayPnl ?? (safeNumber(snapshot?.dayPnl) + chargesPaid)) + unrealizedDelta;
+    const netDayPnl = grossDayPnl - chargesPaid;
+    const dayPnl = netDayPnl;
     const dayTone = toneOf(dayPnl);
     const lastUpdated = latestTickAt || snapshot?.updatedAt;
 
@@ -81,7 +84,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                 <div className="panel p-3 border-emerald-500/20">
                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">{brokerMode === 'PAPER' ? 'Virtual Balance' : 'Available Cash'}</div>
                     <div className="text-xl font-bold text-emerald-400 mt-1">₹{formatCurrency(brokerMode === 'PAPER' ? safeNumber(snapshot?.coins, 10000) : margin.availableCash)}</div>
-                    <div className="text-[10px] text-slate-500 mt-0.5">{brokerMode === 'PAPER' ? 'Paper trading balance' : 'Trading account balance'}</div>
+                    <div className="text-[10px] text-slate-500 mt-0.5">{brokerMode === 'PAPER' ? 'Paper trading balance (net)' : 'Trading account balance'}</div>
                 </div>
                 <div className="panel p-3 border-cyan-500/20">
                     <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Collateral Margin</div>
@@ -94,9 +97,12 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                     <div className="text-[10px] text-slate-500 mt-0.5">Open position debits</div>
                 </div>
                 <div className={`panel p-3 border ${TONE_PANEL[dayTone]}`}>
-                    <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Day Real-Time P&amp;L</div>
+                    <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider">Day Net P&amp;L (After Charges)</div>
                     <div className={`text-xl font-bold mt-1 tabular-nums ${TONE_TEXT[dayTone]}`}>
-                        {formatSignedInr(dayPnl)}
+                        {formatSignedInr(netDayPnl)}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5 tabular-nums">
+                        Gross: <span className={TONE_TEXT[toneOf(grossDayPnl)]}>{formatSignedInr(grossDayPnl)}</span> · Charges: <span className="text-amber-300">₹{formatCurrency(chargesPaid)}</span>
                     </div>
                     <div className="text-[10px] text-slate-500 mt-0.5">Updated {lastUpdated ? new Date(lastUpdated).toLocaleTimeString() : 'connecting...'}</div>
                 </div>

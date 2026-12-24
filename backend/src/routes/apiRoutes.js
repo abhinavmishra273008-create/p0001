@@ -31,7 +31,8 @@ const orderSchema = z.object({
     productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
     variety: z.enum(['NORMAL', 'AMO']).optional(),
     quantity: z.number().int().positive(),
-    price: z.number().positive().optional()
+    price: z.number().positive().optional(),
+    estimated: z.boolean().optional()
 }).refine((order) => order.orderType !== 'LIMIT' || Number(order.price) > 0, {
     message: 'A LIMIT order needs a price greater than zero.',
     path: ['price']
@@ -371,6 +372,11 @@ export async function registerApiRoutes(app, deps) {
     // Order Placement (Live Execution) with Safety & Duplicate Protection
     app.post('/api/trade/order', async (request, reply) => {
         const body = orderSchema.parse(request.body);
+        if (body.estimated === true) {
+            return reply.status(400).send({
+                error: 'ESTIMATED_OPTION_DATA_BLOCKED: cannot place an order using an estimated option chain value. Wait for live quotes.'
+            });
+        }
 
         const isPaperMode = deps.brokerRouter
             ? deps.brokerRouter.isPaperMode()
@@ -816,6 +822,36 @@ export async function registerApiRoutes(app, deps) {
     app.get('/api/risk/status', async () => deps.riskManagementService
         ? deps.riskManagementService.getStatus()
         : { ok: false, error: 'Risk management unavailable' });
+
+    // Configurable Indian F&O / NSE Options statutory charge rates
+    app.get('/api/charges/rates', async () => ({
+        ok: true,
+        rates: deps.riskManagementService?.getChargeRates?.() || null
+    }));
+
+    app.post('/api/charges/rates', async (request, reply) => {
+        const body = z.object({
+            brokeragePerOrder: z.number().min(0).optional(),
+            sttSellRate: z.number().min(0).max(0.1).optional(),
+            exchangeTxnRate: z.number().min(0).max(0.1).optional(),
+            sebiTurnoverRate: z.number().min(0).max(0.01).optional(),
+            stampDutyBuyRate: z.number().min(0).max(0.05).optional(),
+            gstRate: z.number().min(0).max(0.5).optional()
+        }).parse(request.body || {});
+        const updated = deps.riskManagementService?.setChargeRates?.(body) || null;
+        deps.brokerRouter?.paperBroker?.setChargeRates?.(body);
+        if (deps.indicatorSettingsStore) {
+            const current = deps.indicatorSettingsStore.getSettings('default', 'default')?.settings || {};
+            deps.indicatorSettingsStore.saveSettings({
+                userId: 'default',
+                strategyId: 'default',
+                settings: { ...current, charges: updated || body },
+                changedBy: 'trader-dashboard',
+                summary: 'Updated statutory/brokerage charge rates'
+            });
+        }
+        return { ok: true, rates: updated };
+    });
 
     app.post('/api/risk/settings', async (request, reply) => {
         if (!deps.indicatorSettingsStore) {

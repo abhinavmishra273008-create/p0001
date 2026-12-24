@@ -98,14 +98,16 @@ describe('Stage 1: Broker Adapter & Live-Order Guard', () => {
         expect(summary.data.coins).toBe(10000);
         expect(summary.data.balance).toBe(10000);
 
-        // Place a paper trade
+        // Place a paper trade (Phase 5: official brokerage + statutory charges are deducted from coins)
         await router.placeOrder({ tradingsymbol: 'SBIN-EQ', ordertype: 'MARKET', quantity: 10, price: 500 });
         const summary2 = await router.getAccountSummary();
-        expect(summary2.data.coins).toBe(10000);
+        expect(summary2.data.chargesPaid).toBeGreaterThan(20);
+        expect(summary2.data.coins).toBeCloseTo(10000 - summary2.data.chargesPaid, 2);
 
         // Reset account back to 10,000 coins
         const resetRes = await router.resetPaper(10000);
         expect(resetRes.data.coins).toBe(10000);
+        expect(resetRes.data.chargesPaid).toBe(0);
         expect(paperBroker.positions).toHaveLength(0);
         expect(paperBroker.orders).toHaveLength(0);
     });

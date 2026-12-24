@@ -12,6 +12,7 @@ import { Worker } from 'node:worker_threads';
 import { readFile } from 'node:fs/promises';
 import { readTickFile } from '../stream/tickRecorder.js';
 import { toEpochMs } from '../stream/candleAggregator.js';
+import { calculateOrderCharges, calculateRoundTripPnl } from '../../../shared/charges.js';
 
 const IST_OFFSET_MS = 19_800_000;
 const SEED_BARS = 400;
@@ -150,13 +151,29 @@ export function pairTrades(tradeLog, lastPrice = 0) {
             trade.exitPrice = hasExit ? Number(rawExit) : null;
             trade.exitReason = row.exitReason || row.reason || 'EXIT';
             trade.exitPhase = row.phase || null;
-            trade.pnl = hasExit ? round2((trade.exitPrice - trade.entryPrice) * trade.quantity) : null;
+            if (hasExit) {
+                const rt = calculateRoundTripPnl({ buyPrice: trade.entryPrice, sellPrice: trade.exitPrice, quantity: trade.quantity });
+                trade.pnl = rt.grossPnl;
+                trade.grossPnl = rt.grossPnl;
+                trade.charges = rt.charges;
+                trade.netPnl = rt.netPnl;
+            } else {
+                trade.pnl = null;
+                trade.grossPnl = null;
+                trade.charges = null;
+                trade.netPnl = null;
+            }
             trade.open = false;
         }
     }
     for (const trade of open.values()) {
         trade.lastPrice = Number(lastPrice) || trade.entryPrice;
-        trade.pnl = round2((trade.lastPrice - trade.entryPrice) * trade.quantity);
+        const gross = round2((trade.lastPrice - trade.entryPrice) * trade.quantity);
+        const buyChg = calculateOrderCharges({ side: 'BUY', price: trade.entryPrice, quantity: trade.quantity }).total;
+        trade.pnl = gross;
+        trade.grossPnl = gross;
+        trade.charges = buyChg;
+        trade.netPnl = round2(gross - buyChg);
     }
     return trades;
 }
@@ -168,10 +185,9 @@ export function summarizeReplay(result, { algo, symbol }) {
         return {
             algo,
             trades: pairTrades(result.haHoldTradeLog, lastPrice),
-            holdRanges: result.haHoldHoldRanges || [],
             events: (result.haHoldDecisions || []).slice(-MAX_EVENTS).map((d) => ({
-                at: d.ts, action: d.decision, reason: d.reason, price: d.ltp, phase: d.phase,
-                costLevel: d.costLevel, armLevel: d.armLevel
+                at: d.ts, action: d.decision, reason: d.reason, price: d.ltp,
+                initialPoint: d.initialPoint ?? null, stopPrice: d.stopPrice ?? null, targetPrice: d.targetPrice ?? null
             })),
             riskEvents: (result.riskEvents || []).slice(0, 100),
             stats: result.stats || {}
