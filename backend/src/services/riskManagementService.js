@@ -2,8 +2,10 @@ import { logInfo, logWarn } from '../logger.js';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { EventEmitter } from 'node:events';
 import { calculateOrderCharges, normalizeChargeRates } from '../../../shared/charges.js';
+import { marketableLimitPrice } from '../accounts/signalManager.js';
 
 // Exit retry pacing: a refused exit retries after 2s; an exit with an unknown outcome is
 // re-checked against broker positions after their 5s cache has expired.
@@ -37,10 +39,13 @@ export function capitalFromSummary(summary, snapshot = null) {
 }
 
 export class RiskManagementService extends EventEmitter {
-    constructor({ brokerRouter, settingsStore, accountService, accountManager = null, orderStore = null, maxQty = 0, maxValue = 0, instrumentService = null, getLiveLtp = null } = {}) {
+    constructor({ brokerRouter, settingsStore, accountService, accountManager = null, orderStore = null, maxQty = 0, maxValue = 0, instrumentService = null, getLiveLtp = null, timelineTracker = null, maxSlippagePct = 1.0, maxSlippagePts = 0 } = {}) {
         super();
         // symbol -> latest streamed price; keeps the universal day P&L live between broker polls.
         this.getLiveLtp = typeof getLiveLtp === 'function' ? getLiveLtp : null;
+        this.timelineTracker = timelineTracker || null;
+        this.maxSlippagePct = Number.isFinite(Number(maxSlippagePct)) && Number(maxSlippagePct) > 0 ? Number(maxSlippagePct) : 1.0;
+        this.maxSlippagePts = Number.isFinite(Number(maxSlippagePts)) && Number(maxSlippagePts) >= 0 ? Number(maxSlippagePts) : 0;
         this.retryingExits = false;
         this.brokerRouter = brokerRouter;
         this.settingsStore = settingsStore;
@@ -112,6 +117,55 @@ export class RiskManagementService extends EventEmitter {
 
     setOrderStore(store) {
         this.orderStore = store || null;
+    }
+
+    setTimelineTracker(tracker) {
+        this.timelineTracker = tracker || null;
+    }
+
+    setSlippageLimits({ maxSlippagePct, maxSlippagePts } = {}) {
+        if (maxSlippagePct != null) {
+            const pct = Number(maxSlippagePct);
+            if (Number.isFinite(pct) && pct > 0 && pct <= 10) this.maxSlippagePct = pct;
+        }
+        if (maxSlippagePts != null) {
+            const pts = Number(maxSlippagePts);
+            if (Number.isFinite(pts) && pts >= 0) this.maxSlippagePts = pts;
+        }
+        return this.getSlippageLimits();
+    }
+
+    getSlippageLimits() {
+        return {
+            maxSlippagePct: this.maxSlippagePct,
+            maxSlippagePts: this.maxSlippagePts
+        };
+    }
+
+    buildExitOrderParams({ symbol, token, side, exchange, productType, quantity, exitPrice, strategyId = null, ruleId = null, legId = null }) {
+        const key = String(symbol || '').toUpperCase();
+        const price = Number(exitPrice || 0);
+        const limitPrice = price > 0
+            ? marketableLimitPrice(price, side, 0.05, this.getSlippageLimits())
+            : 0;
+        return {
+            variety: 'NORMAL',
+            tradingsymbol: key,
+            symboltoken: token,
+            transactiontype: side,
+            exchange,
+            ordertype: 'LIMIT',
+            automated: true,
+            producttype: productType || 'INTRADAY',
+            duration: 'DAY',
+            quantity: String(quantity),
+            price: limitPrice > 0 ? String(limitPrice) : '0',
+            squareoff: '0',
+            stoploss: '0',
+            ...(strategyId ? { strategyId } : {}),
+            ...(ruleId ? { ruleId } : {}),
+            ...(legId ? { legId } : {})
+        };
     }
 
     canTrade() {
@@ -283,6 +337,7 @@ export class RiskManagementService extends EventEmitter {
             chargesPaid: Number((this.lastChargesPaid || 0).toFixed(2)),
             netDayPnl: Number(dayPnl.toFixed(2)),
             chargeRates: this.getChargeRates(),
+            slippageLimits: this.getSlippageLimits(),
             positions,
             pendingExits: Array.from(this.pendingExits.values()),
             settings: this.getSettings(),
@@ -605,7 +660,16 @@ export class RiskManagementService extends EventEmitter {
         position.entryPriceSource = 'INTERIM_LTP_UNCONFIRMED';
         logWarn(`RISK ${key}: ${reason}; entry price stays at the interim ${position.entryPrice}`, { symbol: key, orderId: pending.orderId });
         this.record('ENTRY_FILL_UNCONFIRMED', `${key} ${reason}; using interim entry ${position.entryPrice}`, { symbol: key, orderId: pending.orderId, reason });
-        this.emit('risk:order_timeout', { symbol: key, orderId: pending.orderId, reason, strategyId: pending.strategyId || position.strategyId || 'algo1' });
+        const payload = {
+            symbol: key,
+            orderId: pending.orderId,
+            reason,
+            interimPrice: position.entryPrice,
+            strategyId: pending.strategyId || position.strategyId || 'algo1',
+            at: Date.now()
+        };
+        this.emit('risk:order_timeout', payload);
+        this.emit('risk:fill_abandoned', payload);
         return true;
     }
 
@@ -695,7 +759,7 @@ export class RiskManagementService extends EventEmitter {
             : (position.entryPrice - Number(ltp)) * quantity;
     }
 
-    async placeExit(position, reason, ltp) {
+    async placeExit(position, reason, ltp, timing = null) {
         if (!position) return false;
         const targetRouter = (position.accountId && position.accountId !== 'PRIMARY' && this.accountManager?.getAccount?.(position.accountId)?.brokerRouter)
             || this.brokerRouter;
@@ -704,18 +768,22 @@ export class RiskManagementService extends EventEmitter {
         const key = String(position.symbol || '').toUpperCase();
         if (!this.tryAcquireExit(key)) return false;
 
+        const conditionMatchedAt = Date.now();
+        const conditionMatchedPerf = performance.now();
         const side = position.side === 'BUY' ? 'SELL' : 'BUY';
         const exitPrice = Number(ltp || position.lastLtp || position.entryPrice || 0);
-        const orderParams = {
-            tradingsymbol: key,
-            symboltoken: position.token,
-            transactiontype: side,
+        const orderParams = this.buildExitOrderParams({
+            symbol: key,
+            token: position.token,
+            side,
             exchange: position.exchange,
-            ordertype: 'MARKET',
-            producttype: position.productType,
+            productType: position.productType,
             quantity: position.quantity,
-            price: Number.isFinite(exitPrice) && exitPrice > 0 ? exitPrice : 0
-        };
+            exitPrice,
+            strategyId: position.strategyId || null,
+            ruleId: position.ruleId || null,
+            legId: position.legId || null
+        });
         let intent = null;
         if (this.orderStore) {
             const intentId = crypto.randomUUID();
@@ -733,17 +801,75 @@ export class RiskManagementService extends EventEmitter {
             }
         }
         try {
-            const result = await targetRouter.placeOrder(orderParams, { isExit: true });
+            const orderSentAt = Date.now();
+            const orderSentPerf = performance.now();
+            const result = await targetRouter.placeOrder(orderParams, {
+                isExit: true,
+                marketQuote: exitPrice > 0 ? { ltp: exitPrice } : null
+            });
+            const brokerAcceptedAt = Date.now();
+            const brokerAcceptedPerf = performance.now();
             const success = result && (result.status === true || result.status === 'success' || result.data?.orderid);
             if (!success) {
                 if (this.orderStore && intent) await this.orderStore.markRejected(intent.intentId, result);
                 // The broker refused the order: nothing was placed, so a retry is safe.
                 this.pendingExits.set(key, { ...position, reason, ltp, at: Date.now(), uncertain: false });
                 logWarn(`RISK EXIT_RETRY: ${key} exit failed`, { reason, ltp, detail: result?.message });
+                this.timelineTracker?.record?.({
+                    strategyId: position.strategyId || 'risk',
+                    ruleId: position.ruleId || null,
+                    legKey: position.legId || null,
+                    symbol: key,
+                    side,
+                    quantity: position.quantity,
+                    reason,
+                    orderType: orderParams.ordertype,
+                    status: 'REJECTED',
+                    error: result?.message || 'Broker rejected risk exit',
+                    triggerSetAt: timing?.triggerSetAt ?? null,
+                    tickReceivedAt: timing?.tickReceivedAt ?? conditionMatchedAt,
+                    tickReceivedPerf: timing?.tickReceivedPerf ?? null,
+                    conditionMatchedAt,
+                    conditionMatchedPerf,
+                    orderSentAt,
+                    orderSentPerf,
+                    brokerAcceptedAt,
+                    brokerAcceptedPerf,
+                    triggerPrice: exitPrice,
+                    orderPrice: Number(orderParams.price) || null
+                });
                 return false;
             }
             if (this.orderStore && intent) await this.orderStore.markSubmitted(intent.intentId, result?.data?.orderid || null, result);
-            const filledPrice = Number(result?.data?.fillPrice || 0) || exitPrice;
+            const rawFill = Number(result?.data?.fillPrice || 0);
+            const restingLimit = Boolean(result?.data?.pending) && !(rawFill > 0);
+            const filledPrice = rawFill > 0 ? rawFill : (restingLimit ? Number(orderParams.price) || exitPrice : exitPrice);
+            this.timelineTracker?.record?.({
+                orderId: result?.data?.orderid || null,
+                strategyId: position.strategyId || 'risk',
+                ruleId: position.ruleId || null,
+                legKey: position.legId || null,
+                symbol: key,
+                side,
+                quantity: position.quantity,
+                reason,
+                orderType: orderParams.ordertype,
+                status: restingLimit ? 'RESTING_LIMIT' : 'SUBMITTED',
+                triggerSetAt: timing?.triggerSetAt ?? null,
+                tickReceivedAt: timing?.tickReceivedAt ?? conditionMatchedAt,
+                tickReceivedPerf: timing?.tickReceivedPerf ?? null,
+                conditionMatchedAt,
+                conditionMatchedPerf,
+                orderSentAt,
+                orderSentPerf,
+                brokerAcceptedAt,
+                brokerAcceptedPerf,
+                fillAt: rawFill > 0 ? brokerAcceptedAt : null,
+                fillPerf: rawFill > 0 ? brokerAcceptedPerf : null,
+                triggerPrice: exitPrice,
+                orderPrice: Number(orderParams.price) || null,
+                fillPrice: rawFill > 0 ? rawFill : null
+            });
             this.completeExit(position, reason, filledPrice);
             return true;
         } catch (error) {
@@ -816,13 +942,13 @@ export class RiskManagementService extends EventEmitter {
         this.consecutiveSlHits = 0;
     }
 
-    async processTick(symbol, ltp) {
+    async processTick(symbol, ltp, timing = null) {
         this.resetDayIfNeeded();
         // The universal (day P&L) check needs a broker API call. Run it alongside the
         // per-position stops so a slow broker response never delays an SL / CTC /
         // profit-lock exit: those fire on the very tick that hits them.
         const universal = this.halted ? null : this.startUniversalCheck();
-        await this.checkPositionStops(symbol, ltp);
+        await this.checkPositionStops(symbol, ltp, timing);
         if (universal) await universal;
         await this.retryPendingExits();
     }
@@ -836,7 +962,7 @@ export class RiskManagementService extends EventEmitter {
         return this.universalCheckInFlight;
     }
 
-    async checkPositionStops(symbol, ltp) {
+    async checkPositionStops(symbol, ltp, timing = null) {
         const key = String(symbol).toUpperCase();
         const position = this.positions.get(key);
         // A halt blocks new entries; positions still open keep their SL / CTC / profit lock.
@@ -867,10 +993,10 @@ export class RiskManagementService extends EventEmitter {
             : position;
         const placeScopedExit = async (reason) => {
             if (exitTarget._partialStrategyId) {
-                const ok = await this.placeStrategyPartialExit(exitTarget, exitTarget._partialStrategyId, reason, price);
+                const ok = await this.placeStrategyPartialExit(exitTarget, exitTarget._partialStrategyId, reason, price, timing);
                 return ok;
             }
-            return this.placeExit(position, reason, price);
+            return this.placeExit(position, reason, price, timing);
         };
         const settings = this.getSettings();
 
@@ -945,39 +1071,128 @@ export class RiskManagementService extends EventEmitter {
         }
     }
 
-    async placeStrategyPartialExit(exitTarget, strategyId, reason, ltp) {
+    async placeStrategyPartialExit(exitTarget, strategyId, reason, ltp, timing = null) {
         const targetRouter = (exitTarget.accountId && exitTarget.accountId !== 'PRIMARY' && this.accountManager?.getAccount?.(exitTarget.accountId)?.brokerRouter)
             || this.brokerRouter;
         if (!targetRouter) return false;
         const key = String(exitTarget.symbol || '').toUpperCase();
         if (!this.tryAcquireExit(key)) return false;
+        const conditionMatchedAt = Date.now();
+        const conditionMatchedPerf = performance.now();
         const side = exitTarget.side === 'BUY' ? 'SELL' : 'BUY';
+        const exitPrice = Number(ltp || exitTarget.lastLtp || exitTarget.entryPrice || 0);
+        const orderParams = this.buildExitOrderParams({
+            symbol: key,
+            token: exitTarget.token,
+            side,
+            exchange: exitTarget.exchange,
+            productType: exitTarget.productType,
+            quantity: exitTarget.quantity,
+            exitPrice,
+            strategyId,
+            ruleId: exitTarget.ruleId || null,
+            legId: exitTarget.legId || null
+        });
+        let intent = null;
+        if (this.orderStore) {
+            const intentId = crypto.randomUUID();
+            const idempotencyKey = `risk-partial-exit:${exitTarget.accountId || 'PRIMARY'}:${strategyId}:${key}:${side}:${exitTarget.quantity}:${reason}:${Math.floor(Date.now() / 2000)}`;
+            intent = await this.orderStore.createIntent({
+                intentId,
+                accountId: exitTarget.accountId || 'PRIMARY',
+                idempotencyKey,
+                params: orderParams
+            });
+            if (intent.intentId !== intentId && ['SUBMITTED', 'COMPLETE', 'OPEN', 'UNKNOWN'].includes(intent.status)) {
+                logWarn(`RISK PARTIAL_EXIT_DUPLICATE_BLOCKED: ${key} (${strategyId}) skipped (intent ${intent.status})`, { reason, intentId: intent.intentId });
+                this.releaseExit(key);
+                return false;
+            }
+        }
         try {
-            const exitPrice = Number(ltp || exitTarget.lastLtp || exitTarget.entryPrice || 0);
-            const result = await targetRouter.placeOrder({
-                tradingsymbol: key,
-                symboltoken: exitTarget.token,
-                transactiontype: side,
-                exchange: exitTarget.exchange,
-                ordertype: 'MARKET',
-                producttype: exitTarget.productType,
-                quantity: exitTarget.quantity,
-                price: Number.isFinite(exitPrice) && exitPrice > 0 ? exitPrice : 0
-            }, { isExit: true });
+            const orderSentAt = Date.now();
+            const orderSentPerf = performance.now();
+            const result = await targetRouter.placeOrder(orderParams, {
+                isExit: true,
+                marketQuote: exitPrice > 0 ? { ltp: exitPrice } : null
+            });
+            const brokerAcceptedAt = Date.now();
+            const brokerAcceptedPerf = performance.now();
             const success = result && (result.status === true || result.status === 'success' || result.data?.orderid);
-            if (!success) return false;
-            this.removeStrategyPosition(key, strategyId, exitTarget.quantity, reason, exitPrice);
+            if (!success) {
+                if (this.orderStore && intent) await this.orderStore.markRejected(intent.intentId, result);
+                this.pendingExits.set(key, { ...exitTarget, partial: true, strategyId, reason, ltp, at: Date.now(), uncertain: false });
+                logWarn(`RISK PARTIAL_EXIT_RETRY: ${key} (${strategyId}) exit failed`, { reason, ltp, detail: result?.message });
+                return false;
+            }
+            if (this.orderStore && intent) await this.orderStore.markSubmitted(intent.intentId, result?.data?.orderid || null, result);
+            const rawFill = Number(result?.data?.fillPrice || 0);
+            const filledPrice = rawFill > 0 ? rawFill : (Number(orderParams.price) || exitPrice);
+            this.timelineTracker?.record?.({
+                orderId: result?.data?.orderid || null,
+                strategyId,
+                ruleId: exitTarget.ruleId || null,
+                legKey: exitTarget.legId || null,
+                symbol: key,
+                side,
+                quantity: exitTarget.quantity,
+                reason,
+                orderType: orderParams.ordertype,
+                status: rawFill > 0 ? 'SUBMITTED' : 'RESTING_LIMIT',
+                triggerSetAt: timing?.triggerSetAt ?? null,
+                tickReceivedAt: timing?.tickReceivedAt ?? conditionMatchedAt,
+                tickReceivedPerf: timing?.tickReceivedPerf ?? null,
+                conditionMatchedAt,
+                conditionMatchedPerf,
+                orderSentAt,
+                orderSentPerf,
+                brokerAcceptedAt,
+                brokerAcceptedPerf,
+                fillAt: rawFill > 0 ? brokerAcceptedAt : null,
+                fillPerf: rawFill > 0 ? brokerAcceptedPerf : null,
+                triggerPrice: exitPrice,
+                orderPrice: Number(orderParams.price) || null,
+                fillPrice: rawFill > 0 ? rawFill : null
+            });
+            this.pendingExits.delete(key);
+            this.removeStrategyPosition(key, strategyId, exitTarget.quantity, reason, filledPrice);
             this.emit('risk:force_exit', {
                 symboltoken: exitTarget.token,
                 symbol: key,
                 accountId: exitTarget.accountId || 'PRIMARY',
                 strategyId,
                 reason,
-                exitPrice
+                exitPrice: filledPrice,
+                closedAt: Date.now()
             });
             if (reason === 'SL_HIT') this.onSlExit();
             if (reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
             return true;
+        } catch (error) {
+            if (this.orderStore && intent) {
+                const rec = await this.orderStore.markUnknownAndReconcile(
+                    intent.intentId,
+                    () => targetRouter.getOrderBook ? targetRouter.getOrderBook() : Promise.resolve({ data: [] })
+                ).catch(() => null);
+                if (rec && ['SUBMITTED', 'COMPLETE'].includes(rec.status)) {
+                    const filledPrice = Number(rec.averagePrice || 0) || exitPrice;
+                    this.pendingExits.delete(key);
+                    this.removeStrategyPosition(key, strategyId, exitTarget.quantity, reason, filledPrice);
+                    this.emit('risk:force_exit', {
+                        symboltoken: exitTarget.token,
+                        symbol: key,
+                        accountId: exitTarget.accountId || 'PRIMARY',
+                        strategyId,
+                        reason,
+                        exitPrice: filledPrice,
+                        closedAt: Date.now()
+                    });
+                    return true;
+                }
+            }
+            this.pendingExits.set(key, { ...exitTarget, partial: true, strategyId, reason, ltp, at: Date.now(), uncertain: true });
+            logWarn(`RISK PARTIAL_EXIT_RETRY: ${key} (${strategyId}) exit threw`, { reason, ltp, error: error?.message });
+            return false;
         } finally {
             this.releaseExit(key);
         }
@@ -1004,7 +1219,11 @@ export class RiskManagementService extends EventEmitter {
                         continue;
                     }
                 }
-                await this.placeExit(position, pending.reason, position.lastLtp || pending.ltp);
+                if (pending.partial && pending.strategyId) {
+                    await this.placeStrategyPartialExit(pending, pending.strategyId, pending.reason, position.lastLtp || pending.ltp);
+                } else {
+                    await this.placeExit(position, pending.reason, position.lastLtp || pending.ltp);
+                }
             }
         } finally {
             this.retryingExits = false;
@@ -1146,11 +1365,11 @@ export class RiskManagementService extends EventEmitter {
             this.persistTimer = null;
             void this.persistNow();
         }, 3000);
+        this.persistTimer.unref?.();
     }
 
     async persistNow() {
         if (process.env.NODE_ENV === 'test') return;
-        await mkdir(path.dirname(this.stateFile), { recursive: true });
         const payload = {
             version: 1,
             dayKey: this.dayKey,
@@ -1162,6 +1381,7 @@ export class RiskManagementService extends EventEmitter {
             updatedAt: new Date().toISOString()
         };
         const operation = this.persistQueue.catch(() => {}).then(async () => {
+            await mkdir(path.dirname(this.stateFile), { recursive: true });
             const tempPath = `${this.stateFile}.${process.pid}-${crypto.randomUUID()}.tmp`;
             await writeFile(tempPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
             await rename(tempPath, this.stateFile);

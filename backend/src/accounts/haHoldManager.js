@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { EventEmitter } from 'node:events';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -92,10 +93,12 @@ export class HaHoldManager extends EventEmitter {
         historicalCandleService = null,
         optionChainService = null,
         subscribeSymbol = null,
-        stateFile = null
+        stateFile = null,
+        timelineTracker = null
     } = {}) {
         super();
         this.strategyId = HA_HOLD_STRATEGY_ID;
+        this.timelineTracker = timelineTracker || null;
         this.accountManager = accountManager;
         this.primaryRouter = primaryRouter;
         this.instrumentService = instrumentService;
@@ -192,10 +195,52 @@ export class HaHoldManager extends EventEmitter {
             this.riskService.on('risk:locked', (event) => this.handleRiskLocked(event));
             this.riskService.on('risk:unlocked', () => this.handleRiskUnlocked());
             this.riskService.on('risk:fill_confirmed', (event) => this.handleFillConfirmed(event));
+            this.riskService.on('risk:fill_abandoned', (event) => this.handleFillAbandoned(event));
             this.riskService.on('risk:partial_fill', (event) => this.handlePartialFill(event));
             this.riskService.on('risk:order_failed', (event) => this.handleOrderFailed(event));
         }
         this.emitStatus();
+    }
+
+    getRulesSync() {
+        if (!this.ruleStore) return [];
+        if (this.ruleStore.loaded && Array.isArray(this.ruleStore.rules)) return this.ruleStore.rules;
+        return null;
+    }
+
+    getSlippageLimits() {
+        return this.accountManager?.getSlippageLimits?.()
+            || this.riskService?.getSlippageLimits?.()
+            || null;
+    }
+
+    /**
+     * When live fill confirmation times out (after PENDING_FILL_MAX_MS), RiskManagementService
+     * keeps the interim price and abandons the pending fill. Unlock entry.fillConfirmed here too
+     * so Algo 2 C2C is never permanently disabled on a live order whose broker status lagged.
+     */
+    handleFillAbandoned(event) {
+        if (!event || (event.strategyId && event.strategyId !== this.strategyId)) return;
+        const symbol = String(event.symbol || '').toUpperCase();
+        if (!symbol) return;
+        let updated = false;
+        for (const [legKey, entry] of this.activeEntries.entries()) {
+            if (String(entry.symbol || '').toUpperCase() !== symbol) continue;
+            if (event.orderId && entry.orderId && String(entry.orderId) !== String(event.orderId)) continue;
+            if (entry.fillConfirmed) continue;
+            entry.fillConfirmed = true;
+            entry.fillSource = 'INTERIM_TIMEOUT_FALLBACK';
+            updated = true;
+            this.emitAlert(
+                'FILL_TIMEOUT_FALLBACK_INTERIM',
+                `Algo 2 fill confirmation timed out on ${symbol} (${event.reason || 'FILL_NOT_CONFIRMED'}); keeping interim price ${entry.initialPoint} so C2C stays active.`,
+                { legKey, symbol, orderId: event.orderId || entry.orderId || null, interimPrice: entry.initialPoint }
+            );
+        }
+        if (updated) {
+            void this.persistState();
+            this.emitStatus();
+        }
     }
 
     setStartupSynced(ready) {
@@ -240,6 +285,7 @@ export class HaHoldManager extends EventEmitter {
             );
         }
         if (updated) {
+            if (event.orderId) this.timelineTracker?.confirmFill?.({ orderId: event.orderId, fillPrice: avgPrice, fillAt });
             void this.persistState();
             this.emitStatus();
         }
@@ -348,7 +394,7 @@ export class HaHoldManager extends EventEmitter {
 
     appendUnknownSell(entry, legKey, exitReason, nowMs = Date.now()) {
         const candleTime = minuteBucketSec(nowMs);
-        this.tradeLog.push({
+        const row = {
             tradeId: entry.tradeId || makeTradeId(),
             strategyId: this.strategyId,
             ruleId: entry.ruleId || legKey.split(':')[0],
@@ -367,10 +413,12 @@ export class HaHoldManager extends EventEmitter {
             exitReason,
             candleTime,
             time: nowMs
-        });
+        };
+        this.tradeLog.push(row);
         if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
         this.lastExitedCandleTime.set(legKey, candleTime);
         this.lastExitAt.set(legKey, nowMs);
+        this.emit('trade:recorded', row);
     }
 
     persistState() {
@@ -1260,6 +1308,7 @@ export class HaHoldManager extends EventEmitter {
             });
         }
         if (updated) {
+            if (event.orderId) this.timelineTracker?.confirmFill?.({ orderId: event.orderId, fillPrice: avgPrice, fillAt });
             void this.persistState();
             this.emitStatus();
         }
@@ -1367,7 +1416,7 @@ export class HaHoldManager extends EventEmitter {
         return { lots, lotSize, units: lots * lotSize };
     }
 
-    async dispatchEntry(rule, candle, { legKey = rule.id, optionType = null, preResolvedContract = null, nowMs = Date.now() } = {}) {
+    async dispatchEntry(rule, candle, { legKey = rule.id, optionType = null, preResolvedContract = null, nowMs = Date.now(), timing = null } = {}) {
         if (!rule || this.inFlightRules.has(legKey) || this.activeEntries.has(legKey)) {
             return { status: 'SKIPPED', error: 'Already in flight or in position' };
         }
@@ -1459,8 +1508,11 @@ export class HaHoldManager extends EventEmitter {
             trackedInFlightSymbol = instrument.symbol;
             this.riskService?.acquireStrategyInFlight?.(trackedInFlightSymbol, this.strategyId);
 
+            const conditionMatchedAt = Date.now();
+            const conditionMatchedPerf = performance.now();
             const tradeId = makeTradeId();
             const orderSentAt = Date.now();
+            const orderSentPerf = performance.now();
             const entryIdempotencyKey = `haHold:${legKey}:BUY:${candle?.time ?? minuteBucketSec(nowMs)}:${tradeId}`;
             const marketQuote = this.latestQuote(instrument.symbol, triggerPrice);
             // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
@@ -1474,7 +1526,7 @@ export class HaHoldManager extends EventEmitter {
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: String(marketableLimitPrice(triggerPrice, 'BUY')),
+                price: String(marketableLimitPrice(triggerPrice, 'BUY', 0.05, this.getSlippageLimits())),
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(sizing.units)
@@ -1501,6 +1553,37 @@ export class HaHoldManager extends EventEmitter {
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
+            const brokerAckAt = executed.brokerAcceptedAt ?? Date.now();
+            const brokerAckPerf = executed.brokerAcceptedPerf ?? performance.now();
+            const reportedEntryFill = Number(executed.fillPrice || executed.response?.data?.fillPrice || 0);
+            this.timelineTracker?.record?.({
+                tradeId,
+                orderId: executed.orderId || null,
+                strategyId: this.strategyId,
+                ruleId: rule.id,
+                legKey,
+                symbol: instrument.symbol,
+                side: 'BUY',
+                quantity: sizing.units,
+                reason: rule.entryTrigger?.mode || 'CANDLE_GREEN_TICK',
+                orderType: params.ordertype,
+                status: executed.status,
+                error: executed.error || null,
+                triggerSetAt: timing?.triggerSetAt ?? null,
+                tickReceivedAt: timing?.tickReceivedAt ?? nowMs,
+                tickReceivedPerf: timing?.tickReceivedPerf ?? null,
+                conditionMatchedAt,
+                conditionMatchedPerf,
+                orderSentAt: executed.orderSentAt ?? orderSentAt,
+                orderSentPerf: executed.orderSentPerf ?? orderSentPerf,
+                brokerAcceptedAt: brokerAckAt,
+                brokerAcceptedPerf: brokerAckPerf,
+                fillAt: reportedEntryFill > 0 ? brokerAckAt : null,
+                fillPerf: reportedEntryFill > 0 ? brokerAckPerf : null,
+                triggerPrice,
+                orderPrice: Number(params.price) || null,
+                fillPrice: reportedEntryFill > 0 ? reportedEntryFill : null
+            });
 
             if (executed.status === 'SUBMITTED') {
                 const hh = rule.haHold || {};
@@ -1548,7 +1631,7 @@ export class HaHoldManager extends EventEmitter {
                 this.activeEntries.set(legKey, entry);
                 this.ruleStates.set(legKey, 'IN_POSITION');
                 this.entriesToday.set(legKey, (this.entriesToday.get(legKey) || 0) + 1);
-                this.tradeLog.push({
+                const buyRow = {
                     tradeId,
                     strategyId: this.strategyId,
                     ruleId: rule.id,
@@ -1567,8 +1650,10 @@ export class HaHoldManager extends EventEmitter {
                     exitReason: null,
                     candleTime: candle?.time ?? minuteBucketSec(nowMs),
                     time: fillAt ?? nowMs
-                });
+                };
+                this.tradeLog.push(buyRow);
                 if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
+                this.emit('trade:recorded', buyRow);
 
                 if (typeof this.subscribeSymbol === 'function') {
                     void Promise.resolve(this.subscribeSymbol(instrument)).catch(() => {});
@@ -1659,7 +1744,7 @@ export class HaHoldManager extends EventEmitter {
      * One active exit order per leg/symbol.
      * If exit fails: releases lock, schedules retry, and emits an alert.
      */
-    async dispatchExit(rule, legKey, reason, { ltp = 0, candle = null, nowMs = Date.now() } = {}) {
+    async dispatchExit(rule, legKey, reason, { ltp = 0, candle = null, nowMs = Date.now(), timing = null } = {}) {
         const entry = this.activeEntries.get(legKey);
         if (!entry) return { status: 'SKIPPED', error: 'No active position' };
         if (this.inFlightRules.has(legKey)) return { status: 'SKIPPED', error: 'Exit already in flight' };
@@ -1673,11 +1758,14 @@ export class HaHoldManager extends EventEmitter {
         if (rule) this.syncAggregateRuleState(rule);
 
         try {
+            const conditionMatchedAt = Date.now();
+            const conditionMatchedPerf = performance.now();
             const targetAccountId = entry.accountId || this.resolveTargetAccountId(rule);
             const triggerPrice = Number(ltp || this.latestLtp(entry.symbol) || 0);
             const marketQuote = this.latestQuote(entry.symbol, triggerPrice);
             const ownedQty = Math.max(1, Number(entry.quantity || this.riskService?.getStrategyQuantity?.(symbolKey, this.strategyId) || 1));
             const orderSentAt = Date.now();
+            const orderSentPerf = performance.now();
             const exitSide = entry.side === 'SELL' ? 'BUY' : 'SELL';
 
             // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
@@ -1691,7 +1779,7 @@ export class HaHoldManager extends EventEmitter {
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: triggerPrice > 0 ? String(marketableLimitPrice(triggerPrice, exitSide)) : '0',
+                price: triggerPrice > 0 ? String(marketableLimitPrice(triggerPrice, exitSide, 0.05, this.getSlippageLimits())) : '0',
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(ownedQty)
@@ -1721,6 +1809,37 @@ export class HaHoldManager extends EventEmitter {
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
+            const brokerAckAt = executed.brokerAcceptedAt ?? Date.now();
+            const brokerAckPerf = executed.brokerAcceptedPerf ?? performance.now();
+            const reportedExitFill = Number(executed.fillPrice || executed.response?.data?.fillPrice || 0);
+            this.timelineTracker?.record?.({
+                tradeId: entry.tradeId || null,
+                orderId: executed.orderId || null,
+                strategyId: this.strategyId,
+                ruleId: rule?.id || entry.ruleId,
+                legKey,
+                symbol: entry.symbol,
+                side: exitSide,
+                quantity: ownedQty,
+                reason,
+                orderType: params.ordertype,
+                status: executed.status,
+                error: executed.error || null,
+                triggerSetAt: timing?.triggerSetAt ?? null,
+                tickReceivedAt: timing?.tickReceivedAt ?? nowMs,
+                tickReceivedPerf: timing?.tickReceivedPerf ?? null,
+                conditionMatchedAt,
+                conditionMatchedPerf,
+                orderSentAt: executed.orderSentAt ?? orderSentAt,
+                orderSentPerf: executed.orderSentPerf ?? orderSentPerf,
+                brokerAcceptedAt: brokerAckAt,
+                brokerAcceptedPerf: brokerAckPerf,
+                fillAt: reportedExitFill > 0 ? brokerAckAt : null,
+                fillPerf: reportedExitFill > 0 ? brokerAckPerf : null,
+                triggerPrice,
+                orderPrice: Number(params.price) || null,
+                fillPrice: reportedExitFill > 0 ? reportedExitFill : null
+            });
 
             if (executed.status === 'SUBMITTED') {
                 this.pendingExitRetries.delete(legKey);
@@ -1831,7 +1950,7 @@ export class HaHoldManager extends EventEmitter {
             const slippage = hasRealFill && Number.isFinite(Number(triggerPrice)) && Number(triggerPrice) > 0
                 ? round2(Number(triggerPrice) - actualFill) // for SELL: positive means filled lower than trigger (adverse)
                 : null;
-            this.tradeLog.push({
+            const sellRow = {
                 tradeId: entry.tradeId || makeTradeId(),
                 strategyId: this.strategyId,
                 ruleId: entry.ruleId || rule?.id || legKey.split(':')[0],
@@ -1854,8 +1973,10 @@ export class HaHoldManager extends EventEmitter {
                 exitReason: reason,
                 candleTime: resolvedCandleTime,
                 time: fillAt ?? nowMs
-            });
+            };
+            this.tradeLog.push(sellRow);
             if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
+            this.emit('trade:recorded', sellRow);
         }
         this.lastExitedCandleTime.set(legKey, resolvedCandleTime);
         this.lastExitAt.set(legKey, nowMs);
@@ -1872,7 +1993,7 @@ export class HaHoldManager extends EventEmitter {
      * Evaluates all exits on the traded contract's original LTP (never Heikin-Ashi).
      * First hit wins; strictly one exit order per leg.
      */
-    async evaluateOpenExits(rule, legKey, entry, price, candle, nowMs) {
+    async evaluateOpenExits(rule, legKey, entry, price, candle, nowMs, timing = null) {
         if (!entry || !(price > 0) || this.inFlightRules.has(legKey)) return false;
         // Never evaluate exits on the exact same tick that opened the position
         // (e.g. a minute-boundary tick emits candle:close then candle:tick with identical nowMs).
@@ -1932,7 +2053,7 @@ export class HaHoldManager extends EventEmitter {
 
         // 1) Fixed Profit Target check (if set)
         if (targetPts > 0 && (isLong ? price >= initialPoint + targetPts : price <= initialPoint - targetPts)) {
-            await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.PROFIT_TARGET_HIT, { ltp: price, candle, nowMs });
+            await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.PROFIT_TARGET_HIT, { ltp: price, candle, nowMs, timing });
             return true;
         }
 
@@ -1962,7 +2083,7 @@ export class HaHoldManager extends EventEmitter {
                 ? price <= round2(initialPoint + ctcLock)
                 : price >= round2(initialPoint - ctcLock);
             if (entry.ctcArmed && ctcHit) {
-                await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.CTC_COST_EXIT, { ltp: price, candle, nowMs });
+                await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.CTC_COST_EXIT, { ltp: price, candle, nowMs, timing });
                 return true;
             }
         }
@@ -1972,7 +2093,7 @@ export class HaHoldManager extends EventEmitter {
         if (!entry.ctcArmed && initialStopEnabled && stopBufferPts != null) {
             const stopPrice = round2(isLong ? initialPoint - stopBufferPts : initialPoint + stopBufferPts);
             if (isLong ? price <= stopPrice : price >= stopPrice) {
-                await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.INITIAL_STOP, { ltp: price, candle, nowMs });
+                await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.INITIAL_STOP, { ltp: price, candle, nowMs, timing });
                 return true;
             }
         }
@@ -2028,7 +2149,13 @@ export class HaHoldManager extends EventEmitter {
         }
 
         const activeCandle = this.candleAggregator?.getActiveCandle?.(instrument.symbol, TICK_INTERVAL) || null;
-        return this.dispatchEntry(rule, legKey, instrument, optType, activeCandle, nowMs);
+        return this.dispatchEntry(rule, activeCandle, {
+            legKey,
+            optionType: optType,
+            preResolvedContract: instrument,
+            nowMs,
+            timing: { tickReceivedAt: nowMs, tickReceivedPerf: performance.now() }
+        });
     }
 
     /** Manually exit one open Algo 2 leg (reuses the single-exit-lock dispatchExit path). */
@@ -2043,7 +2170,7 @@ export class HaHoldManager extends EventEmitter {
     }
 
     /** Called on every incoming tick for fast exit evaluation (even when paused!). */
-    async processTick(symbol, ltp, nowMs = Date.now()) {
+    async processTick(symbol, ltp, nowMs = Date.now(), timing = null) {
         this.resetDayIfNeeded(new Date(nowMs));
         const symUpper = String(symbol || '').toUpperCase();
         const price = Number(ltp || 0);
@@ -2053,24 +2180,30 @@ export class HaHoldManager extends EventEmitter {
         if (up.mode === 'PERCENT' && up.value > 0 && !this.dayCapital) await this.refreshDayCapital(nowMs);
         if (await this.enforceUniversalProfit(nowMs, { [symUpper]: price })) return;
 
+        const tickTiming = timing || { tickReceivedAt: nowMs, tickReceivedPerf: performance.now() };
         const rules = this.ruleStore ? this.ruleStore.rules : [];
         for (const [legKey, entry] of Array.from(this.activeEntries.entries())) {
             if (String(entry.symbol || '').toUpperCase() !== symUpper) continue;
             if (this.inFlightRules.has(legKey)) continue;
             const rule = rules.find((r) => r.id === entry.ruleId) || null;
             const activeCandle = this.candleAggregator?.getActiveCandle?.(entry.symbol, TICK_INTERVAL) || null;
-            await this.evaluateOpenExits(rule, legKey, entry, price, activeCandle, nowMs);
+            await this.evaluateOpenExits(rule, legKey, entry, price, activeCandle, nowMs, tickTiming);
         }
     }
 
     /** Evaluates 1-minute original traded candles (strictly contract's own candle for both CE and PE). */
-    async processCandleEvent({ type, symbol, interval, candle, now = null, receivedAt = null }) {
+    async processCandleEvent({ type, symbol, interval, candle, now = null, receivedAt = null, receivedPerf = null, boundaryMs = null }) {
         if (interval !== TICK_INTERVAL) return;
         const nowMs = now ?? receivedAt ?? Date.now();
+        const timing = {
+            tickReceivedAt: receivedAt ?? nowMs,
+            tickReceivedPerf: receivedPerf ?? performance.now(),
+            triggerSetAt: boundaryMs ?? null
+        };
         this.resetDayIfNeeded(new Date(nowMs));
         if (!this.ruleStore || this.stopAll) return;
 
-        const rules = await this.ruleStore.list();
+        const rules = this.getRulesSync() || await this.ruleStore.list();
         const isTick = type === 'candle:tick';
         const isClose = type === 'candle:final';
         if (!isTick && !isClose) return;
@@ -2091,7 +2224,7 @@ export class HaHoldManager extends EventEmitter {
                     const contract = pair?.[optType] || null;
                     const matchSym = active?.symbol || contract?.symbol || '';
                     if (!matchSym || String(matchSym).toUpperCase() !== incomingUpper) continue;
-                    await this.evaluateLegOnCandle(rule, legKey, optType, matchSym, contract, candle, isTick, nowMinutes, nowMs);
+                    await this.evaluateLegOnCandle(rule, legKey, optType, matchSym, contract, candle, isTick, nowMinutes, nowMs, timing);
                 }
             } else {
                 const legKey = rule.id;
@@ -2108,12 +2241,12 @@ export class HaHoldManager extends EventEmitter {
                 }
                 if (!matchSym || String(matchSym).toUpperCase() !== incomingUpper) continue;
                 const optType = rule.strikeSelection?.enabled ? rule.strikeSelection.optionType : null;
-                await this.evaluateLegOnCandle(rule, legKey, optType, matchSym, contract, candle, isTick, nowMinutes, nowMs);
+                await this.evaluateLegOnCandle(rule, legKey, optType, matchSym, contract, candle, isTick, nowMinutes, nowMs, timing);
             }
         }
     }
 
-    async evaluateLegOnCandle(rule, legKey, optionType, contractSymbol, contract, candle, isTick, nowMinutes, nowMs) {
+    async evaluateLegOnCandle(rule, legKey, optionType, contractSymbol, contract, candle, isTick, nowMinutes, nowMs, timing = null) {
         if (this.inFlightRules.has(legKey)) return;
         const { start, noEntry, squareOff } = this.getScheduleMinutes(rule);
         const entry = this.activeEntries.get(legKey);
@@ -2124,7 +2257,8 @@ export class HaHoldManager extends EventEmitter {
                 await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.SQUARE_OFF_TIME, {
                     ltp: this.latestLtp(entry.symbol) || Number(candle?.close || 0),
                     candle,
-                    nowMs
+                    nowMs,
+                    timing
                 });
             } else {
                 this.ruleStates.set(legKey, 'SQUARED_OFF');
@@ -2137,7 +2271,7 @@ export class HaHoldManager extends EventEmitter {
         if (entry) {
             const contractLtp = this.latestLtp(entry.symbol) || Number(candle?.close || 0);
             if (contractLtp > 0) {
-                await this.evaluateOpenExits(rule, legKey, entry, contractLtp, candle, nowMs);
+                await this.evaluateOpenExits(rule, legKey, entry, contractLtp, candle, nowMs, timing);
             }
             return;
         }
@@ -2222,7 +2356,8 @@ export class HaHoldManager extends EventEmitter {
             legKey,
             optionType,
             preResolvedContract: contract,
-            nowMs
+            nowMs,
+            timing
         });
     }
 

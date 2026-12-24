@@ -23,6 +23,9 @@ const envSchema = z.object({
     TICK_RECORD: z.string().default('false'),
     MAX_ORDER_QTY: z.coerce.number().int().nonnegative().default(0),
     MAX_ORDER_VALUE: z.coerce.number().nonnegative().default(0),
+    // Configurable max slippage guard (default 1.0% marketable LIMIT protection & entry spread cap; 0 pts = no fixed-point cap).
+    MAX_SLIPPAGE_PCT: z.coerce.number().min(0.05).max(10).default(1.0),
+    MAX_SLIPPAGE_PTS: z.coerce.number().min(0).default(0),
     INSTRUMENT_MASTER_URL: z.string().url().default('https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json'),
     TRUST_PROXY: z.string().default('false'),
     PAPER_TRADING_COINS: z.coerce.number().positive().default(10000),

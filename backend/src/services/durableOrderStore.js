@@ -1,23 +1,47 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const TERMINAL_STATUSES = new Set(['COMPLETE', 'REJECTED', 'CANCELLED']);
 const TERMINAL_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+const COMPACT_DEBOUNCE_MS = 250;
 
 export class DurableOrderStore {
     constructor({ filePath = path.join(process.cwd(), '.data', 'order-intents.json') } = {}) {
         this.filePath = filePath;
+        this.walPath = `${filePath}.wal`;
         this.intents = new Map();
+        this.byIdempotencyKey = new Map();
         this.loaded = false;
+        this.dirReady = false;
+        this.walHandle = null;
         this.writeQueue = Promise.resolve();
+        this.compactTimer = null;
     }
 
     async load() {
         if (this.loaded) return;
+        const ingest = (intent) => {
+            if (!intent?.intentId) return;
+            this.intents.set(intent.intentId, intent);
+            if (intent.idempotencyKey) this.byIdempotencyKey.set(intent.idempotencyKey, intent);
+        };
         try {
             const raw = JSON.parse(await readFile(this.filePath, 'utf8'));
-            for (const intent of raw?.intents || []) {
-                if (intent?.intentId) this.intents.set(intent.intentId, intent);
+            for (const intent of raw?.intents || []) ingest(intent);
+        } catch (error) {
+            if (error?.code !== 'ENOENT') throw error;
+        }
+        // Replay any uncompacted crash-recovery WAL lines written before process exit
+        try {
+            const wal = await readFile(this.walPath, 'utf8');
+            for (const line of wal.split(/\r?\n/)) {
+                const trimmed = line.trim();
+                if (!trimmed) continue;
+                try {
+                    ingest(JSON.parse(trimmed));
+                } catch {
+                    // ignore torn trailing WAL line on hard power-loss
+                }
             }
         } catch (error) {
             if (error?.code !== 'ENOENT') throw error;
@@ -35,17 +59,58 @@ export class DurableOrderStore {
         for (const [id, intent] of this.intents) {
             if (!TERMINAL_STATUSES.has(String(intent.status || '').toUpperCase())) continue;
             const updated = Date.parse(intent.updatedAt || intent.createdAt || '') || 0;
-            if (now - updated > TERMINAL_RETENTION_MS) this.intents.delete(id);
+            if (now - updated > TERMINAL_RETENTION_MS) {
+                this.intents.delete(id);
+                if (intent.idempotencyKey && this.byIdempotencyKey.get(intent.idempotencyKey)?.intentId === id) {
+                    this.byIdempotencyKey.delete(intent.idempotencyKey);
+                }
+            }
         }
     }
 
-    async persist() {
+    async closeWalHandle() {
+        if (!this.walHandle) return;
+        const h = this.walHandle;
+        this.walHandle = null;
+        await h.close().catch(() => {});
+    }
+
+    async appendWal(intent) {
         if (!this.dirReady) {
             await mkdir(path.dirname(this.filePath), { recursive: true });
             this.dirReady = true;
         }
+        const line = `${JSON.stringify(intent)}\n`;
+        try {
+            if (!this.walHandle) {
+                this.walHandle = await open(this.walPath, 'a', 0o600);
+            }
+            await this.walHandle.write(line, null, 'utf8');
+        } catch {
+            await this.closeWalHandle();
+            await appendFile(this.walPath, line, { encoding: 'utf8', mode: 0o600 });
+        }
+        if (!this.compactTimer) {
+            this.compactTimer = setTimeout(() => {
+                this.compactTimer = null;
+                void this.enqueueWrite(() => this.persist());
+            }, COMPACT_DEBOUNCE_MS);
+            this.compactTimer.unref?.();
+        }
+    }
+
+    async persist() {
+        if (this.compactTimer) {
+            clearTimeout(this.compactTimer);
+            this.compactTimer = null;
+        }
+        if (!this.dirReady) {
+            await mkdir(path.dirname(this.filePath), { recursive: true });
+            this.dirReady = true;
+        }
+        await this.closeWalHandle();
         this.pruneTerminal();
-        const tempPath = `${this.filePath}.tmp`;
+        const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
         const payload = JSON.stringify({
             version: 1,
             updatedAt: new Date().toISOString(),
@@ -53,6 +118,11 @@ export class DurableOrderStore {
         });
         await writeFile(tempPath, payload, { mode: 0o600 });
         await rename(tempPath, this.filePath);
+        await unlink(this.walPath).catch(() => {});
+    }
+
+    async flush() {
+        return this.enqueueWrite(() => this.persist());
     }
 
     enqueueWrite(operation) {
@@ -62,10 +132,9 @@ export class DurableOrderStore {
     }
 
     async createIntent({ intentId, accountId = 'PRIMARY', idempotencyKey = intentId, params = {} }) {
-        await this.load();
-        for (const existing of this.intents.values()) {
-            if (existing.idempotencyKey === idempotencyKey) return existing;
-        }
+        if (!this.loaded) await this.load();
+        const existing = this.byIdempotencyKey.get(idempotencyKey);
+        if (existing) return existing;
         const intent = {
             intentId,
             idempotencyKey,
@@ -78,25 +147,24 @@ export class DurableOrderStore {
             updatedAt: new Date().toISOString()
         };
         this.intents.set(intentId, intent);
-        await this.enqueueWrite(() => this.persist());
+        this.byIdempotencyKey.set(idempotencyKey, intent);
+        // Crash-safe sub-ms WAL append before broker order leaves server (compacted asynchronously)
+        await this.enqueueWrite(() => this.appendWal(intent));
         return intent;
     }
 
     async getIntent(intentId) {
-        await this.load();
+        if (!this.loaded) await this.load();
         return this.intents.get(intentId) || null;
     }
 
     async getByIdempotencyKey(idempotencyKey) {
-        await this.load();
-        for (const existing of this.intents.values()) {
-            if (existing.idempotencyKey === idempotencyKey) return existing;
-        }
-        return null;
+        if (!this.loaded) await this.load();
+        return this.byIdempotencyKey.get(idempotencyKey) || null;
     }
 
     async markSubmitted(intentId, brokerOrderId, response = null) {
-        await this.load();
+        if (!this.loaded) await this.load();
         const intent = this.intents.get(intentId);
         if (!intent) return null;
         Object.assign(intent, {
@@ -106,12 +174,12 @@ export class DurableOrderStore {
             response,
             updatedAt: new Date().toISOString()
         });
-        await this.enqueueWrite(() => this.persist());
+        void this.enqueueWrite(() => this.appendWal(intent));
         return intent;
     }
 
     async markRejected(intentId, response = null) {
-        await this.load();
+        if (!this.loaded) await this.load();
         const intent = this.intents.get(intentId);
         if (!intent) return null;
         Object.assign(intent, {
@@ -120,7 +188,7 @@ export class DurableOrderStore {
             response,
             updatedAt: new Date().toISOString()
         });
-        await this.enqueueWrite(() => this.persist());
+        void this.enqueueWrite(() => this.appendWal(intent));
         return intent;
     }
 

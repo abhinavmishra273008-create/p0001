@@ -47,10 +47,12 @@ export class OrderFillTracker {
      * @param {number} [opts.pollMs=1000]
      * @param {number} [opts.maxPolls=15]
      */
-    constructor({ riskService, getRouter = () => null, pollMs = 1_000, maxPolls = 15 } = {}) {
+    constructor({ riskService, getRouter = () => null, timelineTracker = null, pollMs = 1_000, initialPollMs = null, maxPolls = 15 } = {}) {
         this.riskService = riskService;
         this.getRouter = getRouter;
+        this.timelineTracker = timelineTracker;
         this.pollMs = Math.max(100, Number(pollMs) || 1_000);
+        this.initialPollMs = initialPollMs != null ? Math.max(50, Number(initialPollMs) || this.pollMs) : this.pollMs;
         this.maxPolls = Math.max(1, Number(maxPolls) || 15);
         // orderId -> { symbol, orderId, uniqueOrderId, accountId, router, polls, timer }
         this.pending = new Map();
@@ -78,9 +80,15 @@ export class OrderFillTracker {
     }
 
     schedule(entry) {
+        // Fast initial poll schedule when initialPollMs < pollMs (e.g., 200ms -> 500ms -> 1000ms)
+        let delay = this.pollMs;
+        if (this.initialPollMs < this.pollMs) {
+            if (entry.polls === 0) delay = this.initialPollMs;
+            else if (entry.polls === 1) delay = Math.min(this.pollMs, Math.max(this.initialPollMs * 2, 500));
+        }
         entry.timer = setTimeout(() => {
             void this.poll(entry).catch(() => {});
-        }, this.pollMs);
+        }, delay);
         entry.timer.unref?.();
     }
 
@@ -165,6 +173,11 @@ export class OrderFillTracker {
                 uniqueOrderId: entry.uniqueOrderId,
                 avgPrice: row.averageprice,
                 filledQty: row.filledshares > 0 ? row.filledshares : null
+            });
+            this.timelineTracker?.confirmFill?.({
+                orderId: entry.orderId,
+                fillPrice: row.averageprice,
+                fillAt: Date.now()
             });
             if (applied && process.env.NODE_ENV !== 'test') {
                 logInfo(`Fill confirmed for ${entry.symbol} order ${entry.orderId} at ${row.averageprice}`, { latencyMs: Date.now() - entry.startedAt });

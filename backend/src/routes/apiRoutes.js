@@ -64,7 +64,8 @@ export async function registerHealthRoutes(app, deps) {
         ok: true,
         streamState: deps.getConnectionState(),
         serverTime: Date.now(),
-        marketHoursIst: computeMarketHoursIst()
+        marketHoursIst: computeMarketHoursIst(),
+        clockSync: deps.clockSyncMonitor?.getHealth?.() || null
     });
 
     app.get('/health', handler);
@@ -1520,7 +1521,7 @@ export async function registerApiRoutes(app, deps) {
                 ...DEFAULT_HA_HOLD_RULE,
                 maxEntriesPerDay: 20,
                 reentryDelaySec: 0,
-                haHold: { stopBufferPts: 2, targetPts: 10 }
+                haHold: { initialStopEnabled: false, stopBufferPts: null, targetPts: 10 }
             });
             const instrumentFor = (symbol) => deps.instrumentService?.getBySymbol?.(symbol) || null;
             const filePath = path.join(body.type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR, name);
@@ -1708,6 +1709,49 @@ export async function registerApiRoutes(app, deps) {
         } catch {
             return reply.status(404).send({ ok: false, error: 'Recording not found' });
         }
+    });
+
+    app.get('/api/execution/metrics', async (request) => {
+        const limit = Math.max(1, Math.min(200, Number(request.query?.limit || 50)));
+        const summary = deps.executionTimelineTracker?.getSummary?.() || { count: 0 };
+        const recent = deps.executionTimelineTracker?.getRecent?.(limit) || [];
+        return {
+            ok: true,
+            summary,
+            recent,
+            clockSync: deps.clockSyncMonitor?.getHealth?.() || null,
+            slippageLimits: deps.accountManager?.getSlippageLimits?.()
+                || deps.riskManagementService?.getSlippageLimits?.()
+                || { maxSlippagePct: env.MAX_SLIPPAGE_PCT, maxSlippagePts: env.MAX_SLIPPAGE_PTS }
+        };
+    });
+
+    app.get('/api/execution/slippage', async () => ({
+        ok: true,
+        slippageLimits: deps.accountManager?.getSlippageLimits?.()
+            || deps.riskManagementService?.getSlippageLimits?.()
+            || { maxSlippagePct: env.MAX_SLIPPAGE_PCT, maxSlippagePts: env.MAX_SLIPPAGE_PTS }
+    }));
+
+    app.post('/api/execution/slippage', async (request) => {
+        const body = z.object({
+            maxSlippagePct: z.number().min(0.05).max(10).optional(),
+            maxSlippagePts: z.number().min(0).max(500).optional()
+        }).parse(request.body || {});
+        const updated = deps.accountManager?.setSlippageLimits?.(body)
+            || deps.riskManagementService?.setSlippageLimits?.(body)
+            || { maxSlippagePct: env.MAX_SLIPPAGE_PCT, maxSlippagePts: env.MAX_SLIPPAGE_PTS };
+        deps.riskManagementService?.setSlippageLimits?.(updated);
+        try {
+            const filePath = path.join(process.cwd(), '.data', 'execution-settings.json');
+            await mkdir(path.dirname(filePath), { recursive: true });
+            const tmp = `${filePath}.${process.pid}.tmp`;
+            await writeFile(tmp, JSON.stringify({ ...updated, updatedAt: new Date().toISOString() }, null, 2), { mode: 0o600 });
+            await rename(tmp, filePath);
+        } catch (error) {
+            logError('Failed to persist execution slippage settings', { error: error instanceof Error ? error.message : String(error) });
+        }
+        return { ok: true, slippageLimits: updated };
     });
 }
 

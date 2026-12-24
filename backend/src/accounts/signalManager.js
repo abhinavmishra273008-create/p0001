@@ -15,6 +15,7 @@ import {
 } from './indicatorEvaluator.js';
 import { heikinAshiBars, priceChartBars } from '../../../shared/indicators/chartTypes.js';
 import { candleDirection, isNoWickBar } from '../../../shared/indicators/candleColor.js';
+import { calculateRoundTripPnl, normalizeChargeRates } from '../../../shared/charges.js';
 import { isDebugEnabled, logDebug, logInfo, logWarn } from '../logger.js';
 import {
     resolveOptionContract,
@@ -43,11 +44,18 @@ const CLOSE_EXIT_MODES = new Set(['CANDLE_RED_CLOSE']);
 // when price moves (the moment an exit matters most), so it is priced through the market by
 // this much: the exchange still fills at the best available price, never worse than this.
 export const LIVE_LIMIT_PROTECTION = 0.01;
-export function marketableLimitPrice(price, side, tick = 0.05) {
+export function marketableLimitPrice(price, side, tick = 0.05, options = null) {
     const p = Number(price);
     if (!(p > 0)) return p;
     const buy = String(side).toUpperCase() === 'BUY';
-    const raw = buy ? p * (1 + LIVE_LIMIT_PROTECTION) : p * (1 - LIVE_LIMIT_PROTECTION);
+    const optPct = Number(options?.maxSlippagePct);
+    const pctFraction = Number.isFinite(optPct) && optPct > 0 ? optPct / 100 : LIVE_LIMIT_PROTECTION;
+    let delta = p * pctFraction;
+    const optPts = Number(options?.maxSlippagePts);
+    if (Number.isFinite(optPts) && optPts > 0) {
+        delta = Math.min(delta, optPts);
+    }
+    const raw = buy ? p + delta : p - delta;
     const steps = buy ? Math.ceil(raw / tick - 1e-9) : Math.floor(raw / tick + 1e-9);
     return Number(Math.max(tick, steps * tick).toFixed(2));
 }
@@ -141,10 +149,12 @@ export class CentralSignalManager extends EventEmitter {
         optionChainService = null,
         subscribeSymbol = null,
         strategyId = 'algo1',
-        allowSameContractAcrossStrategies = () => false
+        allowSameContractAcrossStrategies = () => false,
+        timelineTracker = null
     }) {
         super();
         this.strategyId = String(strategyId || 'algo1');
+        this.timelineTracker = timelineTracker || null;
         this.allowSameContractAcrossStrategies = typeof allowSameContractAcrossStrategies === 'function'
             ? allowSameContractAcrossStrategies
             : () => Boolean(allowSameContractAcrossStrategies);
@@ -574,7 +584,11 @@ export class CentralSignalManager extends EventEmitter {
         quantity = 0,
         reason = '',
         exitReason = null,
-        candleTime = null
+        candleTime = null,
+        pnl = null,
+        grossPnl = null,
+        charges = null,
+        netPnl = null
     }) {
         if (!symbol) return;
         const nowMs = Date.now();
@@ -592,7 +606,7 @@ export class CentralSignalManager extends EventEmitter {
                 ? Math.round((side === 'BUY' ? (finalNumPrice - trigPx) : (trigPx - finalNumPrice)) * 100) / 100
                 : null);
 
-        this.tradeLog.push({
+        const row = {
             tradeId: tradeId || `A1-${crypto.randomUUID().slice(0, 12)}`,
             strategyId: this.strategyId,
             ruleId: ruleId || (legKey ? String(legKey).split(':')[0] : null),
@@ -607,13 +621,19 @@ export class CentralSignalManager extends EventEmitter {
             fillPrice: finalFill,
             slippage: computedSlippage,
             price: finalNumPrice,
+            ...(pnl != null ? { pnl } : {}),
+            ...(grossPnl != null ? { grossPnl } : {}),
+            ...(charges != null ? { charges } : {}),
+            ...(netPnl != null ? { netPnl } : {}),
             reason,
             exitReason: side === 'SELL' ? (exitReason || reason || 'EXIT') : null,
             candleTime: normalizedCandleTime,
             time: fillAt ?? nowMs
-        });
+        };
+        this.tradeLog.push(row);
         if (this.tradeLog.length > 500) this.tradeLog.splice(0, this.tradeLog.length - 500);
         this.persistTradeLog();
+        this.emit('trade:recorded', row);
     }
 
     /** Record the exit of an open leg (if it is open), using the real fill price or UNKNOWN + alert. */
@@ -621,10 +641,25 @@ export class CentralSignalManager extends EventEmitter {
         const entry = this.activeEntries.get(legKey);
         if (!entry) return;
         const hasRealFill = Number.isFinite(Number(price)) && Number(price) > 0;
+        let grossPnl = null;
+        let charges = null;
+        let netPnl = null;
         if (!hasRealFill) {
             this.riskService?.record?.('EXIT_FILL_UNKNOWN', `Algo 1 closed ${entry.symbol} (${reason}) without a confirmed fill price; logged SELL as UNKNOWN`, {
                 legKey, symbol: entry.symbol, tradeId: entry.tradeId || null, reason
             });
+        } else if (Number(entry.entryPrice) > 0 && Number(entry.quantity) > 0) {
+            const rates = normalizeChargeRates(
+                this.indicatorStore?.getSettings?.('default', 'default')?.settings?.charges
+                || this.riskService?.getChargeRates?.()
+                || null
+            );
+            const rt = entry.side === 'SELL'
+                ? calculateRoundTripPnl({ buyPrice: Number(price), sellPrice: Number(entry.entryPrice), quantity: Number(entry.quantity), rates })
+                : calculateRoundTripPnl({ buyPrice: Number(entry.entryPrice), sellPrice: Number(price), quantity: Number(entry.quantity), rates });
+            grossPnl = rt.grossPnl;
+            charges = rt.charges;
+            netPnl = rt.netPnl;
         }
         this.recordTrade({
             tradeId: entry.tradeId || null,
@@ -639,6 +674,10 @@ export class CentralSignalManager extends EventEmitter {
             orderSentAt: meta.orderSentAt ?? Date.now(),
             fillAt: meta.fillAt ?? Date.now(),
             quantity: entry.quantity,
+            pnl: netPnl,
+            grossPnl,
+            charges,
+            netPnl,
             reason: reason || 'EXIT',
             exitReason: reason || 'EXIT',
             candleTime
@@ -1362,7 +1401,10 @@ export class CentralSignalManager extends EventEmitter {
             }
             updated = true;
         }
-        if (updated) this.persistTradeLog();
+        if (updated) {
+            if (event.orderId) this.timelineTracker?.confirmFill?.({ orderId: event.orderId, fillPrice: avgPrice, fillAt });
+            this.persistTradeLog();
+        }
     }
 
     async handleRiskPositionClosed(event) {
@@ -1847,6 +1889,18 @@ export class CentralSignalManager extends EventEmitter {
 
     // ---------------------------------------------------------------- order dispatch
 
+    getRulesSync() {
+        if (!this.ruleStore) return [];
+        if (this.ruleStore.loaded && Array.isArray(this.ruleStore.rules)) return this.ruleStore.rules;
+        return null;
+    }
+
+    getSlippageLimits() {
+        return this.accountManager?.getSlippageLimits?.()
+            || this.riskService?.getSlippageLimits?.()
+            || null;
+    }
+
     isPaperTarget(accountId) {
         if (accountId && this.accountManager?.accounts?.get(accountId)) {
             return this.accountManager.accounts.get(accountId).brokerRouter?.isPaperMode?.() ?? true;
@@ -2002,6 +2056,8 @@ export class CentralSignalManager extends EventEmitter {
 
             this.setLegState(legKey, 'ENTERING', 'ENTRY_ORDER_SENT');
             this.syncAggregateRuleState(rule);
+            const conditionMatchedAt = Date.now();
+            const conditionMatchedPerf = performance.now();
             const isPaper = this.isPaperTarget(targetAccountId);
             const marketQuote = this.latestQuote(instrument.symbol, entryPrice);
             // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
@@ -2015,7 +2071,7 @@ export class CentralSignalManager extends EventEmitter {
                 automated: true,
                 producttype: 'INTRADAY',
                 duration: 'DAY',
-                price: String(marketableLimitPrice(entryPrice, 'BUY')),
+                price: String(marketableLimitPrice(entryPrice, 'BUY', 0.05, this.getSlippageLimits())),
                 squareoff: '0',
                 stoploss: sizing.stopLoss ? String(sizing.stopLoss) : '0',
                 quantity: String(sizing.units),
@@ -2024,8 +2080,9 @@ export class CentralSignalManager extends EventEmitter {
 
             // Tick arrival -> order call, for every entry (logged with the decision below).
             const tradeId = `A1-${crypto.randomUUID().slice(0, 12)}`;
-            const triggerAt = eventMeta?.receivedAt ?? Date.now();
+            const triggerAt = eventMeta?.receivedAt ?? conditionMatchedAt;
             const orderSentAt = Date.now();
+            const orderSentPerf = performance.now();
             const entryIdempotencyKey = `${this.strategyId}:${legKey}:BUY:${candle?.time ?? Math.floor(orderSentAt / 60_000) * 60}:${tradeId}`;
             const latencyMs = eventMeta?.receivedAt != null ? Math.max(0, orderSentAt - Number(eventMeta.receivedAt)) : null;
             let executed;
@@ -2050,6 +2107,37 @@ export class CentralSignalManager extends EventEmitter {
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
+            const brokerAckAt = executed.brokerAcceptedAt ?? Date.now();
+            const brokerAckPerf = executed.brokerAcceptedPerf ?? performance.now();
+            const reportedEntryFill = Number(executed.fillPrice || executed.response?.data?.fillPrice || 0);
+            this.timelineTracker?.record?.({
+                tradeId,
+                orderId: executed.orderId || null,
+                strategyId: this.strategyId,
+                ruleId: rule.id,
+                legKey,
+                symbol: instrument.symbol,
+                side: 'BUY',
+                quantity: sizing.units,
+                reason: rule.entryTrigger?.mode || 'IMMEDIATE',
+                orderType: params.ordertype,
+                status: executed.status,
+                error: executed.error || null,
+                triggerSetAt: eventMeta?.boundaryMs ?? null,
+                tickReceivedAt: triggerAt,
+                tickReceivedPerf: eventMeta?.receivedPerf ?? eventMeta?.startedPerf ?? null,
+                conditionMatchedAt,
+                conditionMatchedPerf,
+                orderSentAt: executed.orderSentAt ?? orderSentAt,
+                orderSentPerf: executed.orderSentPerf ?? orderSentPerf,
+                brokerAcceptedAt: brokerAckAt,
+                brokerAcceptedPerf: brokerAckPerf,
+                fillAt: reportedEntryFill > 0 ? brokerAckAt : null,
+                fillPerf: reportedEntryFill > 0 ? brokerAckPerf : null,
+                triggerPrice: entryPrice,
+                orderPrice: Number(params.price) || null,
+                fillPrice: reportedEntryFill > 0 ? reportedEntryFill : null
+            });
             this.emitDecision({
                 action: 'ENTRY',
                 ruleId: rule.id,
@@ -2237,6 +2325,8 @@ export class CentralSignalManager extends EventEmitter {
         }
 
         try {
+            const conditionMatchedAt = Date.now();
+            const conditionMatchedPerf = performance.now();
             const marketQuote = this.latestQuote(instrument.symbol, exitPrice);
             // Unified engine: identical LIMIT order payload for both PaperBroker and LiveBroker.
             const params = {
@@ -2249,15 +2339,16 @@ export class CentralSignalManager extends EventEmitter {
                 automated: true,
                 producttype: position?.productType || 'INTRADAY',
                 duration: 'DAY',
-                price: exitPrice > 0 ? String(marketableLimitPrice(exitPrice, exitSide)) : '0',
+                price: exitPrice > 0 ? String(marketableLimitPrice(exitPrice, exitSide, 0.05, this.getSlippageLimits())) : '0',
                 squareoff: '0',
                 stoploss: '0',
                 quantity: String(quantity),
                 ...(isPaper ? this.orderMeta(instrument) : {})
             };
 
-            const triggerAt = eventMeta?.receivedAt ?? Date.now();
+            const triggerAt = eventMeta?.receivedAt ?? conditionMatchedAt;
             const orderSentAt = Date.now();
+            const orderSentPerf = performance.now();
             const exitIdempotencyKey = `${this.strategyId}:${effectiveLegKey || symbolKey}:${exitSide}:${activeEntry?.tradeId || Math.floor(orderSentAt / 2000)}`;
             const latencyMs = eventMeta?.receivedAt != null ? Math.max(0, orderSentAt - Number(eventMeta.receivedAt)) : null;
             let executed;
@@ -2281,9 +2372,38 @@ export class CentralSignalManager extends EventEmitter {
             } catch (error) {
                 executed = { status: 'UNKNOWN', ambiguous: true, error: error instanceof Error ? error.message : String(error) };
             }
-            const exitFillAt = Date.now();
+            const exitFillAt = executed.brokerAcceptedAt ?? Date.now();
+            const exitFillPerf = executed.brokerAcceptedPerf ?? performance.now();
             const reportedExitFill = Number(executed.fillPrice || executed.response?.data?.fillPrice || 0);
             const actualExitFill = reportedExitFill > 0 ? reportedExitFill : exitPrice;
+            this.timelineTracker?.record?.({
+                tradeId: activeEntry?.tradeId || null,
+                orderId: executed.orderId || null,
+                strategyId: this.strategyId,
+                ruleId: rule?.id || null,
+                legKey: effectiveLegKey,
+                symbol: instrument.symbol,
+                side: exitSide,
+                quantity,
+                reason,
+                orderType: params.ordertype,
+                status: executed.status,
+                error: executed.error || null,
+                triggerSetAt: eventMeta?.boundaryMs ?? null,
+                tickReceivedAt: triggerAt,
+                tickReceivedPerf: eventMeta?.receivedPerf ?? eventMeta?.startedPerf ?? null,
+                conditionMatchedAt,
+                conditionMatchedPerf,
+                orderSentAt: executed.orderSentAt ?? orderSentAt,
+                orderSentPerf: executed.orderSentPerf ?? orderSentPerf,
+                brokerAcceptedAt: exitFillAt,
+                brokerAcceptedPerf: exitFillPerf,
+                fillAt: reportedExitFill > 0 ? exitFillAt : null,
+                fillPerf: reportedExitFill > 0 ? exitFillPerf : null,
+                triggerPrice: exitPrice,
+                orderPrice: Number(params.price) || null,
+                fillPrice: reportedExitFill > 0 ? reportedExitFill : null
+            });
             this.emitDecision({
                 action: 'EXIT',
                 ruleId: rule?.id ?? null,
@@ -2761,7 +2881,7 @@ export class CentralSignalManager extends EventEmitter {
         const now = event?.now ? new Date(event.now) : new Date();
         this.resetDayIfNeeded(now);
 
-        const rules = this.ruleStore ? await this.ruleStore.list() : [];
+        const rules = this.getRulesSync() || (this.ruleStore ? await this.ruleStore.list() : []);
         const nowMinutes = this.istMinutes(now);
         const isClose = event?.type === 'candle:final';
         const tickMode = !isClose;
@@ -2773,6 +2893,7 @@ export class CentralSignalManager extends EventEmitter {
         const eventMeta = {
             kind: isClose ? 'close' : 'tick',
             receivedAt: event?.receivedAt ?? candle?.lastUpdated ?? Date.now(),
+            receivedPerf: event?.receivedPerf ?? null,
             boundaryMs: event?.boundaryMs ?? null,
             // Real (not simulated) clock, so a replay also measures processing time.
             startedPerf: performance.now()

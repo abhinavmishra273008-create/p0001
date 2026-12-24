@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import { EventEmitter } from 'node:events';
 import { SessionManager } from '../auth/sessionManager.js';
 import { PaperBroker } from '../broker/paperBroker.js';
@@ -14,7 +15,9 @@ export class MultiAccountManager extends EventEmitter {
         feedStateProvider = () => ({ state: 'LIVE' }),
         durableOrderStore = null,
         maxQty = 0,
-        maxValue = 0
+        maxValue = 0,
+        maxSlippagePct = 1.0,
+        maxSlippagePts = 0
     } = {}) {
         super();
         this.store = store;
@@ -23,10 +26,36 @@ export class MultiAccountManager extends EventEmitter {
         this.durableOrderStore = durableOrderStore;
         this.maxQty = Number(maxQty) > 0 ? Number(maxQty) : Infinity;
         this.maxValue = Number(maxValue) > 0 ? Number(maxValue) : Infinity;
+        this.maxSlippagePct = Number(maxSlippagePct) > 0 ? Number(maxSlippagePct) : 1.0;
+        this.maxSlippagePts = Number(maxSlippagePts) > 0 ? Number(maxSlippagePts) : 0;
         this.killSwitch = false;
         this.accounts = new Map();
         this.pollTimer = null;
         this.fillTracker = null;
+        this.timelineTracker = null;
+    }
+
+    setTimelineTracker(tracker) {
+        this.timelineTracker = tracker || null;
+    }
+
+    setSlippageLimits({ maxSlippagePct = undefined, maxSlippagePts = undefined } = {}) {
+        if (maxSlippagePct !== undefined) {
+            const p = Number(maxSlippagePct);
+            if (Number.isFinite(p) && p > 0 && p <= 10) this.maxSlippagePct = p;
+        }
+        if (maxSlippagePts !== undefined) {
+            const pts = Number(maxSlippagePts);
+            if (Number.isFinite(pts) && pts >= 0) this.maxSlippagePts = pts;
+        }
+        return this.getSlippageLimits();
+    }
+
+    getSlippageLimits() {
+        return {
+            maxSlippagePct: this.maxSlippagePct,
+            maxSlippagePts: this.maxSlippagePts
+        };
     }
 
     /** Watches live entry orders until their real fill price is known (see OrderFillTracker). */
@@ -356,6 +385,31 @@ export class MultiAccountManager extends EventEmitter {
             if (Number.isFinite(effMaxValue) && effMaxValue > 0 && estPrice > 0 && qty * estPrice > effMaxValue) {
                 return { status: 'REJECTED', error: `ORDER_VALUE_LIMIT: estimated value exceeds ₹${effMaxValue}` };
             }
+
+            // 4b. Pre-order Max Slippage Guard for new entries (rejects wide-spread spikes before sending to broker)
+            const refPrice = Number(entryPrice) > 0 ? Number(entryPrice) : 0;
+            const isBuy = String(params.transactiontype || 'BUY').toUpperCase() === 'BUY';
+            const liveExecQuote = isBuy
+                ? Number(marketQuote?.ask || 0)
+                : Number(marketQuote?.bid || 0);
+            if (refPrice > 0 && liveExecQuote > 0) {
+                const expectedSlipPts = isBuy ? (liveExecQuote - refPrice) : (refPrice - liveExecQuote);
+                const expectedSlipPct = (expectedSlipPts / refPrice) * 100;
+                const effPct = Number(riskService?.maxSlippagePct) > 0 ? Number(riskService.maxSlippagePct) : this.maxSlippagePct;
+                const effPts = Number(riskService?.maxSlippagePts) > 0 ? Number(riskService.maxSlippagePts) : this.maxSlippagePts;
+                if (effPct > 0 && expectedSlipPct > effPct + 1e-6) {
+                    return {
+                        status: 'REJECTED',
+                        error: `MAX_SLIPPAGE_EXCEEDED: live quote ₹${liveExecQuote.toFixed(2)} vs trigger ₹${refPrice.toFixed(2)} (${expectedSlipPct.toFixed(2)}% > max ${effPct}%)`
+                    };
+                }
+                if (effPts > 0 && expectedSlipPts > effPts + 1e-6) {
+                    return {
+                        status: 'REJECTED',
+                        error: `MAX_SLIPPAGE_EXCEEDED: live quote ₹${liveExecQuote.toFixed(2)} vs trigger ₹${refPrice.toFixed(2)} (${expectedSlipPts.toFixed(2)} pts > max ${effPts} pts)`
+                    };
+                }
+            }
         }
 
         let account = null;
@@ -476,6 +530,10 @@ export class MultiAccountManager extends EventEmitter {
         };
 
         let response;
+        const orderSentAt = Date.now();
+        const orderSentPerf = performance.now();
+        let brokerAcceptedAt = null;
+        let brokerAcceptedPerf = null;
         try {
             response = await router.placeOrder(orderParams, {
                 isExit: isExit === true,
@@ -489,6 +547,8 @@ export class MultiAccountManager extends EventEmitter {
                     idempotencyKey: resolvedIdempotencyKey
                 }
             });
+            brokerAcceptedAt = Date.now();
+            brokerAcceptedPerf = performance.now();
         } catch (error) {
             // Timeout / network error: ALWAYS check broker before allowing any retry!
             if (store && intent) {
@@ -555,6 +615,10 @@ export class MultiAccountManager extends EventEmitter {
             intentId: intent?.intentId || null,
             fillPrice: Number(response?.data?.fillPrice || 0) || null,
             filledShares: Number(response?.data?.filledShares || 0) || null,
+            orderSentAt,
+            orderSentPerf,
+            brokerAcceptedAt,
+            brokerAcceptedPerf,
             error: success ? null : (response?.message || 'Broker rejected order'),
             response
         };

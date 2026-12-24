@@ -16,6 +16,7 @@ export class OrderStreamClient {
         this.reconnectAttempt = 0;
         this.forbiddenUntil = 0;
         this.state = 'DISCONNECTED';
+        this.lastMessageAt = 0;
     }
 
     start() {
@@ -70,12 +71,18 @@ export class OrderStreamClient {
 
             this.ws.on('open', () => {
                 this.reconnectAttempt = 0;
+                this.lastMessageAt = Date.now();
                 this.setState('CONNECTED');
                 this.startPing();
                 logInfo('Angel One order status stream connected');
             });
 
+            this.ws.on('pong', () => {
+                this.lastMessageAt = Date.now();
+            });
+
             this.ws.on('message', (raw) => {
+                this.lastMessageAt = Date.now();
                 let payload;
                 try {
                     payload = JSON.parse(raw.toString());
@@ -116,7 +123,17 @@ export class OrderStreamClient {
     startPing() {
         this.stopPing();
         this.pingTimer = setInterval(() => {
-            if (this.ws?.readyState === WebSocket.OPEN) this.ws.ping();
+            if (this.ws?.readyState !== WebSocket.OPEN) return;
+            if (this.lastMessageAt > 0 && Date.now() - this.lastMessageAt > PING_MS * 2 + 5_000) {
+                logWarn('Angel One order status stream heartbeat timeout (>65s); forcing reconnect.');
+                try {
+                    this.ws.terminate();
+                } catch {
+                    // ignore terminate error
+                }
+                return;
+            }
+            this.ws.ping();
         }, PING_MS);
     }
 

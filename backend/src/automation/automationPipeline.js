@@ -10,6 +10,7 @@
 // It also keeps a copy of every closed candle as the automation judged it, and reports
 // loudly when a chart / history candle for the same minute differs (candle:mismatch).
 import { EventEmitter } from 'node:events';
+import { performance } from 'node:perf_hooks';
 import { logError, logWarn } from '../logger.js';
 
 const PRICE_EPS = 1e-6;
@@ -91,6 +92,7 @@ export class AutomationPipeline extends EventEmitter {
     /** One raw tick from the feed. `receivedAt` is when it arrived (local ms). */
     ingestTick(symbolRef, tick, receivedAt = Date.now()) {
         if (!symbolRef?.symbol || !tick) return;
+        const receivedPerf = performance.now();
         this.stats.ticks += 1;
         this.tickRecorder?.record(symbolRef, tick, receivedAt);
         this.onTick?.(symbolRef, tick, receivedAt);
@@ -98,17 +100,20 @@ export class AutomationPipeline extends EventEmitter {
         const ltp = Number(tick.ltp || 0);
         if (ltp > 0 && this.riskService?.processTick) {
             // Stops first: an SL hit on this tick closes the position before the rule sees it.
-            this.enqueue(symbol, () => this.riskService.processTick(symbol, ltp));
+            this.enqueue(symbol, () => this.riskService.processTick(symbol, ltp, { tickReceivedAt: receivedAt, tickReceivedPerf: receivedPerf }));
         }
-        // Synchronous: candles follow ticks in arrival order; the events it emits queue up behind the stop check.
-        this.candleAggregator?.processTick(symbolRef, tick, receivedAt);
+        // Strategy fast tick exits (e.g. Algo 2 target/C2C/universal profit) run right behind risk stops,
+        // before candle aggregation so open exits are never delayed by candle/indicator work.
         if (ltp > 0 && this.extraManagers.length > 0) {
             for (const mgr of this.extraManagers) {
                 if (typeof mgr?.processTick === 'function') {
-                    this.enqueue(symbol, () => mgr.processTick(symbol, ltp, receivedAt));
+                    this.enqueue(symbol, () => mgr.processTick(symbol, ltp, receivedAt, { tickReceivedAt: receivedAt, tickReceivedPerf: receivedPerf }));
                 }
             }
         }
+        // Synchronous: candles follow ticks in arrival order; the events it emits queue up behind stop/exit checks.
+        this._lastTickPerf = receivedPerf;
+        this.candleAggregator?.processTick(symbolRef, tick, receivedAt);
     }
 
     handleCandleEvent(type, event) {
@@ -131,6 +136,7 @@ export class AutomationPipeline extends EventEmitter {
             candle,
             // Tick events: when that tick arrived. A clock close has no tick: when the clock closed it.
             receivedAt: event.receivedAt ?? (isClose ? Date.now() : (candle.lastUpdated ?? null)),
+            receivedPerf: isClose ? performance.now() : (this._lastTickPerf ?? performance.now()),
             boundaryMs: event.boundaryMs ?? null,
             closedBy: event.closedBy ?? null
         };

@@ -38,6 +38,8 @@ import { buildPaperSnapshot } from './services/paperSnapshot.js';
 import { AutomationPipeline } from './automation/automationPipeline.js';
 import { TickRecorder } from './stream/tickRecorder.js';
 import { OrderFillTracker, unwrapOrderUpdate } from './services/orderFillTracker.js';
+import { ExecutionTimelineTracker } from './services/executionTimelineTracker.js';
+import { ClockSyncMonitor } from './services/clockSyncMonitor.js';
 import { readFile } from 'node:fs/promises';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -97,9 +99,20 @@ const riskManagementService = new RiskManagementService({
     getLiveLtp: (symbol) => Number(latestTicks.get(symbol)?.tick?.ltp) || 0
 });
 const durableOrderStore = new DurableOrderStore();
+const executionTimelineTracker = new ExecutionTimelineTracker();
+const clockSyncMonitor = new ClockSyncMonitor({
+    onAlert: (alert) => {
+        logError('Clock drift warning', alert);
+        riskManagementService.record('CLOCK_DRIFT_WARNING', alert.message, alert);
+    }
+});
 accountManager.setDurableOrderStore(durableOrderStore);
 accountManager.setOrderLimits({ maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE });
+accountManager.setSlippageLimits({ maxSlippagePct: env.MAX_SLIPPAGE_PCT, maxSlippagePts: env.MAX_SLIPPAGE_PTS });
+accountManager.setTimelineTracker(executionTimelineTracker);
 riskManagementService.setOrderStore(durableOrderStore);
+riskManagementService.setSlippageLimits({ maxSlippagePct: env.MAX_SLIPPAGE_PCT, maxSlippagePts: env.MAX_SLIPPAGE_PTS });
+riskManagementService.setTimelineTracker(executionTimelineTracker);
 const brokerReconciliationService = new BrokerReconciliationService({
     brokerRouter,
     orderStore: durableOrderStore,
@@ -211,7 +224,8 @@ const signalManager = new CentralSignalManager({
     optionChainService,
     subscribeSymbol: (instrument) => subscribeInstrument(instrument),
     strategyId: 'algo1',
-    allowSameContractAcrossStrategies: () => haHoldRuleStore.getSettings().allowSameContractAcrossStrategies
+    allowSameContractAcrossStrategies: () => haHoldRuleStore.getSettings().allowSameContractAcrossStrategies,
+    timelineTracker: executionTimelineTracker
 });
 const haHoldManager = new HaHoldManager({
     accountManager,
@@ -224,7 +238,8 @@ const haHoldManager = new HaHoldManager({
     candleAggregator,
     historicalCandleService,
     optionChainService,
-    subscribeSymbol: (instrument) => subscribeInstrument(instrument)
+    subscribeSymbol: (instrument) => subscribeInstrument(instrument),
+    timelineTracker: executionTimelineTracker
 });
 // The one tick -> risk -> candles -> rules path (the tick replay runs the same object).
 function broadcastRecorderStatus(state = null) {
@@ -253,9 +268,11 @@ const automationPipeline = new AutomationPipeline({
     riskService: riskManagementService,
     tickRecorder
 }).start();
-// Live entries: the broker's average fill price replaces the interim entry price (order stream, else a 1 s poll).
+// Live entries: the broker's average fill price replaces the interim entry price (order stream, else fast 200ms->500ms->1000ms poll).
 const orderFillTracker = new OrderFillTracker({
     riskService: riskManagementService,
+    timelineTracker: executionTimelineTracker,
+    initialPollMs: 200,
     getRouter: (accountId) => (accountId && accountId !== 'PRIMARY'
         ? accountManager.accounts.get(accountId)?.brokerRouter
         : brokerRouter) || null
@@ -285,6 +302,9 @@ const streamClient = new SmartStreamClient(sessionManager, {
             stale: false
         });
         feedHealthManager.onTickReceived();
+        if (tick?.exchangeTimestamp != null) {
+            clockSyncMonitor.recordExchangeSample(tick.exchangeTimestamp, now);
+        }
         paperBroker.updateQuote?.(symbol.symbol, tick);
         accountManager.updatePaperQuote?.(symbol.symbol, tick);
         // Recorder -> risk stops -> candle aggregator (emits candle:update, which streams the
@@ -730,7 +750,8 @@ async function bootstrap() {
 
     // Public health endpoints registered above authorization middleware
     await registerHealthRoutes(app, {
-        getConnectionState: () => feedHealthManager.getState().state
+        getConnectionState: () => feedHealthManager.getState().state,
+        clockSyncMonitor
     });
 
     await app.register(async (authedApp) => {
@@ -780,6 +801,8 @@ async function bootstrap() {
         syncSubscriptions: () => scheduleSubscriptionSync(),
         riskManagementService,
         durableOrderStore,
+        executionTimelineTracker,
+        clockSyncMonitor,
         algoRuleStore,
         verifyDashboardPassword: (password) => verifyDashboardPassword(password, dashboardAuth.record),
         updateDashboardPassword: async (newPassword) => {
@@ -938,6 +961,13 @@ async function bootstrap() {
     orderStreamClient.start();
     accountService.start(30_000);
 
+    // Non-blocking NTP/HTTP-Date clock-skew check on startup and every 15 minutes
+    void clockSyncMonitor.checkHttpDate().catch(() => {});
+    const clockSyncTimer = setInterval(() => {
+        void clockSyncMonitor.checkHttpDate().catch(() => {});
+    }, 15 * 60_000);
+    clockSyncTimer.unref?.();
+
     const reconciliationTimer = setInterval(() => {
         void brokerReconciliationService.reconcile().then((snap) => {
             if ((!signalManager.startupSynced || !haHoldManager.startupSynced) && snap && Object.keys(snap.errors || {}).length === 0) {
@@ -956,6 +986,7 @@ async function bootstrap() {
         clearInterval(tickBroadcastTimer);
         accountManager.stopPolling();
         clearInterval(reconciliationTimer);
+        clearInterval(clockSyncTimer);
         signalManager.stopScheduleClock();
         haHoldManager.stopScheduleClock();
         candleAggregator.stopCloseClock();
@@ -966,6 +997,8 @@ async function bootstrap() {
         orderStreamClient.stop();
         orderFillTracker.stop();
         automationPipeline.stop();
+        await durableOrderStore.flush();
+        await executionTimelineTracker.flush();
         await tickRecorder.flush();
         await tickRecorder.persistState();
         await indicatorSettingsStore.flush?.();
@@ -1092,6 +1125,15 @@ void bootstrap().catch((error) => {
     process.exit(1);
 });
 
+// Dedicated per-trade event hooks ensure every BUY and SELL (including simultaneous CE+PE exits) is recorded cleanly.
+signalManager.on('trade:recorded', (row) => {
+    tickRecorder.recordTradeEvent(row);
+});
+
+haHoldManager.on('trade:recorded', (row) => {
+    tickRecorder.recordTradeEvent(row);
+});
+
 signalManager.on('algo:status', (status) => {
     const payload = JSON.stringify(status);
     for (const client of wsClients) {
@@ -1099,10 +1141,6 @@ signalManager.on('algo:status', (status) => {
     }
     // Automated entries/exits change positions, P&L and the order book.
     if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
-        const latestTrade = Array.isArray(status.tradeLog) && status.tradeLog.length > 0
-            ? status.tradeLog[status.tradeLog.length - 1]
-            : null;
-        if (latestTrade) tickRecorder.recordTradeEvent(latestTrade);
         scheduleAccountSnapshot();
         scheduleSubscriptionSync();
     }
@@ -1113,11 +1151,8 @@ haHoldManager.on('haHold:status', (status) => {
     for (const client of wsClients) {
         if (client.readyState === 1) client.send(payload);
     }
-    if (status?.lastSignal && ['ENTRY', 'EXIT', 'RISK_EXIT'].includes(status.lastSignal.type)) {
-        const latestTrade = Array.isArray(status.tradeLog) && status.tradeLog.length > 0
-            ? status.tradeLog[status.tradeLog.length - 1]
-            : null;
-        if (latestTrade) tickRecorder.recordTradeEvent(latestTrade);
+    const eventType = status?.lastEvent?.type || status?.lastSignal?.type;
+    if (eventType && ['ENTRY', 'EXIT', 'RISK_EXIT', 'POSITION_CLOSED'].includes(eventType)) {
         scheduleAccountSnapshot();
         scheduleSubscriptionSync();
     }
@@ -1144,6 +1179,16 @@ const paperSnapshotTimer = setInterval(() => {
     }
 }, 3_000);
 paperSnapshotTimer.unref?.();
+
+try {
+        const execSettings = JSON.parse(await readFile(path.join(process.cwd(), '.data', 'execution-settings.json'), 'utf8'));
+        if (execSettings && (execSettings.maxSlippagePct != null || execSettings.maxSlippagePts != null)) {
+            accountManager.setSlippageLimits(execSettings);
+            riskManagementService.setSlippageLimits(execSettings);
+        }
+    } catch (error) {
+        if (error?.code !== 'ENOENT') logError('Saved execution slippage settings could not be restored', { error: error?.message });
+    }
 
 try {
         const paperSettings = JSON.parse(await readFile(path.join(process.cwd(), '.data', 'paper-settings.json'), 'utf8'));
