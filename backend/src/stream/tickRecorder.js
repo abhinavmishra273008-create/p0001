@@ -3,20 +3,23 @@
 // Auto-records during Indian market hours (09:15-15:30 IST, Mon-Fri) when
 // `autoMarketHours: true` (default in server.js), OR whenever manually toggled on
 // or forced via TICK_RECORD=true. Every opened contract (option chain, CE, PE,
-// chart) is pinned and persisted to disk so recording continues seamlessly across
-// browser tab closes, page refreshes, and WebSocket reconnects.
+// chart, watchlist) is pinned and persisted to disk so recording continues
+// seamlessly across browser tab closes, page refreshes, screen locks, and feed
+// reconnects.
 //
 // One JSON line per event in .data/ticks/<SYMBOL>-<IST date>.jsonl:
-//   TICK:  { type:'TICK', rt, et, lt, ltp, bid, ask, oi, v, q, seq, sym, tok, ex, xt }
-//   GAP:   { type:'GAP', rt, sym, fromMs, toMs, durationMs, reason }   (never fake data!)
-//   TRADE / EXIT: { type:'TRADE'|'EXIT', rt, sym, strategyId, tradeId, side, quantity, fillPrice, triggerPrice, exitReason }
+//   TICK:  { type:'TICK', rt, ist, et, lt, ltp, bid, ask, oi, v, q, seq, sym, tok, ex, xt, strike, expiry, opt }
+//   GAP:   { type:'GAP', rt, ist, sym, fromMs, toMs, durationMs, reason }   (never fake data!)
+//   TRADE / EXIT: { type:'TRADE'|'EXIT', rt, ist, sym, strike, expiry, opt, strategyId, tradeId, side, quantity, fillPrice, triggerPrice, pnl, grossPnl, charges, netPnl, exitReason }
 import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { toEpochMs } from './candleAggregator.js';
 import { extractBidAskFromTick } from '../services/optionStrikeService.js';
+import { logError } from '../logger.js';
 
-const MAX_PINNED = 60;
+const MAX_PINNED = 120;
 const FLUSH_MS = 1_000;
+const STATE_SAVE_THROTTLE_MS = 30_000;
 const MAX_BUFFERED_LINES = 5_000;
 const DEFAULT_GAP_THRESHOLD_MS = 10_000;
 const IST_OFFSET_MS = 19_800_000;
@@ -25,6 +28,10 @@ const MARKET_CLOSE_MIN = 15 * 60 + 30; // 15:30 IST
 
 export function istDate(ms) {
     return new Date(Number(ms) + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+export function istTimestamp(ms) {
+    return new Date(Number(ms) + IST_OFFSET_MS).toISOString().replace('Z', '+05:30');
 }
 
 export function isWithinIstMarketHours(ms = Date.now()) {
@@ -47,6 +54,31 @@ export function parseRecordingMeta(name, type = 'ticks') {
     return { contract: clean.replace(/\.json$/i, ''), date: null };
 }
 
+/**
+ * Extract option contract metadata (strike, expiry, opt='CE'|'PE') from an
+ * instrument object or fallback symbol parser (e.g. NIFTY22DEC2625750CE).
+ */
+export function extractOptionMeta(ref = {}, fallbackSymbol = '') {
+    const symbol = String(ref?.symbol || fallbackSymbol || '').trim().toUpperCase();
+    let opt = ref?.optionType ? String(ref.optionType).toUpperCase() : null;
+    if (opt !== 'CE' && opt !== 'PE') {
+        opt = symbol.endsWith('CE') ? 'CE' : (symbol.endsWith('PE') ? 'PE' : null);
+    }
+    let strike = numOrNull(ref?.strike ?? ref?.strikePrice);
+    if (strike != null && strike <= 0) strike = null;
+    let expiry = ref?.expiry || ref?.expiryDate ? String(ref.expiry || ref.expiryDate).trim() : null;
+
+    if (opt && (strike == null || !expiry)) {
+        // Parse standard NSE/BSE option symbol: <UNDERLYING><DDMMMYY><STRIKE><CE|PE>
+        const m = /^([A-Z]+?)(\d{2}[A-Z]{3}\d{2})(\d+(?:\.\d+)?)(CE|PE)$/.exec(symbol);
+        if (m) {
+            if (!expiry) expiry = m[2];
+            if (strike == null) strike = Number(m[3]) || null;
+        }
+    }
+    return { strike, expiry: expiry || null, opt };
+}
+
 function safeName(symbol) {
     return String(symbol || 'UNKNOWN').replace(/[^A-Za-z0-9._-]/g, '_');
 }
@@ -63,7 +95,8 @@ export class TickRecorder {
         enabled = false,
         autoMarketHours = false,
         gapThresholdMs = DEFAULT_GAP_THRESHOLD_MS,
-        stateFile = null
+        stateFile = null,
+        onStatusChange = null
     } = {}) {
         this.dir = dir;
         this.forcedOn = Boolean(enabled);
@@ -71,22 +104,28 @@ export class TickRecorder {
         this.autoMarketHours = Boolean(autoMarketHours);
         this.gapThresholdMs = Math.max(1_000, Number(gapThresholdMs) || DEFAULT_GAP_THRESHOLD_MS);
         this.stateFile = stateFile;
-        this.pinned = []; // [{ symbol, token, exchange, exchangeType }]
+        this.onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : null;
+        this.pinned = []; // [{ symbol, token, exchange, exchangeType, strike, expiry, optionType }]
         this.startedAt = this.enabled ? Date.now() : null;
         this.recordedTicks = 0;
         this.recordedTrades = 0;
         this.gapsLogged = 0;
         this.lastTickAt = null;
         this.lastSavedAt = null;
+        this.lastStatePersistedAt = 0;
         this.feedState = 'LIVE';
         this.disconnectStartedAt = null;
         this.lastTickBySymbol = new Map(); // sym -> ms
         this.buffers = new Map(); // file name -> lines[]
         this.buffered = 0;
         this.timer = null;
+        this.marketClockTimer = null;
+        this.lastClockActive = null;
         this.writing = Promise.resolve();
+        this.stateWriteQueue = Promise.resolve();
         this.dirReady = null;
         this.errors = 0;
+        this.lastError = null;
     }
 
     /** True if recording should accept events at `nowMs` (manual ON, forced ON, or 09:15-15:30 IST auto). */
@@ -106,6 +145,51 @@ export class TickRecorder {
         return 'Recording';
     }
 
+    notifyStatusChange(nowMs = Date.now()) {
+        if (this.onStatusChange) {
+            try {
+                this.onStatusChange(this.getState(nowMs));
+            } catch {
+                // ignore listener failure
+            }
+        }
+    }
+
+    /**
+     * Watches IST market-hours transitions (09:15 open & 15:30 close).
+     * Fixes the bug where contracts pinned before 09:15 IST were never subscribed at market open,
+     * and ensures buffered ticks are flushed immediately at 15:30 IST close.
+     */
+    startMarketHoursClock(onTransition = null, intervalMs = 15_000) {
+        this.stopMarketHoursClock();
+        this.lastClockActive = this.isActiveAt(Date.now());
+        this.marketClockTimer = setInterval(() => {
+            const now = Date.now();
+            const active = this.isActiveAt(now);
+            if (active !== this.lastClockActive) {
+                this.lastClockActive = active;
+                if (active) {
+                    if (!this.startedAt) this.startedAt = now;
+                    onTransition?.('OPEN', this.getState(now));
+                } else {
+                    void this.flush().finally(() => {
+                        void this.persistState();
+                        onTransition?.('CLOSE', this.getState(Date.now()));
+                    });
+                }
+                this.notifyStatusChange(now);
+            }
+        }, Math.max(1_000, Number(intervalMs) || 15_000));
+        this.marketClockTimer.unref?.();
+    }
+
+    stopMarketHoursClock() {
+        if (this.marketClockTimer) {
+            clearInterval(this.marketClockTimer);
+            this.marketClockTimer = null;
+        }
+    }
+
     /** Restore the saved on/off switch and pinned contracts (call once at startup). */
     async loadState() {
         if (!this.stateFile) return this.getState();
@@ -123,27 +207,34 @@ export class TickRecorder {
         return this.getState();
     }
 
-    async persistState() {
-        if (!this.stateFile) return;
-        try {
-            await mkdir(path.dirname(this.stateFile), { recursive: true });
-            const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.tmp`;
-            await writeFile(tmp, JSON.stringify({
-                enabled: this.enabled,
-                startedAt: this.startedAt,
-                lastSavedAt: this.lastSavedAt,
-                pinned: this.pinned,
-                updatedAt: new Date().toISOString()
-            }, null, 2), 'utf8');
-            await rename(tmp, this.stateFile);
-        } catch {
-            this.errors += 1;
-        }
+    persistState() {
+        if (!this.stateFile) return Promise.resolve();
+        this.stateWriteQueue = this.stateWriteQueue.then(async () => {
+            try {
+                await mkdir(path.dirname(this.stateFile), { recursive: true });
+                const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+                await writeFile(tmp, JSON.stringify({
+                    enabled: this.enabled,
+                    startedAt: this.startedAt,
+                    lastSavedAt: this.lastSavedAt,
+                    pinned: this.pinned,
+                    updatedAt: new Date().toISOString()
+                }, null, 2), 'utf8');
+                await rename(tmp, this.stateFile);
+                this.lastStatePersistedAt = Date.now();
+            } catch (err) {
+                this.errors += 1;
+                this.lastError = err instanceof Error ? err.message : String(err);
+                logError('TickRecorder failed to persist recorder-state.json', { error: this.lastError });
+            }
+        });
+        return this.stateWriteQueue;
     }
 
     /**
-     * Pin one or more opened contracts (option chain, CE, PE, chart) so backend recording
-     * continues even after tab close, refresh, or WebSocket reconnect.
+     * Pin one or more opened contracts (option chain, CE, PE, chart, watchlist) so backend
+     * recording continues even after tab close, refresh, screen lock, or WebSocket reconnect.
+     * Uses LRU rotation at MAX_PINNED so newly opened views are never silently dropped.
      */
     pinContract(instrument) {
         if (!instrument?.symbol) return false;
@@ -151,28 +242,52 @@ export class TickRecorder {
     }
 
     pinContracts(instruments = []) {
-        let added = 0;
-        const existing = new Set(this.pinned.map((p) => p.symbol.toUpperCase()));
+        let changed = 0;
         for (const item of Array.isArray(instruments) ? instruments : []) {
-            const symbol = String(item?.symbol || '').trim();
-            if (!symbol || existing.has(symbol.toUpperCase())) continue;
-            if (this.pinned.length >= MAX_PINNED) break;
-            existing.add(symbol.toUpperCase());
-            this.pinned.push({
-                symbol,
-                token: String(item?.token ?? '').trim(),
-                exchange: String(item?.exchange || '').trim().toUpperCase() || null,
-                ...(item?.exchangeType != null ? { exchangeType: item.exchangeType } : {})
-            });
-            added += 1;
+            const normalized = normalizePinItem(item);
+            if (!normalized) continue;
+            const upper = normalized.symbol.toUpperCase();
+            const existingIdx = this.pinned.findIndex((p) => p.symbol.toUpperCase() === upper);
+            if (existingIdx >= 0) {
+                // Refresh only non-empty metadata fields (never erase a valid token/exchange!) & move to MRU tail
+                const prev = this.pinned[existingIdx];
+                const merged = {
+                    ...prev,
+                    ...(normalized.token ? { token: normalized.token } : {}),
+                    ...(normalized.exchange ? { exchange: normalized.exchange } : {}),
+                    ...(normalized.exchangeType != null ? { exchangeType: normalized.exchangeType } : {}),
+                    ...(normalized.strike != null ? { strike: normalized.strike } : {}),
+                    ...(normalized.expiry ? { expiry: normalized.expiry } : {}),
+                    ...(normalized.optionType ? { optionType: normalized.optionType } : {})
+                };
+                this.pinned.splice(existingIdx, 1);
+                this.pinned.push(merged);
+                continue;
+            }
+            if (this.pinned.length >= MAX_PINNED) {
+                this.pinned.shift(); // Evict oldest unused pin so new views always record
+            }
+            this.pinned.push(normalized);
+            changed += 1;
         }
-        if (added > 0) void this.persistState();
-        return added;
+        if (changed > 0) void this.persistState();
+        return changed;
     }
 
-    async setEnabled(enabled, pinned = undefined) {
+    /**
+     * Toggle manual recording. By default, any passed `pinned` list is MERGED into
+     * existing pins so toggling recording on/off never wipes out already-opened option
+     * chain / CE / PE / chart subscriptions (pass `{ replacePinned: true }` to overwrite).
+     */
+    async setEnabled(enabled, pinned = undefined, { replacePinned = false } = {}) {
         const next = Boolean(enabled) || this.forcedOn;
-        if (pinned !== undefined) this.pinned = normalizePinned(pinned);
+        if (pinned !== undefined) {
+            if (replacePinned) {
+                this.pinned = normalizePinned(pinned);
+            } else if (Array.isArray(pinned) && pinned.length > 0) {
+                this.pinContracts(pinned);
+            }
+        }
         if (next && !this.enabled) {
             this.startedAt = Date.now();
             this.recordedTicks = 0;
@@ -183,6 +298,7 @@ export class TickRecorder {
             await this.flush();
         }
         await this.persistState();
+        this.notifyStatusChange();
         return this.getState();
     }
 
@@ -208,7 +324,8 @@ export class TickRecorder {
             lastSavedAt: this.lastSavedAt,
             pinned: this.pinned.slice(),
             buffered: this.buffered,
-            errors: this.errors
+            errors: this.errors,
+            lastError: this.lastError
         };
     }
 
@@ -254,6 +371,7 @@ export class TickRecorder {
                     this.enqueueLine(this.fileFor(sym, nowMs), {
                         type: 'GAP',
                         rt: Number(nowMs),
+                        ist: istTimestamp(nowMs),
                         sym,
                         fromMs,
                         toMs: Number(nowMs),
@@ -263,34 +381,47 @@ export class TickRecorder {
                 }
             }
         }
+        if (upper !== prev) this.notifyStatusChange(nowMs);
     }
 
-    /** Record a trade entry or exit event directly alongside the contract's tick stream. */
+    /** Record a trade entry or exit event (including P&L and exit reason) alongside ticks. */
     recordTradeEvent(event, nowMs = Date.now()) {
         if (!this.isActiveAt(nowMs) || !event?.symbol) return;
         try {
             const sym = String(event.symbol).toUpperCase();
             const ts = Number(event.fillAt || event.time || nowMs);
             const side = String(event.side || 'BUY').toUpperCase();
+            const pinMeta = this.pinned.find((p) => p.symbol.toUpperCase() === sym) || {};
+            const { strike, expiry, opt } = extractOptionMeta({ ...pinMeta, ...event }, sym);
             this.recordedTrades += 1;
             this.enqueueLine(this.fileFor(sym, ts), {
                 type: side === 'SELL' ? 'EXIT' : 'TRADE',
                 rt: ts,
+                ist: istTimestamp(ts),
                 sym,
+                strike,
+                expiry,
+                opt,
                 strategyId: event.strategyId || null,
                 tradeId: event.tradeId || null,
                 side,
                 quantity: numOrNull(event.quantity),
                 fillPrice: event.fillPrice === 'UNKNOWN' ? 'UNKNOWN' : numOrNull(event.fillPrice ?? event.price),
                 triggerPrice: numOrNull(event.triggerPrice),
+                pnl: numOrNull(event.netPnl ?? event.pnl),
+                grossPnl: numOrNull(event.grossPnl),
+                charges: numOrNull(event.charges),
+                netPnl: numOrNull(event.netPnl),
                 exitReason: event.exitReason || event.reason || null
             });
-        } catch {
+        } catch (err) {
             this.errors += 1;
+            this.lastError = err instanceof Error ? err.message : String(err);
+            logError('TickRecorder failed to record trade event', { error: this.lastError });
         }
     }
 
-    /** Record one raw tick (LTP, bid, ask, OI, volume). Logs gaps; never fakes data. */
+    /** Record one raw tick (IST timestamp, strike/expiry/CE-PE, LTP, bid, ask, OI, volume). Logs gaps; never fakes data. */
     record(symbolRef, tick, receivedAt = Date.now()) {
         if (!this.isActiveAt(receivedAt) || !symbolRef?.symbol || !tick) return;
         try {
@@ -306,6 +437,7 @@ export class TickRecorder {
                 this.enqueueLine(file, {
                     type: 'GAP',
                     rt,
+                    ist: istTimestamp(rt),
                     sym,
                     fromMs: prevAt,
                     toMs: rt,
@@ -318,9 +450,12 @@ export class TickRecorder {
             this.recordedTicks += 1;
             this.lastTickAt = rt;
             const { bid, ask } = extractBidAskFromTick(tick);
+            const pinMeta = this.pinned.find((p) => p.symbol.toUpperCase() === sym.toUpperCase()) || {};
+            const { strike, expiry, opt } = extractOptionMeta({ ...pinMeta, ...symbolRef }, sym);
             const line = {
                 type: 'TICK',
                 rt,
+                ist: istTimestamp(rt),
                 et: numOrNull(tick.exchangeTimestamp),
                 lt: numOrNull(tick.lastTradedTimestamp),
                 ltp: numOrNull(tick.ltp),
@@ -333,15 +468,20 @@ export class TickRecorder {
                 sym,
                 tok: String(symbolRef.token ?? ''),
                 ex: symbolRef.exchange || null,
-                xt: symbolRef.exchangeType ?? null
+                xt: symbolRef.exchangeType ?? null,
+                strike,
+                expiry,
+                opt
             };
             this.enqueueLine(file, line);
-        } catch {
+        } catch (err) {
             this.errors += 1;
+            this.lastError = err instanceof Error ? err.message : String(err);
+            logError('TickRecorder failed to enqueue tick', { error: this.lastError });
         }
     }
 
-    /** Write everything buffered so far. Resolves when it is on disk and updates lastSavedAt. */
+    /** Write everything buffered so far in small batches. Logs & re-queues on disk write failure. */
     flush() {
         if (this.timer) {
             clearTimeout(this.timer);
@@ -359,31 +499,62 @@ export class TickRecorder {
                 try {
                     await appendFile(path.join(this.dir, file), `${lines.join('\n')}\n`, 'utf8');
                     wrote = true;
-                } catch {
+                } catch (err) {
                     this.errors += 1;
+                    this.lastError = err instanceof Error ? err.message : String(err);
+                    logError('TickRecorder disk flush failed', { file, lines: lines.length, error: this.lastError });
+                    // Re-queue failed batch (bounded) so transient lock errors do not silently drop ticks
+                    if (this.buffered + lines.length <= MAX_BUFFERED_LINES) {
+                        const existing = this.buffers.get(file) || [];
+                        this.buffers.set(file, [...lines, ...existing]);
+                        this.buffered += lines.length;
+                    }
                 }
             }
-            if (wrote) this.lastSavedAt = Date.now();
-        }).catch(() => {
+            if (wrote) {
+                this.lastError = null;
+                this.lastSavedAt = Date.now();
+                if (this.stateFile && this.lastSavedAt - this.lastStatePersistedAt >= STATE_SAVE_THROTTLE_MS) {
+                    void this.persistState();
+                }
+                this.notifyStatusChange(this.lastSavedAt);
+            }
+        }).catch((err) => {
             this.errors += 1;
+            this.lastError = err instanceof Error ? err.message : String(err);
+            this.dirReady = null;
+            logError('TickRecorder flush chain error', { error: this.lastError });
         });
         return this.writing;
     }
+}
+
+function normalizePinItem(item) {
+    const symbol = String(item?.symbol || '').trim();
+    if (!symbol) return null;
+    const strike = numOrNull(item?.strike ?? item?.strikePrice);
+    const expiry = item?.expiry || item?.expiryDate ? String(item.expiry || item.expiryDate).trim() : null;
+    const rawOpt = item?.optionType ? String(item.optionType).toUpperCase() : null;
+    const opt = (rawOpt === 'CE' || rawOpt === 'PE') ? rawOpt : null;
+    return {
+        symbol,
+        token: String(item?.token ?? '').trim(),
+        exchange: String(item?.exchange || '').trim().toUpperCase() || null,
+        ...(item?.exchangeType != null ? { exchangeType: item.exchangeType } : {}),
+        ...(strike != null && strike > 0 ? { strike } : {}),
+        ...(expiry ? { expiry } : {}),
+        ...(opt ? { optionType: opt } : {})
+    };
 }
 
 function normalizePinned(list) {
     const out = [];
     const seen = new Set();
     for (const item of Array.isArray(list) ? list : []) {
-        const symbol = String(item?.symbol || '').trim();
-        if (!symbol || seen.has(symbol.toUpperCase())) continue;
-        seen.add(symbol.toUpperCase());
-        out.push({
-            symbol,
-            token: String(item?.token ?? '').trim(),
-            exchange: String(item?.exchange || '').trim().toUpperCase() || null,
-            ...(item?.exchangeType != null ? { exchangeType: item.exchangeType } : {})
-        });
+        const normalized = normalizePinItem(item);
+        if (!normalized || seen.has(normalized.symbol.toUpperCase())) continue;
+        seen.add(normalized.symbol.toUpperCase());
+        out.push(normalized);
         if (out.length >= MAX_PINNED) break;
     }
     return out;

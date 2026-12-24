@@ -22,6 +22,7 @@ export class SmartStreamClient {
     running = false;
     connectPromise = null;
     hasCountedConnection = false;
+    lastMessageAt = 0;
     constructor(sessionManager, callbacks) {
         this.sessionManager = sessionManager;
         this.callbacks = callbacks;
@@ -120,11 +121,13 @@ export class SmartStreamClient {
                     this.hasCountedConnection = true;
                 }
                 this.reconnectAttempt = 0;
+                this.lastMessageAt = Date.now();
                 this.updateState('CONNECTED');
                 this.startPing();
                 void this.resubscribeAll();
             });
             this.ws.on('message', (data, isBinary) => {
+                this.lastMessageAt = Date.now();
                 if (!isBinary) {
                     this.handleTextMessage(data.toString());
                     return;
@@ -171,9 +174,19 @@ export class SmartStreamClient {
     startPing() {
         this.stopPing();
         this.pingTimer = setInterval(() => {
-            if (this.ws?.readyState === WebSocket.OPEN) {
-                this.ws.send('ping');
+            if (this.ws?.readyState !== WebSocket.OPEN) return;
+            // Detect half-open / zombie WebSocket (e.g. silent Wi-Fi drop or laptop screen lock):
+            // if 2+ ping intervals pass with zero pongs or ticks, force-close so auto-reconnect runs.
+            if (this.lastMessageAt > 0 && Date.now() - this.lastMessageAt > PING_MS * 2 + 5_000) {
+                this.callbacks.onError('SmartStream heartbeat timeout (no pong/ticks for >65s); forcing reconnect.');
+                try {
+                    this.ws.terminate();
+                } catch {
+                    // ignore terminate error
+                }
+                return;
             }
+            this.ws.send('ping');
         }, PING_MS);
     }
     stopPing() {

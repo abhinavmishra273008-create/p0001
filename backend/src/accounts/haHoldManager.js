@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { isDebugEnabled, logDebug, logInfo, logWarn } from '../logger.js';
 import { candleDirection } from '../../../shared/indicators/candleColor.js';
-import { calculateOrderCharges, normalizeChargeRates, sumTradeLogCharges } from '../../../shared/charges.js';
+import { calculateOrderCharges, calculateRoundTripPnl, normalizeChargeRates, sumTradeLogCharges } from '../../../shared/charges.js';
 import { evaluateIndicatorState } from './indicatorEvaluator.js';
 import { marketableLimitPrice } from './signalManager.js';
 import {
@@ -26,6 +26,7 @@ export const HA_HOLD_EXIT_REASONS = {
     UNIVERSAL_PROFIT: 'HA_UNIVERSAL_PROFIT',
     UNIVERSAL_EXIT: 'UNIVERSAL_EXIT',
     MANUAL_RISK_EXIT: 'MANUAL_RISK_EXIT',
+    MANUAL_EXIT: 'MANUAL_EXIT',
     CLOSED_DURING_DOWNTIME: 'CLOSED_DURING_DOWNTIME'
 };
 
@@ -321,7 +322,8 @@ export class HaHoldManager extends EventEmitter {
                             initialPoint,
                             costPrice: initialPoint,
                             entryPrice: initialPoint,
-                            stopBufferPts: Math.max(0, Number(entry.stopBufferPts ?? 0)),
+                            initialStopEnabled: entry.initialStopEnabled !== false,
+                            stopBufferPts: entry.stopBufferPts == null ? null : Math.max(0, Number(entry.stopBufferPts)),
                             targetPts: Math.max(0, Number(entry.targetPts ?? 0)),
                             ctcArmed: Boolean(entry.ctcArmed),
                             fillConfirmed: entry.fillConfirmed !== false
@@ -487,11 +489,13 @@ export class HaHoldManager extends EventEmitter {
     }
 
     getScheduleMinutes(rule) {
-        return {
-            start: this.parseTime(rule?.schedule?.startTime, 9 * 60 + 20),
-            noEntry: this.parseTime(rule?.schedule?.noNewEntryAfter, 14 * 60 + 45),
-            squareOff: this.parseTime(rule?.schedule?.squareOffTime, 15 * 60 + 15)
-        };
+        const start = this.parseTime(rule?.schedule?.startTime, 9 * 60 + 20);
+        const noEntry = this.parseTime(rule?.schedule?.noNewEntryAfter, 14 * 60 + 45);
+        const rawSquareOff = this.parseTime(rule?.schedule?.squareOffTime, 15 * 60 + 15);
+        const squareOff = rule?.schedule?.squareOffAtEndTime === true
+            ? Math.min(noEntry, rawSquareOff)
+            : rawSquareOff;
+        return { start, noEntry, squareOff };
     }
 
     isDualLegRule(rule) {
@@ -881,7 +885,9 @@ export class HaHoldManager extends EventEmitter {
             ltp: Number(ltp || 0),
             tradeId: entry?.tradeId || null,
             initialPoint: entry?.initialPoint ?? null,
-            stopPrice: entry ? round2(entry.initialPoint - Number(entry.stopBufferPts || 0)) : null,
+            stopPrice: entry && entry.initialStopEnabled !== false && entry.stopBufferPts != null
+                ? round2(entry.initialPoint - Number(entry.stopBufferPts || 0))
+                : null,
             targetPrice: entry && Number(entry.targetPts) > 0 ? round2(entry.initialPoint + Number(entry.targetPts)) : null,
             ctcArmed: Boolean(entry?.ctcArmed),
             candle: candle ? {
@@ -1498,7 +1504,8 @@ export class HaHoldManager extends EventEmitter {
 
             if (executed.status === 'SUBMITTED') {
                 const hh = rule.haHold || {};
-                const stopBufferPts = Math.max(0, Number(hh.stopBufferPts ?? 0));
+                const initialStopEnabled = hh.initialStopEnabled !== false;
+                const stopBufferPts = hh.stopBufferPts == null ? (initialStopEnabled ? 0 : null) : Math.max(0, Number(hh.stopBufferPts));
                 const targetPts = Math.max(0, Number(hh.targetPts ?? 0));
                 const reportedFill = Number(executed.fillPrice || executed.response?.data?.fillPrice || 0);
                 const fillPrice = reportedFill > 0 ? reportedFill : triggerPrice;
@@ -1528,6 +1535,7 @@ export class HaHoldManager extends EventEmitter {
                     fillAt: fillAt ?? nowMs,
                     fillPrice,
                     slippage,
+                    initialStopEnabled,
                     stopBufferPts,
                     targetPts,
                     ctcArmed: false,
@@ -1792,10 +1800,16 @@ export class HaHoldManager extends EventEmitter {
         nowMs = Date.now()
     } = {}) {
         const entry = this.activeEntries.get(legKey);
-        const resolvedCandleTime = exitCandleTime != null ? Number(exitCandleTime) : minuteBucketSec(nowMs);
+        const nowBucket = minuteBucketSec(nowMs);
+        const resolvedCandleTime = exitCandleTime != null
+            ? Math.max(Number(exitCandleTime), nowBucket)
+            : nowBucket;
         if (entry) {
             const hasRealFill = Number.isFinite(Number(fillPrice)) && Number(fillPrice) > 0;
             const actualFill = hasRealFill ? Number(fillPrice) : 'UNKNOWN';
+            let grossPnl = null;
+            let charges = null;
+            let netPnl = null;
             if (!hasRealFill) {
                 this.emitAlert(
                     'EXIT_FILL_UNKNOWN',
@@ -1803,8 +1817,16 @@ export class HaHoldManager extends EventEmitter {
                     { legKey, symbol: entry.symbol, tradeId: entry.tradeId, reason }
                 );
             } else {
-                const dir = entry.side === 'SELL' ? -1 : 1;
-                this.realizedPnlToday = round2(this.realizedPnlToday + dir * (actualFill - Number(entry.initialPoint ?? entry.costPrice ?? 0)) * Number(entry.quantity || 0));
+                const entryPx = Number(entry.initialPoint ?? entry.costPrice ?? entry.entryPrice ?? 0);
+                const qty = Number(entry.quantity || 0);
+                const rates = this.getChargeRates();
+                const rt = entry.side === 'SELL'
+                    ? calculateRoundTripPnl({ buyPrice: actualFill, sellPrice: entryPx, quantity: qty, rates })
+                    : calculateRoundTripPnl({ buyPrice: entryPx, sellPrice: actualFill, quantity: qty, rates });
+                grossPnl = rt.grossPnl;
+                charges = rt.charges;
+                netPnl = rt.netPnl;
+                this.realizedPnlToday = round2(this.realizedPnlToday + grossPnl);
             }
             const slippage = hasRealFill && Number.isFinite(Number(triggerPrice)) && Number(triggerPrice) > 0
                 ? round2(Number(triggerPrice) - actualFill) // for SELL: positive means filled lower than trigger (adverse)
@@ -1824,6 +1846,10 @@ export class HaHoldManager extends EventEmitter {
                 fillPrice: actualFill,
                 slippage,
                 price: hasRealFill ? actualFill : null,
+                pnl: netPnl,
+                grossPnl,
+                charges,
+                netPnl,
                 reason,
                 exitReason: reason,
                 candleTime: resolvedCandleTime,
@@ -1894,41 +1920,58 @@ export class HaHoldManager extends EventEmitter {
         if (!(initialPoint > 0)) return false;
 
         const strategyRisk = this.getStrategyRisk();
-        const stopBufferPts = Math.max(0, Number(entry.stopBufferPts ?? rule?.haHold?.stopBufferPts ?? 0));
+        const initialStopEnabled = entry.initialStopEnabled !== false
+            && rule?.haHold?.initialStopEnabled !== false
+            && entry.stopBufferPts != null;
+        const stopBufferPts = initialStopEnabled ? Math.max(0, Number(entry.stopBufferPts ?? rule?.haHold?.stopBufferPts ?? 0)) : null;
         const targetPts = Math.max(0, Number(entry.targetPts ?? rule?.haHold?.targetPts ?? 0));
         const ctcEnabled = Boolean(strategyRisk.ctc_enabled);
-        const ctcTrigger = Number(strategyRisk.ctc_trigger_points || 0);
-        const ctcLock = Number(strategyRisk.ctc_lock_points || 0);
+        const ctcTrigger = Math.max(0, Number(strategyRisk.ctc_trigger_points || 0));
+        const ctcLock = Math.max(0, Number(strategyRisk.ctc_lock_points || 0));
+        const isLong = entry.side !== 'SELL';
 
-        // 1) Profit Target check (if set)
-        if (targetPts > 0 && price >= initialPoint + targetPts) {
+        // 1) Fixed Profit Target check (if set)
+        if (targetPts > 0 && (isLong ? price >= initialPoint + targetPts : price <= initialPoint - targetPts)) {
             await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.PROFIT_TARGET_HIT, { ltp: price, candle, nowMs });
             return true;
         }
 
-        // 2) C2C (Cost-to-Cost): arms once price >= initialPoint + ctcTrigger (never arm+exit same tick!)
-        if (ctcEnabled && ctcTrigger > 0 && ctcLock < ctcTrigger && entry.fillConfirmed) {
-            if (!entry.ctcArmed && price >= initialPoint + ctcTrigger) {
+        // 2) C2C (Cost-to-Cost):
+        //    - If ctc_trigger_points > 0 (and lock < trigger): arms at entry ± trigger, exits on return to entry ± lock.
+        //    - If ctc_trigger_points === 0 && ctc_lock_points === 0: arms as soon as price moves strictly in profit
+        //      (price > entry for BUY; price < entry for SELL) and exits if price returns to entry.
+        //    Never arm and exit on the same tick!
+        const ctcConfigValid = ctcEnabled && entry.fillConfirmed && ((ctcTrigger === 0 && ctcLock === 0) || (ctcTrigger > 0 && ctcLock < ctcTrigger));
+        if (ctcConfigValid) {
+            const armedNow = ctcTrigger === 0
+                ? (isLong ? price > initialPoint : price < initialPoint)
+                : (isLong ? price >= initialPoint + ctcTrigger : price <= initialPoint - ctcTrigger);
+            if (!entry.ctcArmed && armedNow) {
                 entry.ctcArmed = true;
+                const lockLevel = round2(isLong ? initialPoint + ctcLock : initialPoint - ctcLock);
                 this.logEvaluation({
                     level: 'info', nowMs, ltp: price, entry, rule, legKey, symbol: entry.symbol,
                     candle, candleColor: this.originalCandleColor(candle),
-                    decision: 'CTC_ARMED', reason: `STOP_MOVED_TO_${round2(initialPoint + ctcLock)}`
+                    decision: 'CTC_ARMED', reason: `STOP_MOVED_TO_${lockLevel}`
                 });
                 void this.persistState();
                 this.emitStatus();
                 return false;
             }
-            if (entry.ctcArmed && price <= initialPoint + ctcLock) {
+            const ctcHit = isLong
+                ? price <= round2(initialPoint + ctcLock)
+                : price >= round2(initialPoint - ctcLock);
+            if (entry.ctcArmed && ctcHit) {
                 await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.CTC_COST_EXIT, { ltp: price, candle, nowMs });
                 return true;
             }
         }
 
-        // 3) Initial Stop (active when C2C is not armed): stopPrice = initialPoint - stopBufferPts
-        if (!entry.ctcArmed) {
-            const stopPrice = round2(initialPoint - stopBufferPts);
-            if (price <= stopPrice) {
+        // 3) Initial Stop (OPTIONAL — ONLY when initialStopEnabled is true and C2C is not armed).
+        //    When initialStopEnabled is false and C2C is off, falling below entry changes chart color only, not the trade.
+        if (!entry.ctcArmed && initialStopEnabled && stopBufferPts != null) {
+            const stopPrice = round2(isLong ? initialPoint - stopBufferPts : initialPoint + stopBufferPts);
+            if (isLong ? price <= stopPrice : price >= stopPrice) {
                 await this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.INITIAL_STOP, { ltp: price, candle, nowMs });
                 return true;
             }
@@ -1940,6 +1983,63 @@ export class HaHoldManager extends EventEmitter {
             decision: 'HOLD', reason: 'INSIDE_BOUNDS'
         });
         return false;
+    }
+
+    /**
+     * Manual Start for an Algo 2 rule: enters immediately at live LTP (still respecting
+     * risk halt, sizing limits, DurableOrderStore, and Paper/Live guards) and sets
+     * initialPoint = actual fill price so all exit & chart-color rules apply identically.
+     */
+    async manualStartEntry(ruleId, { optionType = null, nowMs = Date.now() } = {}) {
+        this.resetDayIfNeeded(new Date(nowMs));
+        if (!this.ruleStore) throw new Error('Algo 2 rule store unavailable');
+        if (this.stopAll) return { status: 'REJECTED', error: 'Trading stopped globally' };
+        if (!this.startupSynced) return { status: 'REJECTED', error: 'Waiting for broker sync to complete' };
+        if (this.riskService && !this.riskService.canTrade()) return { status: 'REJECTED', error: 'Trading halted by risk management' };
+        if (this.universalHit || this.checkUniversalReached(nowMs)) {
+            return { status: 'REJECTED', error: 'Algo 2 universal profit target already reached for today' };
+        }
+
+        const rules = await this.ruleStore.list();
+        const rule = rules.find((r) => r.id === ruleId);
+        if (!rule) throw new Error(`Algo 2 rule "${ruleId}" not found. Save the rule first.`);
+
+        let legKey = rule.id;
+        let optType = optionType;
+        let instrument = null;
+
+        if (this.isDualLegRule(rule)) {
+            const pair = await this.resolveBothStrikesForRule(rule, false);
+            optType = optionType === 'PE' ? 'PE' : 'CE';
+            legKey = `${rule.id}:${optType}`;
+            instrument = pair?.[optType] || null;
+        } else if (rule.strikeSelection?.enabled) {
+            optType = rule.strikeSelection.optionType === 'PE' ? 'PE' : 'CE';
+            instrument = await this.resolveSingleStrikeCached(rule);
+        } else {
+            instrument = this.resolveInstrument(rule);
+        }
+
+        if (!instrument?.symbol) {
+            return { status: 'REJECTED', error: 'Could not resolve a live contract for this rule' };
+        }
+        if (this.activeEntries.has(legKey) || this.inFlightRules.has(legKey)) {
+            return { status: 'REJECTED', error: `Position or order already active on ${legKey}` };
+        }
+
+        const activeCandle = this.candleAggregator?.getActiveCandle?.(instrument.symbol, TICK_INTERVAL) || null;
+        return this.dispatchEntry(rule, legKey, instrument, optType, activeCandle, nowMs);
+    }
+
+    /** Manually exit one open Algo 2 leg (reuses the single-exit-lock dispatchExit path). */
+    async manualExitLeg(legKey, { nowMs = Date.now() } = {}) {
+        const entry = this.activeEntries.get(legKey);
+        if (!entry) return { status: 'SKIPPED', error: 'No active trade for that leg' };
+        const rules = this.ruleStore ? await this.ruleStore.list() : [];
+        const rule = rules.find((r) => r.id === entry.ruleId) || null;
+        const ltp = this.latestLtp(entry.symbol) || Number(entry.initialPoint || 0);
+        const candle = this.candleAggregator?.getActiveCandle?.(entry.symbol, TICK_INTERVAL) || null;
+        return this.dispatchExit(rule, legKey, HA_HOLD_EXIT_REASONS.MANUAL_EXIT, { ltp, candle, nowMs });
     }
 
     /** Called on every incoming tick for fast exit evaluation (even when paused!). */

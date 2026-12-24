@@ -44,6 +44,7 @@ function mergeTicks(prev, changed, removed) {
 export function useBackendSocket(enabled) {
     const [connectionState, setConnectionState] = useState('DISCONNECTED');
     const [feedState, setFeedState] = useState({ state: 'DISCONNECTED', lastTickTime: 0, isStale: false });
+    const [recorderState, setRecorderState] = useState({ displayStatus: 'Stopped', recording: false, lastSavedAt: null, gapsLogged: 0 });
     const [watchlist, setWatchlist] = useState([]);
     const [ticks, setTicks] = useState({});
     const [accountSnapshot, setAccountSnapshot] = useState(null);
@@ -129,6 +130,9 @@ export function useBackendSocket(enabled) {
                     if (payload.type === 'feed:health' && payload.feedState) {
                         setFeedState(payload.feedState);
                     }
+                    if (payload.recorder) {
+                        setRecorderState(payload.recorder);
+                    }
 
                     if (
                         payload.type === 'candle:update'
@@ -209,6 +213,7 @@ export function useBackendSocket(enabled) {
     return {
         connectionState,
         feedState,
+        recorderState,
         watchlist: sortedWatchlist,
         ticks,
         accountSnapshot,

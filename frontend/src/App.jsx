@@ -80,6 +80,7 @@ export default function App() {
     const {
         connectionState,
         feedState,
+        recorderState,
         watchlist,
         ticks,
         accountSnapshot: socketSnapshot,
@@ -372,6 +373,30 @@ export default function App() {
                                 label={connectionState}
                                 title="Backend stream connection"
                             />
+                            <button
+                                type="button"
+                                onClick={() => navigateTo('replay')}
+                                className={`badge border text-[11px] font-semibold transition ${
+                                    recorderState?.displayStatus === 'Recording'
+                                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                        : recorderState?.displayStatus === 'Reconnecting'
+                                            ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                            : 'border-slate-700 bg-slate-900/70 text-slate-400 hover:text-slate-200'
+                                }`}
+                                title={`Backend Recorder: ${recorderState?.displayStatus || 'Stopped'}${recorderState?.lastSavedAt ? ` · Last saved ${new Date(recorderState.lastSavedAt).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' })} IST` : ''} — Click to open Replay Lab`}
+                            >
+                                <span className={`inline-block h-1.5 w-1.5 rounded-full ${
+                                    recorderState?.displayStatus === 'Recording' ? 'bg-emerald-400 animate-pulse'
+                                        : recorderState?.displayStatus === 'Reconnecting' ? 'bg-amber-400 animate-pulse'
+                                            : 'bg-slate-500'
+                                }`} />
+                                <span>REC: {recorderState?.displayStatus || 'Stopped'}</span>
+                                {recorderState?.lastSavedAt && (
+                                    <span className="font-mono text-[10px] opacity-80">
+                                        {new Date(recorderState.lastSavedAt).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' })}
+                                    </span>
+                                )}
+                            </button>
                             <StatusBadge
                                 ok={Boolean(marketHours?.open)}
                                 label={marketHours?.open ? 'MARKET OPEN' : 'MARKET CLOSED'}

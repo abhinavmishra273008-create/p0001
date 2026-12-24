@@ -50,9 +50,10 @@ const DEFAULT_RULE = {
         targetDelta: 0.5,
         strikePrice: 0
     },
-    schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
+    schedule: { startTime: '09:15', noNewEntryAfter: '14:00', squareOffTime: '15:15', squareOffAtEndTime: false },
     entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0 },
     haHold: {
+        initialStopEnabled: false,
         stopBufferPts: '',
         targetPts: 0
     }
@@ -60,7 +61,7 @@ const DEFAULT_RULE = {
 
 const DEFAULT_STRATEGY_RISK = {
     ctc_enabled: false,
-    ctc_trigger_points: 10,
+    ctc_trigger_points: 0,
     ctc_lock_points: 0,
     universal_profit_mode: 'AMOUNT',
     universal_profit_value: 0
@@ -175,9 +176,11 @@ function Algo2ContractPane({
         [candles, liveCandle]
     );
 
+    const ltp = Number(symbolTick?.tick?.ltp ?? symbolTick?.ltp ?? liveCandle?.close ?? 0);
+
     const haHoldEval = useMemo(
-        () => evaluateHaHoldFromOriginal(originalBars, { trades }),
-        [originalBars, trades]
+        () => evaluateHaHoldFromOriginal(originalBars, { trades, liveLtp: ltp > 0 ? ltp : null }),
+        [originalBars, trades, ltp]
     );
 
     const priceLines = useMemo(() => {
@@ -195,8 +198,6 @@ function Algo2ContractPane({
         }
         return [];
     }, [haHoldEval.entryLevel, trades]);
-
-    const ltp = Number(symbolTick?.tick?.ltp ?? symbolTick?.ltp ?? liveCandle?.close ?? 0);
 
     if (!symbol) {
         return (
@@ -229,7 +230,7 @@ function Algo2ContractPane({
                 </div>
                 <span className="inline-flex items-center gap-1.5 text-[10px] text-emerald-300">
                     <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
-                    Green = above entry price
+                    {haHoldEval.side === 'SELL' ? 'Green = below entry price (short in profit)' : 'Green = above entry price'}
                 </span>
             </div>
 
@@ -373,6 +374,7 @@ export function HaHoldPanel({
             schedule: { ...DEFAULT_RULE.schedule, ...(stored.schedule || {}) },
             entryTrigger: { ...DEFAULT_RULE.entryTrigger, ...(stored.entryTrigger || {}) },
             haHold: {
+                initialStopEnabled: stored.haHold?.initialStopEnabled !== false,
                 stopBufferPts: stored.haHold?.stopBufferPts ?? '',
                 targetPts: stored.haHold?.targetPts ?? 0
             }
@@ -583,7 +585,8 @@ export function HaHoldPanel({
     const buildRulePayload = (overrideEnabled = null) => {
         const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean(rule.enabled);
         const parseOptNum = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
-        const stopBufferPts = parseOptNum(rule.haHold?.stopBufferPts);
+        const initialStopEnabled = rule.haHold?.initialStopEnabled === true;
+        const stopBufferPts = initialStopEnabled ? parseOptNum(rule.haHold?.stopBufferPts) : null;
         const targetPts = parseOptNum(rule.haHold?.targetPts) ?? 0;
         const maxEntriesPerDay = parseOptNum(rule.maxEntriesPerDay);
         const reentryDelaySec = parseOptNum(rule.reentryDelaySec);
@@ -595,6 +598,7 @@ export function HaHoldPanel({
             maxEntriesPerDay: maxEntriesPerDay == null ? null : Math.floor(maxEntriesPerDay),
             reentryDelaySec: reentryDelaySec == null ? null : Math.floor(reentryDelaySec),
             haHold: {
+                initialStopEnabled,
                 stopBufferPts,
                 targetPts
             }
@@ -607,9 +611,10 @@ export function HaHoldPanel({
         setSavedMsg('');
         try {
             const ctcRisk = strategySettings.risk || {};
-            if ((ctcRisk.ctc_enabled || Number(ctcRisk.ctc_trigger_points) > 0 || Number(ctcRisk.ctc_lock_points) > 0)
-                && Number(ctcRisk.ctc_lock_points) >= Number(ctcRisk.ctc_trigger_points)) {
-                throw new Error(`C2C lock (${ctcRisk.ctc_lock_points}) must be strictly less than C2C trigger (${ctcRisk.ctc_trigger_points}).`);
+            const ctcTrig = Number(ctcRisk.ctc_trigger_points || 0);
+            const ctcLock = Number(ctcRisk.ctc_lock_points || 0);
+            if ((ctcTrig > 0 || ctcLock > 0) && ctcLock >= ctcTrig) {
+                throw new Error(`C2C lock (${ctcLock}) must be strictly less than C2C trigger (${ctcTrig}).`);
             }
             if (settingsDirtyRef.current) await saveStrategySettings(true);
             const payload = buildRulePayload(overrideEnabled);
@@ -657,6 +662,43 @@ export function HaHoldPanel({
             await refresh(null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to resume Algo 2');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const manualStartTrade = async (optionType = null) => {
+        setBusy(true);
+        setError('');
+        setSavedMsg('');
+        try {
+            if (settingsDirtyRef.current) await saveStrategySettings(true);
+            if (dirtyRef.current || !(status.rules || []).some((r) => r.id === rule.id)) {
+                await apiPost('/api/ha-hold/rules', buildRulePayload(true));
+                dirtyRef.current = false;
+            }
+            const res = await apiPost('/api/ha-hold/manual-entry', {
+                ruleId: rule.id,
+                ...(optionType ? { optionType } : {})
+            });
+            setSavedMsg(`Manual entry placed on ${optionType || describeRule(rule)} (Order ${res?.orderId || 'SUBMITTED'}). Initial point set to fill price.`);
+            await refresh(rule.id);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Manual entry failed');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const manualExitTrade = async (legKey) => {
+        setBusy(true);
+        setError('');
+        try {
+            await apiPost('/api/ha-hold/manual-exit', { legKey });
+            setSavedMsg(`Exited ${legKey}. Trade moved to history.`);
+            await refresh(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Manual exit failed');
         } finally {
             setBusy(false);
         }
@@ -750,6 +792,50 @@ export function HaHoldPanel({
                 : `Net ${inr(up?.netDayPnl ?? up?.dayPnl)} of ${inr(universalValue)} (Gross ${inr(up?.grossDayPnl)}, Chg ${inr(up?.chargesPaid)})`;
     const masterOn = Boolean(status.masterEnabled ?? status.enabled);
     const savedRules = Array.isArray(status.rules) ? status.rules : [];
+    const activeEntryList = useMemo(
+        () => Object.entries(status.activeEntries || {}).map(([legKey, entry]) => {
+            const sym = entry?.symbol || '';
+            const pkt = sym ? ticks?.[sym] : null;
+            const liveLtp = Number(pkt?.tick?.ltp ?? pkt?.ltp ?? entry?.initialPoint ?? 0);
+            const entryPx = Number(entry?.initialPoint ?? entry?.costPrice ?? entry?.entryPrice ?? 0);
+            const qty = Number(entry?.quantity || 0);
+            const dir = entry?.side === 'SELL' ? -1 : 1;
+            const livePnl = liveLtp > 0 && entryPx > 0 ? dir * (liveLtp - entryPx) * qty : 0;
+            return { legKey, ...entry, liveLtp, entryPx, livePnl };
+        }),
+        [status.activeEntries, ticks]
+    );
+    const closedTradeHistory = useMemo(() => {
+        const log = Array.isArray(status.tradeLog) ? status.tradeLog : [];
+        const entriesById = new Map();
+        const rows = [];
+        for (const item of log) {
+            if (!item) continue;
+            const key = String(item.tradeId || item.legKey || item.ruleId || '');
+            const isExit = Boolean(item.exitReason) || (entriesById.has(key) && entriesById.get(key).side !== item.side);
+            if (!isExit) {
+                entriesById.set(key, item);
+            } else {
+                const openRow = entriesById.get(key) || null;
+                entriesById.delete(key);
+                rows.push({
+                    tradeId: item.tradeId || key,
+                    symbol: item.symbol || openRow?.symbol || '—',
+                    side: openRow?.side || 'BUY',
+                    quantity: Number(item.quantity ?? openRow?.quantity ?? 0),
+                    entryAt: openRow ? Number(openRow.fillAt ?? openRow.time) : null,
+                    entryPrice: openRow ? Number(openRow.fillPrice ?? openRow.price ?? 0) : null,
+                    exitAt: Number(item.fillAt ?? item.time),
+                    exitPrice: item.fillPrice === 'UNKNOWN' ? null : Number(item.fillPrice ?? item.price ?? 0),
+                    grossPnl: item.grossPnl ?? null,
+                    charges: item.charges ?? null,
+                    netPnl: item.netPnl ?? item.pnl ?? null,
+                    exitReason: item.exitReason || item.reason || 'EXIT'
+                });
+            }
+        }
+        return rows.reverse();
+    }, [status.tradeLog]);
 
     return (
         <section className="panel space-y-4">
@@ -924,6 +1010,140 @@ export function HaHoldPanel({
                     trades={chartTrades}
                 />
             )}
+
+            {/* Active Trades (removed immediately on exit) & Closed Trade History (kept with exit reason & P&L) */}
+            <div className="grid gap-3 lg:grid-cols-2 text-xs">
+                <div className="space-y-2 rounded-lg border border-emerald-500/25 bg-slate-950/60 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-emerald-300">Active Trades ({activeEntryList.length})</span>
+                        <div className="flex items-center gap-1.5">
+                            {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' ? (
+                                <>
+                                    <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void manualStartTrade('CE')}
+                                        className="rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 px-2 py-1 text-[10px] font-bold text-emerald-300 disabled:opacity-50"
+                                    >
+                                        ▶ Enter CE Now
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() => void manualStartTrade('PE')}
+                                        className="rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 px-2 py-1 text-[10px] font-bold text-rose-300 disabled:opacity-50"
+                                    >
+                                        ▶ Enter PE Now
+                                    </button>
+                                </>
+                            ) : (
+                                <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void manualStartTrade(null)}
+                                    className="rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 px-2.5 py-1 text-[10px] font-bold text-cyan-300 disabled:opacity-50"
+                                >
+                                    ▶ Enter Now (Manual Start)
+                                </button>
+                            )}
+                        </div>
+                    </div>
+                    {activeEntryList.length === 0 ? (
+                        <p className="py-3 text-center text-[11px] text-slate-500">
+                            No active Algo 2 trade. Enter via scheduled window or click <strong>Enter Now</strong> to set the initial point.
+                        </p>
+                    ) : (
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-[11px]">
+                                <thead>
+                                    <tr className="border-b border-slate-800 text-left text-slate-500">
+                                        <th className="py-1 pr-2">Contract</th>
+                                        <th className="py-1 pr-2">Entry (Initial)</th>
+                                        <th className="py-1 pr-2">LTP</th>
+                                        <th className="py-1 pr-2">Qty</th>
+                                        <th className="py-1 pr-2">Live P&amp;L</th>
+                                        <th className="py-1 pr-2">C2C / Target</th>
+                                        <th className="py-1 text-right">Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {activeEntryList.map((t) => (
+                                        <tr key={t.legKey} className="border-b border-slate-800/60 text-slate-200">
+                                            <td className="py-1.5 pr-2 font-mono font-semibold">{t.symbol}</td>
+                                            <td className="py-1.5 pr-2 font-mono text-emerald-300">₹{t.entryPx.toFixed(2)}</td>
+                                            <td className="py-1.5 pr-2 font-mono">₹{t.liveLtp.toFixed(2)}</td>
+                                            <td className="py-1.5 pr-2 font-mono">{t.quantity}</td>
+                                            <td className={`py-1.5 pr-2 font-mono font-bold ${t.livePnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                {t.livePnl >= 0 ? '+' : ''}₹{t.livePnl.toFixed(2)}
+                                            </td>
+                                            <td className="py-1.5 pr-2 text-[10px] text-slate-400">
+                                                {t.ctcArmed ? <span className="text-cyan-300 font-bold">C2C ARMED</span> : (strategySettings.risk?.ctc_enabled ? 'C2C wait' : 'C2C off')}
+                                                {Number(t.targetPts) > 0 ? ` · Tgt +${t.targetPts}` : ''}
+                                            </td>
+                                            <td className="py-1.5 text-right">
+                                                <button
+                                                    type="button"
+                                                    disabled={busy}
+                                                    onClick={() => void manualExitTrade(t.legKey)}
+                                                    className="rounded bg-rose-500/20 hover:bg-rose-500/35 px-2 py-0.5 text-[10px] font-bold text-rose-300"
+                                                >
+                                                    Exit
+                                                </button>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </div>
+
+                <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                    <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-200">Trade History Today ({closedTradeHistory.length})</span>
+                        <span className="text-[10px] text-slate-500">Closed trades kept with exit reason &amp; net P&amp;L</span>
+                    </div>
+                    {closedTradeHistory.length === 0 ? (
+                        <p className="py-3 text-center text-[11px] text-slate-500">No closed Algo 2 trades yet today.</p>
+                    ) : (
+                        <div className="max-h-44 overflow-y-auto">
+                            <table className="w-full text-[11px]">
+                                <thead>
+                                    <tr className="border-b border-slate-800 text-left text-slate-500">
+                                        <th className="py-1 pr-2">Contract</th>
+                                        <th className="py-1 pr-2">Entry → Exit</th>
+                                        <th className="py-1 pr-2">Qty</th>
+                                        <th className="py-1 pr-2">Net P&amp;L</th>
+                                        <th className="py-1">Exit Reason</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {closedTradeHistory.map((h, idx) => (
+                                        <tr key={`${h.tradeId}-${idx}`} className="border-b border-slate-800/60 text-slate-200">
+                                            <td className="py-1 pr-2 font-mono">
+                                                <div>{h.symbol}</div>
+                                                <div className="text-[9px] text-slate-500">{h.entryAt ? formatTime(h.entryAt) : '—'} → {formatTime(h.exitAt)}</div>
+                                            </td>
+                                            <td className="py-1 pr-2 font-mono">
+                                                {h.entryPrice != null ? `₹${h.entryPrice.toFixed(2)}` : '—'} → {h.exitPrice != null ? `₹${h.exitPrice.toFixed(2)}` : 'UNKNOWN'}
+                                            </td>
+                                            <td className="py-1 pr-2 font-mono">{h.quantity}</td>
+                                            <td className={`py-1 pr-2 font-mono font-bold ${Number(h.netPnl || 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                                                {h.netPnl != null ? `${Number(h.netPnl) >= 0 ? '+' : ''}₹${Number(h.netPnl).toFixed(2)}` : '—'}
+                                            </td>
+                                            <td className="py-1">
+                                                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200">
+                                                    {h.exitReason}
+                                                </span>
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </div>
+            </div>
 
             {/* Instrument / Strike Selection */}
             <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3 text-xs">
@@ -1248,6 +1468,15 @@ export function HaHoldPanel({
                             onChange={(e) => updateRule((c) => ({ ...c, schedule: { ...c.schedule, squareOffTime: e.target.value } }))}
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                         />
+                        <label className="mt-1 flex items-center gap-1.5 text-[10px] text-slate-300">
+                            <input
+                                type="checkbox"
+                                checked={Boolean(rule.schedule?.squareOffAtEndTime)}
+                                onChange={(e) => updateRule((c) => ({ ...c, schedule: { ...c.schedule, squareOffAtEndTime: e.target.checked } }))}
+                                className="accent-cyan-500"
+                            />
+                            Square off open trades at end time
+                        </label>
                     </label>
                     <label className="block text-[11px] text-slate-400">Entry Mode (Original 1m)
                         <select
@@ -1271,22 +1500,38 @@ export function HaHoldPanel({
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                         />
                     </label>
-                    <label className="block text-[11px] text-slate-400">
-                        Stop Buffer (pts) <span className="text-rose-400">*</span>
-                        <input
-                            type="number"
-                            min="0"
-                            step="0.5"
-                            required
-                            placeholder="Required (e.g. 2)"
-                            value={rule.haHold?.stopBufferPts ?? ''}
-                            onChange={(e) => updateHaHold({ stopBufferPts: e.target.value === '' ? '' : Math.max(0, Number(e.target.value)) })}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                        {rule.haHold?.stopBufferPts !== '' && rule.haHold?.stopBufferPts !== null && Number(rule.haHold?.stopBufferPts) === 0 && (
-                            <span className="mt-0.5 block text-[10px] text-amber-300">Warning: buffer 0 puts stop right at fill price.</span>
+                    <div className="block text-[11px] text-slate-400">
+                        <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                            <input
+                                type="checkbox"
+                                checked={Boolean(rule.haHold?.initialStopEnabled)}
+                                onChange={(e) => updateHaHold({ initialStopEnabled: e.target.checked })}
+                                className="accent-cyan-500"
+                            />
+                            Initial Stop (optional)
+                        </label>
+                        {rule.haHold?.initialStopEnabled ? (
+                            <>
+                                <input
+                                    type="number"
+                                    min="0"
+                                    step="0.5"
+                                    required
+                                    placeholder="Buffer pts (e.g. 2)"
+                                    value={rule.haHold?.stopBufferPts ?? ''}
+                                    onChange={(e) => updateHaHold({ stopBufferPts: e.target.value === '' ? '' : Math.max(0, Number(e.target.value)) })}
+                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                                />
+                                {rule.haHold?.stopBufferPts !== '' && rule.haHold?.stopBufferPts !== null && Number(rule.haHold?.stopBufferPts) === 0 && (
+                                    <span className="mt-0.5 block text-[10px] text-amber-300">Warning: buffer 0 puts stop right at fill price.</span>
+                                )}
+                            </>
+                        ) : (
+                            <span className="mt-1 block text-[10px] text-slate-500">
+                                Off: if C2C is off, falling below entry changes chart color only.
+                            </span>
                         )}
-                    </label>
+                    </div>
                     <label className="block text-[11px] text-slate-400">Profit Target (pts, 0=off)
                         <input
                             type="number"
@@ -1336,15 +1581,15 @@ export function HaHoldPanel({
                             C2C (Cost-to-Cost)
                         </label>
                         <div className="grid grid-cols-2 gap-1.5">
-                            <label className="block text-[10px] text-slate-400">Trigger (pts)
+                            <label className="block text-[10px] text-slate-400">Trigger (0=any profit)
                                 <input
                                     type="number" min="0" step="0.5"
-                                    value={strategySettings.risk?.ctc_trigger_points ?? 10}
+                                    value={strategySettings.risk?.ctc_trigger_points ?? 0}
                                     onChange={(e) => updateStrategyRisk({ ctc_trigger_points: Math.max(0, Number(e.target.value) || 0) })}
                                     className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
                                 />
                             </label>
-                            <label className="block text-[10px] text-slate-400">Lock (&lt; trigger)
+                            <label className="block text-[10px] text-slate-400">Lock (0=entry)
                                 <input
                                     type="number" min="0" step="0.5"
                                     value={strategySettings.risk?.ctc_lock_points ?? 0}

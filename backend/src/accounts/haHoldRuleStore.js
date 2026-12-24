@@ -71,6 +71,9 @@ export const DEFAULT_HA_HOLD_RULE = {
         tickBufferPoints: 0
     },
     haHold: {
+        // When false and C2C is off, falling below entry changes chart color only, not the trade.
+        // Omitting initialStopEnabled with a numeric stopBufferPts keeps Initial Stop enabled.
+        initialStopEnabled: true,
         stopBufferPts: null,
         targetPts: 0
     }
@@ -104,10 +107,9 @@ export function validateHaHoldRisk(raw = {}, fallback = DEFAULT_HA_HOLD_RISK) {
     if (!Number.isFinite(lock) || lock < 0) {
         errors.push('ctc_lock_points must be a non-negative number.');
     }
-    if (ctcEnabled && !(trigger > 0)) {
-        errors.push('ctc_trigger_points must be greater than 0 when C2C is enabled.');
-    }
-    if (Number.isFinite(trigger) && Number.isFinite(lock) && (ctcEnabled || trigger > 0 || lock > 0) && lock >= trigger) {
+    // Note: ctc_trigger_points === 0 && ctc_lock_points === 0 is valid when C2C is enabled:
+    // it means "arm as soon as the trade moves into any profit (> entry) and exit on return to entry".
+    if (Number.isFinite(trigger) && Number.isFinite(lock) && (trigger > 0 || lock > 0) && lock >= trigger) {
         errors.push(`ctc_lock_points (${lock}) must be strictly less than ctc_trigger_points (${trigger}).`);
     }
 
@@ -152,12 +154,17 @@ export function validateHaHoldRule(rule = {}, { requireStartFields = false } = {
 
     const hh = rule.haHold || {};
     const mustHaveStartInputs = requireStartFields || rule.enabled === true;
+    const initialStopEnabled = hh.initialStopEnabled !== false;
 
-    if (isMissingNumber(hh.stopBufferPts)) {
-        if (mustHaveStartInputs) {
-            errors.push('Initial stop buffer (stopBufferPts) must be entered (>= 0) before starting Algo 2.');
+    if (initialStopEnabled) {
+        if (isMissingNumber(hh.stopBufferPts)) {
+            if (mustHaveStartInputs) {
+                errors.push('Initial stop buffer (stopBufferPts) must be entered (>= 0) before starting Algo 2.');
+            }
+        } else if (Number(hh.stopBufferPts) < 0) {
+            errors.push('stopBufferPts must be >= 0.');
         }
-    } else if (Number(hh.stopBufferPts) < 0) {
+    } else if (!isMissingNumber(hh.stopBufferPts) && Number(hh.stopBufferPts) < 0) {
         errors.push('stopBufferPts must be >= 0.');
     }
 
@@ -286,7 +293,11 @@ export class HaHoldRuleStore {
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
 
         const rawHh = rule.haHold || {};
+        if (rule.schedule?.squareOffAtEndTime !== undefined) {
+            normalized.schedule.squareOffAtEndTime = rule.schedule.squareOffAtEndTime === true;
+        }
         normalized.haHold = {
+            initialStopEnabled: rawHh.initialStopEnabled !== false,
             stopBufferPts: isMissingNumber(rawHh.stopBufferPts) ? null : Math.max(0, Number(rawHh.stopBufferPts)),
             targetPts: isMissingNumber(rawHh.targetPts) ? 0 : Math.max(0, Number(rawHh.targetPts))
         };

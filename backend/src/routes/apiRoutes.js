@@ -319,14 +319,38 @@ export async function registerApiRoutes(app, deps) {
         if (!result.ok) {
             return reply.status(404).send({ error: result.error });
         }
-        // Auto-pin opened option chain contracts (ATM ± 3 CE & PE) for 09:15-15:30 IST backend recording
-        if (deps.tickRecorder?.pinContracts && Array.isArray(result.rows) && result.rows.length > 0) {
+        // Auto-pin ALL opened option chain contracts (CE & PE with strike/expiry/optionType)
+        // for 09:15-15:30 IST backend recording (NOTE: optionChainService returns `result.strikes`).
+        const chainStrikes = Array.isArray(result.strikes) ? result.strikes : (Array.isArray(result.rows) ? result.rows : []);
+        if (deps.tickRecorder?.pinContracts && chainStrikes.length > 0) {
             const atm = Number(result.atmStrike || 0);
-            const sorted = result.rows.slice().sort((a, b) => Math.abs(Number(a.strikePrice) - atm) - Math.abs(Number(b.strikePrice) - atm));
+            const sorted = chainStrikes.slice().sort((a, b) => Math.abs(Number(a.strikePrice) - atm) - Math.abs(Number(b.strikePrice) - atm));
             const toPin = [];
-            for (const row of sorted.slice(0, 5)) {
-                if (row.call?.symbol && row.call?.token) toPin.push({ symbol: row.call.symbol, token: row.call.token, exchange: row.call.exchange || 'NFO' });
-                if (row.put?.symbol && row.put?.token) toPin.push({ symbol: row.put.symbol, token: row.put.token, exchange: row.put.exchange || 'NFO' });
+            for (const row of sorted.slice(0, 15)) {
+                const strike = Number(row.strikePrice) || null;
+                const expiry = result.expiry || null;
+                if (row.call?.symbol && row.call?.token) {
+                    toPin.push({
+                        symbol: row.call.symbol,
+                        token: row.call.token,
+                        exchange: row.call.exchange || 'NFO',
+                        exchangeType: row.call.exchangeType ?? 2,
+                        strike,
+                        expiry,
+                        optionType: 'CE'
+                    });
+                }
+                if (row.put?.symbol && row.put?.token) {
+                    toPin.push({
+                        symbol: row.put.symbol,
+                        token: row.put.token,
+                        exchange: row.put.exchange || 'NFO',
+                        exchangeType: row.put.exchangeType ?? 2,
+                        strike,
+                        expiry,
+                        optionType: 'PE'
+                    });
+                }
             }
             if (toPin.length > 0) {
                 deps.tickRecorder.pinContracts(toPin);
@@ -1239,13 +1263,15 @@ export async function registerApiRoutes(app, deps) {
             schedule: z.object({
                 startTime: z.string().optional(),
                 noNewEntryAfter: z.string().optional(),
-                squareOffTime: z.string().optional()
+                squareOffTime: z.string().optional(),
+                squareOffAtEndTime: z.boolean().optional()
             }).optional(),
             entryTrigger: z.object({
                 mode: z.enum(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'HA_GREEN_TICK', 'HA_GREEN_CLOSE']).optional(),
                 tickBufferPoints: z.number().optional()
             }).optional(),
             haHold: z.object({
+                initialStopEnabled: z.boolean().optional(),
                 stopBufferPts: z.number().min(0).nullable().optional(),
                 targetPts: z.number().min(0).nullable().optional()
             }).optional(),
@@ -1256,6 +1282,36 @@ export async function registerApiRoutes(app, deps) {
             const saved = await deps.haHoldManager.saveRule(body);
             const warnings = Array.isArray(saved?._warnings) ? saved._warnings : [];
             return { ok: true, rule: saved, warnings };
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/ha-hold/manual-entry', async (request, reply) => {
+        const body = z.object({
+            ruleId: z.string().min(1),
+            optionType: z.enum(['CE', 'PE']).optional()
+        }).parse(request.body || {});
+        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
+        try {
+            const res = await deps.haHoldManager.manualStartEntry(body.ruleId, { optionType: body.optionType || null });
+            if (res?.status !== 'SUBMITTED') {
+                return reply.status(409).send({ ok: false, ...res });
+            }
+            return { ok: true, ...res };
+        } catch (error) {
+            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
+    });
+
+    app.post('/api/ha-hold/manual-exit', async (request, reply) => {
+        const body = z.object({
+            legKey: z.string().min(1)
+        }).parse(request.body || {});
+        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
+        try {
+            const res = await deps.haHoldManager.manualExitLeg(body.legKey);
+            return { ok: res?.status === 'SUBMITTED', ...res };
         } catch (error) {
             return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -1391,22 +1447,34 @@ export async function registerApiRoutes(app, deps) {
     app.post('/api/recorder/toggle', async (request, reply) => {
         const body = z.object({
             enabled: z.boolean(),
-            // Symbols to keep subscribed (and so recorded) while recording, even off-screen.
-            symbols: z.array(z.string().min(1)).max(20).optional()
+            // Symbols to add/keep subscribed while recording (merged into existing pins unless replacePinned=true).
+            symbols: z.array(z.string().min(1)).max(60).optional(),
+            replacePinned: z.boolean().optional()
         }).parse(request.body || {});
         if (!deps.tickRecorder) return reply.status(503).send({ ok: false, error: 'Tick recorder unavailable' });
         let pinned;
         const unknownSymbols = [];
-        if (body.symbols) {
+        if (Array.isArray(body.symbols) && (body.symbols.length > 0 || body.replacePinned === true)) {
             pinned = [];
             for (const raw of body.symbols) {
                 const ref = deps.instrumentService?.getBySymbol?.(raw.trim().toUpperCase()) || deps.instrumentService?.getBySymbol?.(raw.trim());
-                if (ref?.token) pinned.push({ symbol: ref.symbol, token: String(ref.token), exchange: ref.exchange });
-                else unknownSymbols.push(raw);
+                if (ref?.token) {
+                    pinned.push({
+                        symbol: ref.symbol,
+                        token: String(ref.token),
+                        exchange: ref.exchange,
+                        exchangeType: ref.exchangeType,
+                        strike: ref.strike ?? null,
+                        expiry: ref.expiry || null
+                    });
+                } else {
+                    unknownSymbols.push(raw);
+                }
             }
         }
-        if (deps.tickRecorder.setEnabled) await deps.tickRecorder.setEnabled(body.enabled, pinned);
-        else {
+        if (deps.tickRecorder.setEnabled) {
+            await deps.tickRecorder.setEnabled(body.enabled, pinned, { replacePinned: body.replacePinned === true });
+        } else {
             deps.tickRecorder.enabled = body.enabled;
             if (!body.enabled) await deps.tickRecorder.flush();
         }

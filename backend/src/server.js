@@ -227,13 +227,24 @@ const haHoldManager = new HaHoldManager({
     subscribeSymbol: (instrument) => subscribeInstrument(instrument)
 });
 // The one tick -> risk -> candles -> rules path (the tick replay runs the same object).
-// Auto-records 09:15-15:30 IST every opened contract (option chain, CE, PE, charts),
-// surviving browser tab close, refresh, and feed reconnects.
+function broadcastRecorderStatus(state = null) {
+    const payload = JSON.stringify({
+        type: 'recorder:status',
+        recorder: state || tickRecorder.getState()
+    });
+    for (const client of wsClients) {
+        if (client.readyState === 1) client.send(payload);
+    }
+}
+
+// Auto-records 09:15-15:30 IST every opened contract (option chain, CE, PE, charts, watchlist),
+// surviving browser tab close, refresh, screen lock, and feed reconnects.
 const tickRecorder = new TickRecorder({
     dir: path.join(process.cwd(), '.data', 'ticks'),
     enabled: env.TICK_RECORD,
     autoMarketHours: true,
-    stateFile: path.join(process.cwd(), '.data', 'recorder-state.json')
+    stateFile: path.join(process.cwd(), '.data', 'recorder-state.json'),
+    onStatusChange: (state) => broadcastRecorderStatus(state)
 });
 const automationPipeline = new AutomationPipeline({
     candleAggregator,
@@ -816,6 +827,7 @@ async function bootstrap() {
                 type: 'bootstrap',
                 streamState: feedHealthManager.getState().state,
                 feedState: feedHealthManager.getState(),
+                recorder: tickRecorder.getState(),
                 watchlist: Array.from(watchlist.values()),
                 ticks: getLatestTickRecord(),
                 ...(brokerRouter.isPaperMode() ? {} : { accountSnapshot: accountService.getSnapshot() })
@@ -832,6 +844,15 @@ async function bootstrap() {
 
     app.get('/ws', { websocket: true }, wsHandler);
     app.get('/wss', { websocket: true }, wsHandler);
+
+    // Market-hours clock: at 09:15 IST automatically subscribe all pinned contracts;
+    // at 15:30 IST flush buffered ticks cleanly and broadcast status.
+    tickRecorder.startMarketHoursClock((phase) => {
+        if (phase === 'OPEN') {
+            scheduleSubscriptionSync();
+        }
+        broadcastRecorderStatus();
+    }, 15_000);
 
     // Tick broadcast every 150ms carrying only symbols that changed (delta).
     // Clients merge deltas into the full map they received in `bootstrap`.
@@ -938,6 +959,7 @@ async function bootstrap() {
         signalManager.stopScheduleClock();
         haHoldManager.stopScheduleClock();
         candleAggregator.stopCloseClock();
+        tickRecorder.stopMarketHoursClock();
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();
@@ -945,6 +967,7 @@ async function bootstrap() {
         orderFillTracker.stop();
         automationPipeline.stop();
         await tickRecorder.flush();
+        await tickRecorder.persistState();
         await indicatorSettingsStore.flush?.();
         await app.close();
         process.exit(0);
@@ -1021,6 +1044,7 @@ async function handleClientMessage(socket, raw) {
         if (message.type === 'watchlist:add') {
             const symbolRef = instrumentService.getBySymbol(message.symbol);
             if (!symbolRef) return;
+            tickRecorder.pinContract(symbolRef);
             void streamClient.upsertSubscription(symbolRef, message.mode ?? 3);
             watchlist.set(symbolRef.symbol, symbolRef);
             broadcastWatchlist();

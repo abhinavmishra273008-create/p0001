@@ -301,7 +301,7 @@ export function ReplayDashboard({
             const sym = String(captureSymbol || '').trim();
             const res = await apiPost('/api/recorder/toggle', {
                 enabled: starting,
-                ...(starting ? { symbols: sym ? [sym] : [] } : {})
+                ...(starting && sym ? { symbols: [sym] } : {})
             });
             setRecStatus((prev) => ({ ...prev, ...res }));
             if (res?.recording) {
@@ -587,6 +587,11 @@ export function ReplayDashboard({
                 </div>
             )}
 
+            {recStatus.lastError && (
+                <p className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                    Recorder write warning ({recStatus.errors} error{recStatus.errors === 1 ? '' : 's'}): {recStatus.lastError}
+                </p>
+            )}
             {err && <p className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">{err}</p>}
             {msg && <p className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-300">{msg}</p>}
 

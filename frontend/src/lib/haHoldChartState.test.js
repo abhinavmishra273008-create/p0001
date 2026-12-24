@@ -95,3 +95,66 @@ describe('haHoldTradesForSymbol', () => {
         ]);
     });
 });
+
+describe('Algo 2 display color rules (Task 2)', () => {
+    it('colors a RED candle strictly above entry GREEN, and keeps a RED candle at/below entry original (red)', () => {
+        const bars = [
+            bar(0, 100, 101, 99, 100),      // before entry
+            bar(1, 108, 109, 105, 106),     // RED candle (close 106 < open 108) but ABOVE entry 105 -> GREEN!
+            bar(2, 106, 106, 102, 103),     // RED candle (close 103 < open 106) and BELOW entry 105 -> original (no override -> red)
+            bar(3, 103, 105, 102, 105)      // GREEN candle AT entry 105 -> original (no override -> green)
+        ];
+        const snapshot = JSON.stringify(bars);
+        const res = evaluateHaHoldFromOriginal(bars, {
+            trades: [{ buyTime: bars[1].time, buyPrice: 105, exitTime: null }]
+        });
+        expect(res.colorByTime[bars[1].time]).toBe('green');
+        expect(res.colorByTime[bars[2].time]).toBeUndefined();
+        expect(res.colorByTime[bars[3].time]).toBeUndefined();
+        // Display color only: original OHLC prices are never mutated
+        expect(JSON.stringify(bars)).toBe(snapshot);
+    });
+
+    it('re-evaluates on every tick when liveLtp crosses entry repeatedly without mutating bar OHLC', () => {
+        const bars = [
+            bar(0, 100, 102, 99, 101),
+            bar(1, 106, 107, 103, 104) // forming bar (open 106, currently red)
+        ];
+        const trades = [{ buyTime: bars[1].time, buyPrice: 105, exitTime: null }];
+
+        const tick1 = evaluateHaHoldFromOriginal(bars, { trades, liveLtp: 105.5 }); // above -> green
+        expect(tick1.colorByTime[bars[1].time]).toBe('green');
+        expect(tick1.state).toBe('GREEN');
+
+        const tick2 = evaluateHaHoldFromOriginal(bars, { trades, liveLtp: 104.8 }); // below -> original
+        expect(tick2.colorByTime[bars[1].time]).toBeUndefined();
+        expect(tick2.state).toBe('NORMAL');
+
+        const tick3 = evaluateHaHoldFromOriginal(bars, { trades, liveLtp: 105.0 }); // exact entry -> original
+        expect(tick3.colorByTime[bars[1].time]).toBeUndefined();
+        expect(tick3.state).toBe('NORMAL');
+
+        const tick4 = evaluateHaHoldFromOriginal(bars, { trades, liveLtp: 106.2 }); // back above -> green
+        expect(tick4.colorByTime[bars[1].time]).toBe('green');
+        expect(tick4.state).toBe('GREEN');
+
+        const tick5 = evaluateHaHoldFromOriginal(bars, { trades, liveLtp: 104.0 }); // back below -> original
+        expect(tick5.colorByTime[bars[1].time]).toBeUndefined();
+        expect(tick5.state).toBe('NORMAL');
+    });
+
+    it('handles SHORT (SELL) positions profit-consistently: green below entry (profit), original at/above entry (loss)', () => {
+        const bars = [
+            bar(0, 110, 111, 109, 110),
+            bar(1, 104, 105, 101, 102), // below short entry 105 -> in profit -> GREEN
+            bar(2, 102, 108, 102, 107)  // above short entry 105 -> in loss -> original (no override)
+        ];
+        const res = evaluateHaHoldFromOriginal(bars, {
+            trades: [{ side: 'SELL', buyTime: bars[1].time, buyPrice: 105, exitTime: null }]
+        });
+        expect(res.side).toBe('SELL');
+        expect(res.colorByTime[bars[1].time]).toBe('green');
+        expect(res.colorByTime[bars[2].time]).toBeUndefined();
+        expect(res.state).toBe('NORMAL');
+    });
+});
