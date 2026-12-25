@@ -1,0 +1,45 @@
+# Backend with HTTPS for a server (VPS). Steps: docs/DEPLOY.md
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
+    environment:
+      TRUST_PROXY: "true" # Caddy stands in front
+    volumes:
+      # Passwords and keys stay on the server, not in the image.
+      - type: bind
+        source: ./backend/.env
+        target: /app/backend/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      # Rules, open trades, accounts, recordings and order log survive an update or a restart.
+      - data:/app/backend/.data
+      - cache:/app/backend/.cache
+      - audit:/app/backend/audit
+    logging: &logs
+      options:
+        max-size: 10m
+        max-file: "5"
+
+  # HTTPS: gets and renews the certificate by itself.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN:?write DOMAIN=your-address into the file .env next to docker-compose.yml} --to backend:8080
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy:/data
+    logging: *logs
+
+volumes:
+  data:
+  cache:
+  audit:
+  caddy:

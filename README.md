@@ -47,5 +47,6 @@ npm run build
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Setup and operations](docs/SETUP.md)
+- [Backend on a server with Docker](docs/DEPLOY.md)
 
 `ENABLE_TRADING=true` unlocks the Real button; the app still starts in Paper. Read [Real trading](docs/SETUP.md#real-trading) first.
