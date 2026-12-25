@@ -1,9 +1,21 @@
-import { appendFile, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+// Every order this app sends, kept on disk: what was sent, the broker's answer and how it ended.
+// After a crash the app looks up what became of the orders that were still open.
+//
+// Each change is added to a log file (order-intents.json.wal). The whole list is written when that
+// log gets long and at shutdown. No order ever waits for the disk.
+import { mkdir, open, readFile, truncate } from 'node:fs/promises';
 import path from 'node:path';
+import { logWarn } from '../logger.js';
+import { writeFileAtomic } from './atomicFile.js';
 
-const TERMINAL_STATUSES = new Set(['COMPLETE', 'REJECTED', 'CANCELLED']);
-const TERMINAL_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
-const COMPACT_DEBOUNCE_MS = 250;
+const FINAL_STATUSES = new Set(['COMPLETE', 'REJECTED', 'CANCELLED']);
+const LOG_MAX_LINES = 1_000;
+const OPEN_KEEP_MS = 3 * 24 * 60 * 60 * 1000;
+const IST_OFFSET_MS = 19_800_000;
+const DAY_MS = 86_400_000;
+
+const istDay = (ms) => Math.floor((ms + IST_OFFSET_MS) / DAY_MS);
+const createdMs = (intent) => Date.parse(intent.createdAt || intent.updatedAt || '') || 0;
 
 export class DurableOrderStore {
     constructor({ filePath = path.join(process.cwd(), '.data', 'order-intents.json') } = {}) {
@@ -11,279 +23,195 @@ export class DurableOrderStore {
         this.walPath = `${filePath}.wal`;
         this.intents = new Map();
         this.byIdempotencyKey = new Map();
+        this.byOrderId = new Map();
         this.loaded = false;
-        this.dirReady = false;
         this.walHandle = null;
-        this.writeQueue = Promise.resolve();
-        this.compactTimer = null;
+        this.walLines = 0;
+        this.waitingLines = [];
+        this.compactWanted = false;
+        this.writing = null;
     }
 
     async load() {
         if (this.loaded) return;
-        const ingest = (intent) => {
-            if (!intent?.intentId) return;
-            this.intents.set(intent.intentId, intent);
-            if (intent.idempotencyKey) this.byIdempotencyKey.set(intent.idempotencyKey, intent);
-        };
+        const ingest = (intent) => { if (intent?.intentId) this.index(intent); };
         try {
             const raw = JSON.parse(await readFile(this.filePath, 'utf8'));
             for (const intent of raw?.intents || []) ingest(intent);
         } catch (error) {
-            if (error?.code !== 'ENOENT') throw error;
+            if (error?.code !== 'ENOENT') logWarn('The saved order list could not be read', { error: error?.message });
         }
-        // Replay any uncompacted crash-recovery WAL lines written before process exit
         try {
-            const wal = await readFile(this.walPath, 'utf8');
-            for (const line of wal.split(/\r?\n/)) {
-                const trimmed = line.trim();
-                if (!trimmed) continue;
+            for (const line of (await readFile(this.walPath, 'utf8')).split(/\r?\n/)) {
+                if (!line.trim()) continue;
+                this.walLines += 1;
                 try {
-                    ingest(JSON.parse(trimmed));
+                    ingest(JSON.parse(line));
                 } catch {
-                    // ignore torn trailing WAL line on hard power-loss
+                    // The last line can be cut off after a power loss.
                 }
             }
         } catch (error) {
-            if (error?.code !== 'ENOENT') throw error;
+            if (error?.code !== 'ENOENT') logWarn('The order log could not be read', { error: error?.message });
         }
+        this.removeOld();
         this.loaded = true;
     }
 
-    /**
-     * Terminal intents (COMPLETE/REJECTED/CANCELLED) older than the retention
-     * window are dropped so the file written before every live order stays
-     * small. PENDING/UNKNOWN/OPEN/SUBMITTED intents are always kept because
-     * reconciliation depends on them. The audit log keeps the full history.
-     */
-    pruneTerminal(now = Date.now()) {
+    index(intent) {
+        this.intents.set(intent.intentId, intent);
+        if (intent.idempotencyKey) this.byIdempotencyKey.set(intent.idempotencyKey, intent);
+        if (intent.brokerOrderId) this.byOrderId.set(String(intent.brokerOrderId), intent);
+    }
+
+    /** Orders are valid for one day: finished ones of earlier days are no longer needed. */
+    removeOld(now = Date.now()) {
         for (const [id, intent] of this.intents) {
-            if (!TERMINAL_STATUSES.has(String(intent.status || '').toUpperCase())) continue;
-            const updated = Date.parse(intent.updatedAt || intent.createdAt || '') || 0;
-            if (now - updated > TERMINAL_RETENTION_MS) {
-                this.intents.delete(id);
-                if (intent.idempotencyKey && this.byIdempotencyKey.get(intent.idempotencyKey)?.intentId === id) {
-                    this.byIdempotencyKey.delete(intent.idempotencyKey);
-                }
-            }
+            const created = createdMs(intent);
+            const keep = FINAL_STATUSES.has(intent.status) ? istDay(created) >= istDay(now) : now - created < OPEN_KEEP_MS;
+            if (keep) continue;
+            this.intents.delete(id);
+            if (this.byIdempotencyKey.get(intent.idempotencyKey) === intent) this.byIdempotencyKey.delete(intent.idempotencyKey);
+            if (this.byOrderId.get(String(intent.brokerOrderId)) === intent) this.byOrderId.delete(String(intent.brokerOrderId));
         }
     }
 
-    async closeWalHandle() {
-        if (!this.walHandle) return;
-        const h = this.walHandle;
-        this.walHandle = null;
-        await h.close().catch(() => {});
-    }
+    // ---------------------------------------------------------------- orders
 
-    async appendWal(intent) {
-        if (!this.dirReady) {
-            await mkdir(path.dirname(this.filePath), { recursive: true });
-            this.dirReady = true;
-        }
-        const line = `${JSON.stringify(intent)}\n`;
-        try {
-            if (!this.walHandle) {
-                this.walHandle = await open(this.walPath, 'a', 0o600);
-            }
-            await this.walHandle.write(line, null, 'utf8');
-        } catch {
-            await this.closeWalHandle();
-            await appendFile(this.walPath, line, { encoding: 'utf8', mode: 0o600 });
-        }
-        if (!this.compactTimer) {
-            this.compactTimer = setTimeout(() => {
-                this.compactTimer = null;
-                void this.enqueueWrite(() => this.persist());
-            }, COMPACT_DEBOUNCE_MS);
-            this.compactTimer.unref?.();
-        }
-    }
-
-    async persist() {
-        if (this.compactTimer) {
-            clearTimeout(this.compactTimer);
-            this.compactTimer = null;
-        }
-        if (!this.dirReady) {
-            await mkdir(path.dirname(this.filePath), { recursive: true });
-            this.dirReady = true;
-        }
-        await this.closeWalHandle();
-        this.pruneTerminal();
-        const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-        const payload = JSON.stringify({
-            version: 1,
-            updatedAt: new Date().toISOString(),
-            intents: Array.from(this.intents.values())
-        });
-        await writeFile(tempPath, payload, { mode: 0o600 });
-        await rename(tempPath, this.filePath);
-        await unlink(this.walPath).catch(() => {});
-    }
-
-    async flush() {
-        return this.enqueueWrite(() => this.persist());
-    }
-
-    enqueueWrite(operation) {
-        const next = this.writeQueue.catch(() => {}).then(operation);
-        this.writeQueue = next.catch(() => {});
-        return next;
-    }
-
+    /** Remember an order before it is sent. Returns the existing one when the key was already used. */
     async createIntent({ intentId, accountId = 'PRIMARY', idempotencyKey = intentId, params = {} }) {
         if (!this.loaded) await this.load();
         const existing = this.byIdempotencyKey.get(idempotencyKey);
         if (existing) return existing;
+        const now = new Date().toISOString();
         const intent = {
             intentId,
             idempotencyKey,
             accountId,
             status: 'PENDING_SUBMISSION',
-            reconcileRequired: false,
             brokerOrderId: null,
             params,
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString()
+            createdAt: now,
+            updatedAt: now
         };
-        this.intents.set(intentId, intent);
-        this.byIdempotencyKey.set(idempotencyKey, intent);
-        // Crash-safe sub-ms WAL append before broker order leaves server (compacted asynchronously)
-        await this.enqueueWrite(() => this.appendWal(intent));
+        this.index(intent);
+        this.log(intent);
         return intent;
     }
 
-    async getIntent(intentId) {
-        if (!this.loaded) await this.load();
-        return this.intents.get(intentId) || null;
-    }
-
-    async getByIdempotencyKey(idempotencyKey) {
-        if (!this.loaded) await this.load();
-        return this.byIdempotencyKey.get(idempotencyKey) || null;
-    }
-
-    async markSubmitted(intentId, brokerOrderId, response = null) {
-        if (!this.loaded) await this.load();
+    update(intentId, changes) {
         const intent = this.intents.get(intentId);
         if (!intent) return null;
-        Object.assign(intent, {
-            status: 'SUBMITTED',
-            reconcileRequired: false,
-            brokerOrderId: brokerOrderId || intent.brokerOrderId,
-            response,
-            updatedAt: new Date().toISOString()
+        Object.assign(intent, changes, { updatedAt: new Date().toISOString() });
+        if (intent.brokerOrderId) this.byOrderId.set(String(intent.brokerOrderId), intent);
+        this.log(intent);
+        return intent;
+    }
+
+    markSubmitted(intentId, brokerOrderId, response = null) {
+        return this.update(intentId, { status: 'SUBMITTED', brokerOrderId: brokerOrderId ? String(brokerOrderId) : null, response });
+    }
+
+    markRejected(intentId, response = null) {
+        return this.update(intentId, { status: 'REJECTED', response });
+    }
+
+    /** The answer got lost: the order may or may not have been placed. */
+    markUnknown(intentId, error = null) {
+        return this.update(intentId, { status: 'UNKNOWN', error });
+    }
+
+    /** `outcome` is a result of OrderFillTracker. */
+    markFinished(intentId, outcome) {
+        let status = 'CANCELLED';
+        if (outcome.status === 'FILLED') status = 'COMPLETE';
+        else if (outcome.reason === 'ORDER_REJECTED' || outcome.status === 'NOT_PLACED') status = 'REJECTED';
+        return this.update(intentId, {
+            status,
+            ...(outcome.orderId ? { brokerOrderId: String(outcome.orderId) } : {}),
+            averagePrice: outcome.avgPrice || null,
+            filledShares: outcome.filledQty || 0,
+            ...(outcome.text ? { text: outcome.text } : {})
         });
-        void this.enqueueWrite(() => this.appendWal(intent));
-        return intent;
     }
 
-    async markRejected(intentId, response = null) {
-        if (!this.loaded) await this.load();
-        const intent = this.intents.get(intentId);
-        if (!intent) return null;
-        Object.assign(intent, {
-            status: 'REJECTED',
-            reconcileRequired: false,
-            response,
-            updatedAt: new Date().toISOString()
-        });
-        void this.enqueueWrite(() => this.appendWal(intent));
-        return intent;
+    /** Orders whose end is not known yet. */
+    openIntents() {
+        return Array.from(this.intents.values()).filter((intent) => !FINAL_STATUSES.has(intent.status));
     }
 
-    async markUnknownAndReconcile(intentId, getOrderBook, hint = {}) {
-        await this.load();
-        const intent = this.intents.get(intentId);
-        if (!intent) return null;
+    findByOrderId(orderId) {
+        return this.byOrderId.get(String(orderId || '')) || null;
+    }
 
-        let brokerOrderId = hint.brokerOrderId || null;
-        let matchedRow = null;
-        try {
-            const book = await getOrderBook();
-            const rows = Array.isArray(book?.data) ? book.data : [];
-            const claimedOrderIds = new Set(
-                Array.from(this.intents.values())
-                    .filter((item) => item.intentId !== intentId && item.brokerOrderId)
-                    .map((item) => String(item.brokerOrderId))
-            );
-            if (!brokerOrderId) {
-                const symbol = String(intent.params?.tradingsymbol || '').toUpperCase();
-                const side = String(intent.params?.transactiontype || '').toUpperCase();
-                const qty = Number(intent.params?.quantity || 0);
-                matchedRow = rows.find((row) => {
-                    const oid = String(row.orderid || row.order_id || '');
-                    if (oid && claimedOrderIds.has(oid)) return false;
-                    return String(row.tradingsymbol || '').toUpperCase() === symbol
-                        && String(row.transactiontype || '').toUpperCase() === side
-                        && Number(row.quantity || row.filledshares || 0) === qty;
-                }) || null;
-                brokerOrderId = matchedRow?.orderid || matchedRow?.order_id || null;
-            } else {
-                matchedRow = rows.find((row) =>
-                    String(row.orderid || row.order_id || '') === String(brokerOrderId)
-                ) || null;
-                if (!matchedRow) brokerOrderId = null;
+    /** News from the broker's order stream about one of our orders; null for orders of other apps. */
+    applyOrderUpdate(update) {
+        const intent = this.findByOrderId(update?.orderid || update?.orderId);
+        if (!intent) return null;
+        const raw = String(update?.status || update?.orderstatus || '').toLowerCase();
+        let status = 'OPEN';
+        if (raw.includes('reject')) status = 'REJECTED';
+        else if (raw.includes('cancel')) status = 'CANCELLED';
+        else if (raw.includes('complete')) status = 'COMPLETE';
+        // A late "open" must not reopen an order that is already finished.
+        if (status === 'OPEN' && FINAL_STATUSES.has(intent.status)) return intent;
+        return this.update(intent.intentId, { status, brokerUpdate: update });
+    }
+
+    // ---------------------------------------------------------------- disk
+
+    log(intent) {
+        this.waitingLines.push(JSON.stringify(intent));
+        if (!this.writing) this.writing = this.write();
+    }
+
+    async write() {
+        await mkdir(path.dirname(this.filePath), { recursive: true }).catch(() => {});
+        while (this.waitingLines.length > 0 || this.compactWanted) {
+            const lines = this.waitingLines.splice(0);
+            try {
+                if (lines.length > 0) {
+                    this.walHandle ||= await open(this.walPath, 'a', 0o600);
+                    await this.walHandle.write(`${lines.join('\n')}\n`, null, 'utf8');
+                    this.walLines += lines.length;
+                }
+                if (this.compactWanted || this.walLines > LOG_MAX_LINES) await this.compact();
+            } catch (error) {
+                logWarn('The order log could not be written', { error: error?.message });
+                await this.closeLog();
+                this.compactWanted = false;
             }
-        } catch {
-            brokerOrderId = null;
-            matchedRow = null;
         }
-
-        if (brokerOrderId) {
-            const rawStatus = String(matchedRow?.orderstatus || matchedRow?.status || '').toLowerCase();
-            intent.brokerOrderId = brokerOrderId;
-            intent.reconcileRequired = false;
-            intent.averagePrice = Number(matchedRow?.averageprice || 0) || null;
-            intent.filledShares = Number(matchedRow?.filledshares || 0) || 0;
-            if (rawStatus.includes('reject')) {
-                intent.status = 'REJECTED';
-            } else if (rawStatus.includes('cancel')) {
-                intent.status = 'CANCELLED';
-            } else if (rawStatus.includes('complete')) {
-                intent.status = 'COMPLETE';
-            } else {
-                intent.status = 'SUBMITTED';
-            }
-        } else {
-            intent.status = 'UNKNOWN';
-            intent.reconcileRequired = true;
-        }
-        intent.updatedAt = new Date().toISOString();
-        await this.enqueueWrite(() => this.persist());
-        return intent;
+        this.writing = null;
     }
 
-    async reconcileAll(getOrderBook) {
-        await this.load();
-        const unknownOrPending = Array.from(this.intents.values()).filter((intent) =>
-            ['PENDING_SUBMISSION', 'UNKNOWN'].includes(intent.status)
-        );
-        const results = [];
-        for (const intent of unknownOrPending) {
-            results.push(await this.markUnknownAndReconcile(intent.intentId, getOrderBook));
-        }
-        return results;
+    /** Write the whole list; the log then starts again empty. */
+    async compact() {
+        this.compactWanted = false;
+        this.removeOld();
+        await writeFileAtomic(this.filePath, JSON.stringify({
+            version: 1,
+            updatedAt: new Date().toISOString(),
+            intents: Array.from(this.intents.values())
+        }));
+        // Lines that arrived meanwhile are still waiting, so nothing newer is lost here.
+        await this.closeLog();
+        await truncate(this.walPath, 0).catch(() => {});
+        this.walLines = 0;
     }
 
-    async applyOrderUpdate(update) {
-        await this.load();
-        const brokerOrderId = String(update?.orderid || update?.orderId || update?.order_id || '').trim();
-        if (!brokerOrderId) return null;
-        const intent = Array.from(this.intents.values()).find((item) =>
-            String(item.brokerOrderId || '') === brokerOrderId
-        );
-        if (!intent) return null;
-        const rawStatus = String(update?.status || update?.orderstatus || '').toLowerCase();
-        if (rawStatus.includes('reject')) intent.status = 'REJECTED';
-        else if (rawStatus.includes('cancel')) intent.status = 'CANCELLED';
-        else if (rawStatus.includes('complete')) intent.status = 'COMPLETE';
-        else if (rawStatus.includes('open') || rawStatus.includes('pending') || rawStatus.includes('trigger')) intent.status = 'OPEN';
-        else intent.status = 'SUBMITTED';
-        intent.brokerUpdate = update;
-        intent.reconcileRequired = false;
-        intent.updatedAt = new Date().toISOString();
-        await this.enqueueWrite(() => this.persist());
-        return intent;
+    async closeLog() {
+        const handle = this.walHandle;
+        this.walHandle = null;
+        await handle?.close().catch(() => {});
+    }
+
+    /** Resolves when everything is on disk (shutdown). */
+    async flush() {
+        if (!this.loaded) return;
+        this.compactWanted = true;
+        if (!this.writing) this.writing = this.write();
+        await this.writing;
+        await this.closeLog();
     }
 }

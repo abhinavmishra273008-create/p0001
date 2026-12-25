@@ -304,6 +304,7 @@ export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEdit
     };
 
     useImperativeHandle(ref, () => ({
+        isDirty: () => Boolean(dirtyRef.current && keys.length),
         saveIfDirty: () => (dirtyRef.current && keys.length ? save({ rethrow: true }) : Promise.resolve(null))
     }));
 

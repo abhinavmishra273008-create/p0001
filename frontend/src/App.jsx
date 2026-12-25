@@ -160,19 +160,19 @@ export default function App() {
     useEffect(() => {
         if (!authenticated) return;
         void fetchAccount();
-        void apiGet('/api/broker/mode')
-            .then((res) => {
-                if (res.ok && res.mode) setBrokerMode(res.mode);
-            })
-            .catch(() => {});
     }, [authenticated, fetchAccount]);
 
-    // Market status polling
+    // Market status and paper/real mode (a restart of the backend can change the mode)
     useEffect(() => {
         if (!authenticated) return undefined;
         const loadHealth = () => {
             void apiGet('/api/health')
                 .then((health) => setMarketHours(health.marketHoursIst))
+                .catch(() => {});
+            void apiGet('/api/broker/mode')
+                .then((res) => {
+                    if (res.ok && res.mode) setBrokerMode(res.mode);
+                })
                 .catch(() => {});
         };
         loadHealth();
@@ -268,7 +268,7 @@ export default function App() {
     });
 
     // Handle Square Off or Quick Trade from Account/Positions table
-    const handleTradeFromPosition = async (symbol, side = 'SELL', quantity = 1) => {
+    const handleTradeFromPosition = async (symbol, side = 'SELL', quantity = 1, productType = 'INTRADAY') => {
         setSelectedSymbol(symbol);
         try {
             await apiPost('/api/trade/order', {
@@ -276,7 +276,7 @@ export default function App() {
                 symbol,
                 side,
                 orderType: 'MARKET',
-                productType: 'INTRADAY',
+                productType, // the position's own: another type would open a new position
                 quantity: Math.abs(quantity)
             });
             await fetchAccount();
@@ -548,7 +548,7 @@ export default function App() {
 
                     {activeNav === 'accounts' && <MultiAccountPanel selectedSymbol={selectedSymbol} />}
 
-                    {activeNav === 'profile' && <ProfileSettings />}
+                    {activeNav === 'profile' && <ProfileSettings onBalanceSaved={fetchAccount} />}
 
                     {activeNav === 'automation' && (
                         <AlgoAutomationPanel
@@ -574,14 +574,7 @@ export default function App() {
                     )}
 
                     {activeNav === 'replay' && (
-                        <ReplayDashboard
-                            selectedSymbol={selectedSymbol || ''}
-                            ticks={ticks}
-                            recorderState={recorderState}
-                            subscribeChart={subscribeChart}
-                            unsubscribeChart={unsubscribeChart}
-                            addCandleListener={addCandleListener}
-                        />
+                        <ReplayDashboard recorderState={recorderState} />
                     )}
                 </div>
 

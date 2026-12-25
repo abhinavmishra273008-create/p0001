@@ -224,7 +224,7 @@ flowchart TD
 
 Paper mode owns virtual capital and in-memory positions. Paper MARKET orders fill at the latest live price. Paper LIMIT orders stay pending until the live price crosses the limit, and they count toward risk exposure only once filled. Every account's paper broker receives live prices. Live mode uses Angel order APIs. A live switch requires explicit confirmation and is blocked when open positions or pending orders exist.
 
-The server is initially/persistently paper-oriented unless `ENABLE_TRADING=true`. Client systems should keep it false until real-order approval and external security review are complete.
+The server starts in paper mode. `ENABLE_TRADING=true` unlocks the switch to live. After a stop with open real trades or orders the server starts in live mode to watch them (`returnToRealTrades` in `server.js`).
 
 ## 10. Order lifecycle and reconciliation
 

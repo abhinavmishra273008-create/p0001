@@ -117,6 +117,19 @@ The encryption key and encrypted account file must be restored together. Losing 
 - Switching an account to LIVE is rejected
 - It does not replace broker-side controls, IP whitelisting or exchange risk controls
 
+## Real trading
+
+`ENABLE_TRADING=true` in `backend/.env` unlocks the **Real** button (restart the backend after changing it). The app starts in Paper; real orders need the button and its confirm window. Only one case starts in Real by itself: the app stopped while real trades or orders were open. It goes on watching them, and starts in Paper when they turn out to be closed.
+
+The owner of the Angel One account must do this first:
+
+1. Create the SmartAPI key with the **static IPv4 address** of the internet connection the backend runs on. Since 1 April 2026 Angel One refuses orders from any other address.
+2. Switch on the F&O segment and have enough funds.
+3. Ask Angel One whether an app written by somebody else may be used with this key. Exchange rules make a difference between own algos and algos of a vendor.
+4. Place the first real order with one lot, by hand, and compare it with the order book in Angel One's own app.
+
+Real orders are always LIMIT orders, because Angel One takes no MARKET orders from apps: "Market" is sent as a limit 1 % (the max slippage setting) through the last price.
+
 ## Hosted frontend/backend setup
 
 - Leave `VITE_BACKEND_HTTP_URL` and `VITE_BACKEND_WS_URL` blank for a same-origin deployment.

@@ -17,6 +17,8 @@ const formatOrderTime = (ord) => {
 const formatPnl = (value) => `${value >= 0 ? '+' : '-'}₹${Math.abs(Number(value) || 0).toFixed(2)}`;
 const pnlTone = (value) => (value > 0 ? 'text-emerald-400' : value < 0 ? 'text-rose-400' : 'text-slate-300');
 
+const isWaitingOrder = (ord) => /^(open|pending|partially filled|trigger pending|open pending|validation pending|put order req received)$/i.test(String(ord.status || 'PENDING'));
+
 const isAutomatedOrder = (ord) => ord.automated === true || /^ALGO|AUTO/i.test(String(ord.ordertag || ''));
 
 /**
@@ -49,6 +51,8 @@ export function TradingPanel({
     const [showConfirm, setShowConfirm] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [feedback, setFeedback] = useState(null);
+    const [cancelling, setCancelling] = useState(null); // order id
+    const [cancelResult, setCancelResult] = useState(null);
     const [ownOrders, setOwnOrders] = useState([]);
     const orderBook = Array.isArray(orders) ? orders : ownOrders;
     const [activeTab, setActiveTab] = useState(initialTab === 'orders' ? 'orders' : 'ticket'); // 'ticket' | 'orders'
@@ -144,6 +148,23 @@ export function TradingPanel({
             setShowConfirm(false);
         } finally {
             setSubmitting(false);
+        }
+    };
+
+    const cancelOrder = async (ord) => {
+        const what = `${ord.transactiontype || ord.side} ${ord.quantity} ${ord.tradingsymbol || ord.symbol}`;
+        if (!window.confirm(`Cancel the waiting order ${what}?`)) return;
+        setCancelling(ord.orderid);
+        setCancelResult(null);
+        try {
+            const res = await apiPost(`/api/trade/orders/${encodeURIComponent(ord.orderid)}/cancel`, {});
+            setCancelResult({ ok: true, text: `${what}: ${res.message}` });
+        } catch (err) {
+            setCancelResult({ ok: false, text: err instanceof Error ? err.message : 'The order could not be cancelled' });
+        } finally {
+            setCancelling(null);
+            onOrderPlaced?.();
+            void fetchOrderBook();
         }
     };
 
@@ -426,6 +447,11 @@ export function TradingPanel({
                             </div>
                         </div>
                     )}
+                {cancelResult && (
+                    <p className={`rounded border px-2.5 py-1.5 text-[11px] ${cancelResult.ok ? 'border-emerald-500/30 bg-emerald-950/30 text-emerald-300' : 'border-rose-500/30 bg-rose-950/30 text-rose-300'}`}>
+                        {cancelResult.text}
+                    </p>
+                )}
                 <div className={`space-y-2 overflow-y-auto ${initialTab === 'orders' ? 'max-h-[70vh]' : 'max-h-80'}`}>
                     {orderBook.length === 0 ? (
                         <div className="text-center py-8 text-xs text-slate-400">No orders placed today.</div>
@@ -460,6 +486,19 @@ export function TradingPanel({
                                     </span>
                                     <span>{ord.ordertype} | {ord.producttype}</span>
                                 </div>
+                                {isWaitingOrder(ord) && !isAutomatedOrder(ord) && (
+                                    <div className="mt-1 flex items-center justify-between text-[11px]">
+                                        <span className="text-amber-300">Waiting to be filled</span>
+                                        <button
+                                            type="button"
+                                            disabled={cancelling === ord.orderid}
+                                            onClick={() => void cancelOrder(ord)}
+                                            className="rounded border border-rose-500/40 bg-rose-500/15 px-2 py-0.5 font-bold text-rose-300 hover:bg-rose-500/25 disabled:opacity-50"
+                                        >
+                                            {cancelling === ord.orderid ? 'Cancelling…' : 'Cancel order'}
+                                        </button>
+                                    </div>
+                                )}
                                 {(() => {
                                     const info = orderPnl.byOrder.get(ord);
                                     if (!info) return null;

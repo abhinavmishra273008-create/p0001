@@ -43,7 +43,7 @@ try {
         capital: job.capital || null,
         workDir
     });
-    const summary = summarizeReplay(result, { algo: job.algo, symbol: job.symbol });
+    const summary = summarizeReplay(result, { algo: job.algo });
     summary.notes = notes;
     parentPort.postMessage({ ok: true, summary });
 } catch (error) {

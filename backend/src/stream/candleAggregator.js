@@ -21,6 +21,9 @@ export const SUPPORTED_INTERVALS = Object.keys(INTERVAL_SECONDS);
 // through the smallest observed feed delay (clockOffsetMs), so this only covers jitter.
 export const CLOSE_GRACE_MS = 250;
 
+// The broker's own candle of a running minute may miss its last trades. It is complete this long after the minute.
+const BROKER_CANDLE_DELAY_MS = 3_000;
+
 // A minute with no tick makes no candle (no flat filler bar). Angel's historical candles
 // skip such minutes too, so live bars, broker history, the chart and the automation all
 // show the same gap.
@@ -44,27 +47,27 @@ export function toEpochMs(value) {
 
 /**
  * Calculates aligned bucket timestamp (in Unix seconds) for a given interval.
- * Intraday 1m/5m/15m align to epoch, which matches IST clock minutes.
- * 1h and 1D align to the 09:15 IST session, same as Angel historical candles.
+ * All candles are counted from the 09:15 IST session start, same as Angel's historical candles:
+ * the 10-minute ones start at 09:15, 09:25 ..., the 30-minute ones at 09:15, 09:45 ...
  */
 export function getBucketTimestamp(timestampMs, interval) {
     const ms = toEpochMs(timestampMs) || Date.now();
     const timestampSec = Math.floor(ms / 1000);
     const duration = INTERVAL_SECONDS[interval] || 60;
 
-    if (interval === 'ONE_DAY' || interval === 'ONE_HOUR') {
-        const istOffsetSec = 5.5 * 3600;
-        const sessionStart = 9 * 3600 + 15 * 60;
-        const ist = timestampSec + istOffsetSec;
-        const open = Math.floor(ist / 86400) * 86400 + sessionStart;
-        if (interval === 'ONE_DAY' || ist < open) {
-            return open - istOffsetSec;
-        }
-        const sinceOpen = ist - open;
-        return open - istOffsetSec + Math.floor(sinceOpen / duration) * duration;
+    const istOffsetSec = 5.5 * 3600;
+    const sessionStart = 9 * 3600 + 15 * 60;
+    const ist = timestampSec + istOffsetSec;
+    const open = Math.floor(ist / 86400) * 86400 + sessionStart;
+    if (interval === 'ONE_DAY' || (interval === 'ONE_HOUR' && ist < open)) {
+        return open - istOffsetSec;
     }
+    return open - istOffsetSec + Math.floor((ist - open) / duration) * duration;
+}
 
-    return Math.floor(timestampSec / duration) * duration;
+/** True when a bar starts where candles of this interval start (older caches hold others). */
+export function isBucketStart(timeSec, interval) {
+    return getBucketTimestamp(Number(timeSec) * 1000, interval) === Number(timeSec);
 }
 
 /**
@@ -97,6 +100,10 @@ export class CandleAggregator extends EventEmitter {
     // (a bar replaced, inserted or trimmed, broker history merged). Incremental indicators
     // rebuild when it changes; a bar appended at the end needs no rebuild.
     historyRevisions = new Map();
+
+    // Map of symbol -> exchange time (ms) since when every tick was received. A candle that started
+    // earlier misses its beginning: it is `partial` until the broker's candle completes it.
+    watchedSince = new Map();
 
     // Local clock minus exchange tick time (ms), so the close clock follows exchange time.
     clockOffsetMs = 0;
@@ -180,6 +187,9 @@ export class CandleAggregator extends EventEmitter {
             }
         }
 
+        // The first tick can carry the old time of a quiet contract, so it is not taken further back than this.
+        if (!this.watchedSince.has(symbol)) this.watchedSince.set(symbol, Math.max(tickTime, receivedAt - 5_000));
+
         // Aggregate for each supported interval
         for (const interval of SUPPORTED_INTERVALS) {
             this.aggregateInterval(symbol, interval, ltp, incrementalVolume, tickTime, receivedAt);
@@ -190,6 +200,8 @@ export class CandleAggregator extends EventEmitter {
         const bucketTime = getBucketTimestamp(tickTime, interval);
         const key = `${symbol}:${interval}`;
         const active = this.activeCandles.get(key);
+        const since = this.watchedSince.get(symbol) ?? 0;
+        const partial = bucketTime * 1000 < since;
 
         if (bucketTime <= (this.lastFinalizedTime.get(key) ?? -Infinity) && (!active || bucketTime < active.time)) {
             // A late tick for a candle that is already closed. Closed candles never change:
@@ -209,9 +221,11 @@ export class CandleAggregator extends EventEmitter {
                 volume: incrementalVolume,
                 status: 'provisional',
                 live: true,
+                partial,
                 lastUpdated: receivedAt
             };
             this.activeCandles.set(key, newCandle);
+            if (partial) this.emit('candle:partial', { symbol, interval });
             this.emit('candle:update', { symbol, interval, candle: newCandle, receivedAt });
             return;
         }
@@ -228,6 +242,10 @@ export class CandleAggregator extends EventEmitter {
             active.volume += incrementalVolume;
             active.lastUpdated = receivedAt;
             active.live = true; // a bar seeded from a broker snapshot is live-built from here on
+            if (partial && !active.partial && active.completedFor !== since) {
+                active.partial = true;
+                this.emit('candle:partial', { symbol, interval });
+            }
 
             if (
                 active.high === prevHigh
@@ -258,9 +276,11 @@ export class CandleAggregator extends EventEmitter {
                 volume: incrementalVolume,
                 status: 'provisional',
                 live: true,
+                partial,
                 lastUpdated: receivedAt
             };
             this.activeCandles.set(key, nextCandle);
+            if (partial) this.emit('candle:partial', { symbol, interval });
             this.emit('candle:update', { symbol, interval, candle: nextCandle, receivedAt });
         }
         // If bucketTime < active.time (out of order older tick), ignore to preserve strictly forward monotonic series
@@ -291,6 +311,68 @@ export class CandleAggregator extends EventEmitter {
             this.commitFinalizedCandle(symbol, interval, { ...active });
             this.emit('candle:final', { symbol, interval, candle: { ...active }, boundaryMs, closedBy: 'clock' });
         }
+    }
+
+    /** Ticks of this contract (without a name: of all) stop or were lost: the running candles miss some. */
+    unwatch(symbol = null) {
+        for (const [key, active] of this.activeCandles) {
+            const at = key.lastIndexOf(':');
+            const name = key.slice(0, at);
+            if ((symbol && name !== symbol) || active.partial) continue;
+            active.partial = true;
+            this.emit('candle:partial', { symbol: name, interval: key.slice(at + 1) });
+        }
+        if (symbol) this.watchedSince.delete(symbol);
+        else this.watchedSince.clear();
+    }
+
+    /** The running candle, or the one before it, misses ticks. Rules must not judge it. */
+    isPartial(symbol, interval) {
+        const key = `${symbol}:${interval}`;
+        return Boolean(this.activeCandles.get(key)?.partial || this.candleHistory.get(key)?.at(-1)?.partial);
+    }
+
+    /** Intervals of a contract that have a candle with missing ticks. */
+    partialIntervals(symbol) {
+        return SUPPORTED_INTERVALS.filter((interval) => {
+            const key = `${symbol}:${interval}`;
+            return this.activeCandles.get(key)?.partial || this.candleHistory.get(key)?.some((bar) => bar.partial);
+        });
+    }
+
+    /**
+     * Complete the candles that miss ticks with the broker's candles (asked for at `fetchedAt`). A closed
+     * one is replaced. The running one keeps what the ticks added since. Other candles are not touched.
+     */
+    completeFromBroker(symbol, interval, brokerCandles, fetchedAt) {
+        const key = `${symbol}:${interval}`;
+        const byTime = new Map((brokerCandles || []).map((bar) => [Number(bar.time), bar]));
+        const repaired = [];
+        for (const bar of (this.candleHistory.get(key) || []).filter((row) => row.partial)) {
+            const full = byTime.get(Number(bar.time));
+            if (!full || fetchedAt < this.bucketEndMs(bar, interval) + BROKER_CANDLE_DELAY_MS) continue;
+            const candle = {
+                time: bar.time, open: full.open, high: full.high, low: full.low, close: full.close, volume: full.volume || 0,
+                status: 'finalized', live: true, lastUpdated: Date.now()
+            };
+            this.commitFinalizedCandle(symbol, interval, candle);
+            repaired.push(candle);
+        }
+        const active = this.activeCandles.get(key);
+        const full = active?.partial ? byTime.get(Number(active.time)) : null;
+        if (full) {
+            active.open = full.open;
+            active.high = Math.max(active.high, full.high);
+            active.low = Math.min(active.low, full.low);
+            active.volume = Math.max(active.volume, full.volume || 0);
+            // The broker's candle covers the time before the first tick once that minute is over.
+            const since = this.watchedSince.get(symbol);
+            if (since && fetchedAt >= (Math.floor(since / 60_000) + 1) * 60_000 + BROKER_CANDLE_DELAY_MS) {
+                active.partial = false;
+                active.completedFor = since;
+            }
+        }
+        if (full || repaired.length) this.emit('candle:repaired', { symbol, interval, closed: repaired });
     }
 
     startCloseClock(intervalMs = 100) {

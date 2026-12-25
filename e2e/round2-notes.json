@@ -1,0 +1,46 @@
+{
+ "intro": [
+  "Every test of Round 1 was run again on the changed code. When a test of Round 2 failed because of the test script itself (an old button name, a wrong wait), the script was corrected and the whole test was run again; the newest result counts.",
+  "One test is shorter than in Round 1: the six-hour recording test ran for 44 minutes over the end of the trading day (14:56 to 15:41). The replay of a whole day (09:15 to 15:30) was tested on the files recorded in Round 1 (checks D-).",
+  "The manual recording and the chart snapshot were removed at the user's request after Round 2; only the automatic recording from 09:15 to 15:40 is left. The checks of the recording and the Replay Lab were run again after that."
+ ],
+ "status": {},
+ "finding": {
+  "M6": "The .data folder is still inside OneDrive (where the app lives is your choice), but orders no longer wait for it."
+ },
+ "found": [
+  "**Square-off time was ignored** (my own mistake while rewriting Algo 1): the box \"Square off open trades at end time\" had no effect. Repaired; the end-time tests pass.",
+  "**An added paper account could not buy** (side effect of the new balance limit M10): it always had ₹10,000. New added accounts now start with the main account's paper balance; accounts saved before keep their amount.",
+  "**Two accounts with the same contract were mixed into one position**: EXIT of the added account sold nothing and the main account's stop loss was lost for a moment. Each account now has its own position, also after a restart.",
+  "**The word \"Lots\" lowered the number** when you clicked on it. Repaired."
+ ],
+ "open": [
+  "Live trading with a real Angel One account. ENABLE_TRADING stayed off; the live-only defects were tested against a pretend broker.",
+  "A full six-hour recording day in Round 2.",
+  "`npm test` says \"No test files found\": commit 52dd156 deleted the old test files. They were not put back.",
+  "The browser log shows \"Object is disposed\" now and then when a chart is closed. It was there in Round 1 too and had no visible effect; nothing was changed.",
+  "In one run of the restart test the backend stopped once without any error message. It did not happen again in three more runs of the same test, so the cause is unknown."
+ ],
+ "skipped": {
+  "C1": "NOT TESTED again at six hours; 44-minute run instead (S- checks)",
+  "C3": "NOT TESTED again at six hours; 44-minute run instead (S- checks)",
+  "C2-tabs": "NOT TESTED again at six hours; 44-minute run instead (S- checks)",
+  "C2-drop": "NOT TESTED again at six hours; 44-minute run instead (S- checks)",
+  "C2-restart": "NOT TESTED again at six hours; 44-minute run instead (S- checks)",
+  "C4-memory": "NOT TESTED again at six hours; 44-minute run instead (S- checks)",
+  "C5-day-prices NIFTY29DEC2625750CE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-trades-in-file NIFTY29DEC2625750CE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-gaps NIFTY29DEC2625750CE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-rule NIFTY29DEC2625750CE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-prices NIFTY29DEC2625850PE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-trades-in-file NIFTY29DEC2625850PE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-gaps NIFTY29DEC2625850PE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-rule NIFTY29DEC2625850PE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-prices NIFTY29DEC2625850CE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-trades-in-file NIFTY29DEC2625850CE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-gaps NIFTY29DEC2625850CE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-prices NIFTY29DEC2625650PE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-trades-in-file NIFTY29DEC2625650PE": "replaced by the D- checks (whole day, same files)",
+  "C5-day-gaps NIFTY29DEC2625650PE": "replaced by the D- checks (whole day, same files)"
+ }
+}

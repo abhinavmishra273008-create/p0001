@@ -355,8 +355,7 @@ export async function runComparisonForDataset(dataset, {
                 }],
                 workDir
             });
-            const lastPrice = Number(replay.lastPrices?.[dataset.symbol] || 0);
-            const engineTrades = pairTrades(replay.haHoldTradeLog, lastPrice);
+            const engineTrades = pairTrades(replay.haHoldTradeLog, replay.lastPrices);
             const oracle = independentAlgo2Oracle({
                 ticks: dataset.ticks,
                 quantity: lotSize,

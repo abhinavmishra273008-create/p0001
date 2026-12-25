@@ -20,7 +20,6 @@ const envSchema = z.object({
     // Shadow mode: log exact validated Angel One live order payloads to .data/shadow-orders.jsonl without sending real orders.
     SHADOW_MODE: z.string().default('false'),
     // Record every raw tick to .data/ticks/<SYMBOL>-<IST date>.jsonl for replay (scripts/replayTicks.js).
-    TICK_RECORD: z.string().default('false'),
     MAX_ORDER_QTY: z.coerce.number().int().nonnegative().default(0),
     MAX_ORDER_VALUE: z.coerce.number().nonnegative().default(0),
     // Configurable max slippage guard (default 1.0% marketable LIMIT protection & entry spread cap; 0 pts = no fixed-point cap).
@@ -42,6 +41,5 @@ export const env = {
     ...parsed.data,
     ENABLE_TRADING: parsed.data.ENABLE_TRADING === 'true',
     SHADOW_MODE: parsed.data.SHADOW_MODE === 'true',
-    TICK_RECORD: parsed.data.TICK_RECORD === 'true',
     TRUST_PROXY: parsed.data.TRUST_PROXY === 'true',
 };

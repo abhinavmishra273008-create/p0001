@@ -56,7 +56,13 @@ export class AutomationPipeline extends EventEmitter {
         const onFinal = (event) => this.handleCandleEvent('candle:final', event);
         this.candleAggregator.on('candle:update', onUpdate);
         this.candleAggregator.on('candle:final', onFinal);
-        this.listeners = { onUpdate, onFinal };
+        // The broker completed candles that missed ticks: from now on these are the right ones.
+        const onRepaired = ({ symbol, interval, closed }) => {
+            const series = this.closed.get(`${symbol}:${interval}`);
+            for (const candle of closed) if (series?.has(candle.time)) series.set(candle.time, pickBar(candle));
+        };
+        this.candleAggregator.on('candle:repaired', onRepaired);
+        this.listeners = { onUpdate, onFinal, onRepaired };
         return this;
     }
 
@@ -64,6 +70,7 @@ export class AutomationPipeline extends EventEmitter {
         if (!this.listeners) return;
         this.candleAggregator.off('candle:update', this.listeners.onUpdate);
         this.candleAggregator.off('candle:final', this.listeners.onFinal);
+        this.candleAggregator.off('candle:repaired', this.listeners.onRepaired);
         this.listeners = null;
     }
 

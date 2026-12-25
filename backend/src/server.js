@@ -16,7 +16,7 @@ import { OrderStreamClient } from './stream/orderStreamClient.js';
 import { registerApiRoutes, registerHealthRoutes } from './routes/apiRoutes.js';
 import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
-import { HistoricalCandleService, chartCandleLimit } from './services/historicalCandleService.js';
+import { HistoricalCandleService, chartCandleLimit, isMarketOpen } from './services/historicalCandleService.js';
 import { FeedHealthManager } from './stream/feedHealthManager.js';
 import { IndicatorSettingsStore } from './services/indicatorSettingsStore.js';
 import { BrokerRouter, BROKER_MODES } from './broker/brokerAdapter.js';
@@ -36,10 +36,12 @@ import { authenticateWebSocket } from './auth/wsAuth.js';
 import { AlgoRuleStore } from './accounts/algoRuleStore.js';
 import { buildPaperSnapshot } from './services/paperSnapshot.js';
 import { AutomationPipeline } from './automation/automationPipeline.js';
-import { TickRecorder } from './stream/tickRecorder.js';
+import { TickRecorder, isWithinIstMarketHours } from './stream/tickRecorder.js';
 import { OrderFillTracker, unwrapOrderUpdate } from './services/orderFillTracker.js';
 import { ExecutionTimelineTracker } from './services/executionTimelineTracker.js';
+import { PaperStateStore } from './services/paperStateStore.js';
 import { ClockSyncMonitor } from './services/clockSyncMonitor.js';
+import { KeepAwake } from './services/keepAwake.js';
 import { readFile } from 'node:fs/promises';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -53,18 +55,38 @@ const sessionManager = new SessionManager();
 const accountStore = new SecureAccountStore({
     encryptionKey: env.ACCOUNT_ENCRYPTION_KEY
 });
+const instrumentService = new InstrumentMasterService();
+const feedHealthManager = new FeedHealthManager();
+// While the market is open, paper orders are only filled at prices that came after the feed was (re)connected.
+let feedLiveSince = Infinity;
+const paperBrokerOptions = {
+    instrumentService,
+    pricesValidFrom: () => (isMarketOpen() ? feedLiveSince : 0)
+};
+const durableOrderStore = new DurableOrderStore();
+const paperStateStore = new PaperStateStore();
+// Follows every order, of all accounts, until the broker says how it ended.
+const orderFillTracker = new OrderFillTracker({
+    onAlert: (alert) => riskManagementService.record('ORDER_STATE_UNKNOWN', alert.message, alert)
+});
 const accountManager = new MultiAccountManager({
+    // an added account starts with the paper balance that was chosen for the main one
+    paperStartingBalance: () => paperBroker.startingBalance,
     store: accountStore,
     initialMode: 'PAPER',
-    feedStateProvider: () => feedHealthManager?.getState?.() || { state: 'DISCONNECTED' }
+    feedStateProvider: () => feedHealthManager.getState(),
+    durableOrderStore,
+    fillTracker: orderFillTracker,
+    paperBrokerOptions,
+    paperStateStore,
+    maxQty: env.MAX_ORDER_QTY,
+    maxValue: env.MAX_ORDER_VALUE,
+    maxSlippagePct: env.MAX_SLIPPAGE_PCT,
+    maxSlippagePts: env.MAX_SLIPPAGE_PTS
 });
-const instrumentService = new InstrumentMasterService();
 let brokerRouter;
-const accountService = new AccountPollingService(sessionManager, () => !(brokerRouter?.isPaperMode?.() ?? true));
 
-const feedHealthManager = new FeedHealthManager();
-
-const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS, { instrumentService });
+const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS, paperBrokerOptions);
 const liveBroker = new LiveBroker(
     sessionManager,
     () => brokerRouter?.isPaperMode?.() ?? true,
@@ -72,6 +94,7 @@ const liveBroker = new LiveBroker(
     () => feedHealthManager.getState(),
     { maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE, instrumentService }
 );
+const accountService = new AccountPollingService(liveBroker, () => !(brokerRouter?.isPaperMode?.() ?? true));
 const shadowOrderLogger = new ShadowOrderLogger({
     enabled: env.SHADOW_MODE,
     liveBroker
@@ -80,7 +103,8 @@ brokerRouter = new BrokerRouter({
     paperBroker,
     liveBroker,
     shadowLogger: shadowOrderLogger,
-    // Always start in paper mode; switching to live needs an explicit confirmation.
+    // Paper first; switching to live needs an explicit confirmation. Only open real trades of the
+    // last run bring live mode back by themselves (see returnToRealTrades).
     initialMode: BROKER_MODES.PAPER
 });
 
@@ -91,32 +115,26 @@ const indicatorSettingsStore = new IndicatorSettingsStore();
 const riskManagementService = new RiskManagementService({
     brokerRouter,
     settingsStore: indicatorSettingsStore,
-    accountService,
     accountManager,
     maxQty: env.MAX_ORDER_QTY,
     maxValue: env.MAX_ORDER_VALUE,
+    maxSlippagePct: env.MAX_SLIPPAGE_PCT,
+    maxSlippagePts: env.MAX_SLIPPAGE_PTS,
     instrumentService,
     getLiveLtp: (symbol) => Number(latestTicks.get(symbol)?.tick?.ltp) || 0
 });
-const durableOrderStore = new DurableOrderStore();
 const executionTimelineTracker = new ExecutionTimelineTracker();
 const clockSyncMonitor = new ClockSyncMonitor({
     onAlert: (alert) => {
-        logError('Clock drift warning', alert);
-        riskManagementService.record('CLOCK_DRIFT_WARNING', alert.message, alert);
+        riskManagementService.record(alert.code, alert.message, alert);
     }
 });
-accountManager.setDurableOrderStore(durableOrderStore);
-accountManager.setOrderLimits({ maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE });
-accountManager.setSlippageLimits({ maxSlippagePct: env.MAX_SLIPPAGE_PCT, maxSlippagePts: env.MAX_SLIPPAGE_PTS });
-accountManager.setTimelineTracker(executionTimelineTracker);
-riskManagementService.setOrderStore(durableOrderStore);
-riskManagementService.setSlippageLimits({ maxSlippagePct: env.MAX_SLIPPAGE_PCT, maxSlippagePts: env.MAX_SLIPPAGE_PTS });
 riskManagementService.setTimelineTracker(executionTimelineTracker);
 const brokerReconciliationService = new BrokerReconciliationService({
     brokerRouter,
-    orderStore: durableOrderStore,
-    riskService: riskManagementService
+    accountManager,
+    riskService: riskManagementService,
+    fillTracker: orderFillTracker
 });
 const watchlist = new Map();
 // The watchlist survives restarts so the user's own symbols come back, rather
@@ -148,7 +166,6 @@ async function restoreWatchlist() {
         const ref = instrumentService.getBySymbol(name);
         if (!ref) continue;
         watchlist.set(ref.symbol, ref);
-        tickRecorder.pinContract(ref);
         void streamClient.upsertSubscription(ref, 3).catch((error) => {
             logError('Watchlist subscription failed', { symbol: ref.symbol, error: error instanceof Error ? error.message : String(error) });
         });
@@ -207,9 +224,7 @@ function subscribeInstrument(instrument) {
 }
 
 const algoRuleStore = new AlgoRuleStore();
-const haHoldRuleStore = new HaHoldRuleStore(undefined, {
-    defaultRiskProvider: () => indicatorSettingsStore.getSettings?.('default', 'default')?.settings?.risk || null
-});
+const haHoldRuleStore = new HaHoldRuleStore();
 const optionChainService = new OptionChainService(sessionManager, instrumentService, getLatestTickRecord);
 
 const signalManager = new CentralSignalManager({
@@ -246,23 +261,47 @@ const haHoldManager = new HaHoldManager({
 function broadcastRecorderStatus(state = null) {
     const payload = JSON.stringify({
         type: 'recorder:status',
-        recorder: state || tickRecorder.getState()
+        recorder: { ...(state || tickRecorder.getState()), keepAwake: keepAwake.getState() }
     });
     for (const client of wsClients) {
         if (client.readyState === 1) client.send(payload);
     }
 }
 
-// Auto-records 09:15-15:30 IST every opened contract (option chain, CE, PE, charts, watchlist),
-// surviving browser tab close, refresh, screen lock, and feed reconnects.
+/** What the Replay Lab records: the CE and PE of the Algo 2 rules that are on, or of the saved ones while none is on. */
+async function algo2Contracts() {
+    const { rules } = haHoldRuleStore;
+    const active = rules.filter((rule) => haHoldManager.isRuleActive(rule));
+    const contracts = [];
+    let strikeRules = 0;
+    for (const rule of active.length > 0 ? active : rules) {
+        if (rule.strikeSelection?.enabled) {
+            strikeRules += 1;
+            const { CE, PE } = await haHoldManager.contractsFor(rule);
+            contracts.push(CE, PE);
+        } else contracts.push(haHoldManager.resolveInstrument(rule));
+        // A trade stays on its contract when the strike moves on.
+        for (const legKey of haHoldManager.getLegKeys(rule)) contracts.push(haHoldManager.trades.open.get(legKey));
+    }
+    const found = contracts.filter(Boolean);
+    // The strike can be unknown before the first index price: the recording then takes it when it is known.
+    const problem = found.length === 0 && strikeRules === 0 ? 'Algo 2 has no strike yet. Choose the strike in Algo 2, save the rule, then start the recording.' : null;
+    return { contracts: found, problem };
+}
+
+// The Start / Stop recording of the Replay Lab. It goes on with the browser closed and after a restart.
 const tickRecorder = new TickRecorder({
     dir: path.join(process.cwd(), '.data', 'ticks'),
-    enabled: env.TICK_RECORD,
-    autoMarketHours: true,
     stateFile: path.join(process.cwd(), '.data', 'recorder-state.json'),
-    onStatusChange: (state) => broadcastRecorderStatus(state)
+    getContracts: algo2Contracts,
+    onStatusChange: (state) => broadcastRecorderStatus(state),
+    onContractsChange: () => scheduleSubscriptionSync()
 });
 tickRecorder.feedState = feedHealthManager.getState().state;
+const keepAwake = new KeepAwake({
+    isRecording: () => tickRecorder.isActiveAt(),
+    onChange: () => broadcastRecorderStatus()
+});
 const automationPipeline = new AutomationPipeline({
     candleAggregator,
     signalManager,
@@ -270,17 +309,6 @@ const automationPipeline = new AutomationPipeline({
     riskService: riskManagementService,
     tickRecorder
 }).start();
-// Live entries: the broker's average fill price replaces the interim entry price (order stream, else fast 200ms->500ms->1000ms poll).
-const orderFillTracker = new OrderFillTracker({
-    riskService: riskManagementService,
-    timelineTracker: executionTimelineTracker,
-    initialPollMs: 200,
-    getRouter: (accountId) => (accountId && accountId !== 'PRIMARY'
-        ? accountManager.accounts.get(accountId)?.brokerRouter
-        : brokerRouter) || null
-});
-accountManager.setFillTracker(orderFillTracker);
-
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const dashboardSessions = createDashboardSessionStore({
     ttlMs: SESSION_TTL_MS,
@@ -324,23 +352,16 @@ const streamClient = new SmartStreamClient(sessionManager, {
 const orderStreamClient = new OrderStreamClient(sessionManager, {
     onStatus: (state) => logInfo('Angel order stream state', { state }),
     onUpdate: (update) => {
-        // Angel nests the order under `orderData`; the fill tracker and the order store read it flat.
+        // The fill tracker books what was filled. Angel nests the order under `orderData`; the
+        // order store reads it flat.
         orderFillTracker.handleOrderUpdate(update);
-        const flat = unwrapOrderUpdate(update) || update;
-        void durableOrderStore.applyOrderUpdate(flat).then((intent) => {
-            if (!intent) return;
-            // Risk tracking already netted this order when it was placed; the broker's
-            // position book now has the real fill, so reconcile against it.
-            const status = String(intent.status).toUpperCase();
-            if (status === 'COMPLETE' || status === 'REJECTED' || status === 'CANCELLED') {
-                void brokerReconciliationService.reconcile();
-            }
-            const payload = JSON.stringify({ type: 'order:update', order: intent, update });
-            for (const client of wsClients) {
-                if (client.readyState === 1) client.send(payload);
-            }
-            void publishAccountSnapshot();
-        });
+        const intent = durableOrderStore.applyOrderUpdate(unwrapOrderUpdate(update) || update);
+        if (!intent) return;
+        const payload = JSON.stringify({ type: 'order:update', order: intent, update });
+        for (const client of wsClients) {
+            if (client.readyState === 1) client.send(payload);
+        }
+        scheduleAccountSnapshot();
     }
 });
 
@@ -493,6 +514,23 @@ function broadcastWatchlist() {
     }
 }
 
+/** The paper broker of the primary account and of every added one. */
+function paperBrokers() {
+    return [paperBroker, ...Array.from(accountManager.accounts.values(), (account) => account.paperBroker)];
+}
+
+// The contracts near the money of the option chain on the screen get live prices. The screen asks for its chain
+// every 15 seconds; when it stops asking, they are given up.
+const OPEN_CHAIN_MS = 45_000;
+const openChainContracts = new Map(); // symbol -> { instrument, until }
+
+function keepChainLive(instruments) {
+    if (!isWithinIstMarketHours()) return;
+    const isNew = instruments.some(({ symbol }) => !openChainContracts.has(symbol));
+    for (const instrument of instruments) openChainContracts.set(instrument.symbol, { instrument, until: Date.now() + OPEN_CHAIN_MS });
+    if (isNew) scheduleSubscriptionSync();
+}
+
 let syncingSubs = false;
 let syncQueued = false;
 
@@ -514,18 +552,18 @@ async function syncBrokerSubscriptions() {
         // chart or watchlist row shows them (the watchlist only holds what the user added).
         for (const inst of signalManager.getRequiredInstruments()) add(inst);
         for (const inst of haHoldManager.getRequiredInstruments()) add(inst);
-        // Symbols picked for recording keep ticking while recording is on.
-        for (const inst of tickRecorder.getPinnedInstruments()) add(inst);
+        for (const inst of tickRecorder.getRecordedInstruments()) add(inst);
+        for (const [symbol, { instrument, until }] of openChainContracts) {
+            if (Date.now() < until) add(instrument);
+            else openChainContracts.delete(symbol);
+        }
         for (const pos of riskManagementService.positions.values()) {
             add({ symbol: pos.symbol, token: pos.token, exchange: pos.exchange });
         }
-        for (const pos of paperBroker.positions) {
-            add({ symbol: pos.tradingsymbol, token: pos.symboltoken, exchange: pos.exchange });
-        }
-        // Pending paper LIMIT orders fill from ticks.
-        for (const order of paperBroker.orders) {
-            if (order.status === 'trigger pending') {
-                add({ symbol: order.tradingsymbol, token: order.symboltoken, exchange: order.exchange });
+        // Open paper positions get their P&L from ticks, and waiting paper orders their fill.
+        for (const broker of paperBrokers()) {
+            for (const row of [...broker.positions, ...broker.waitingOrders.values()]) {
+                add({ symbol: row.tradingsymbol, token: row.symboltoken, exchange: row.exchange });
             }
         }
         for (const subs of clientChartSubscriptions.values()) {
@@ -537,7 +575,12 @@ async function syncBrokerSubscriptions() {
         }
         for (const sub of streamClient.getSubscriptions()) {
             const key = `${sub.symbol.exchangeType}:${sub.symbol.token}`;
-            if (!desired.has(key)) await streamClient.removeSubscription(sub.symbol);
+            if (desired.has(key)) continue;
+            await streamClient.removeSubscription(sub.symbol);
+            candleAggregator.unwatch(sub.symbol.symbol);
+            // Without new prices the last one gets old: nobody may trade at it later.
+            deleteLatestTick(sub.symbol.symbol);
+            for (const broker of paperBrokers()) broker.quotes.delete(sub.symbol.symbol);
         }
         for (const ref of desired.values()) {
             await streamClient.upsertSubscription(ref, 3);
@@ -587,10 +630,25 @@ candleAggregator.on('candle:final', (event) => {
     void historicalCandleService.appendLiveCandle(event.symbol, event.interval, event.candle);
 });
 
+// Candles that missed ticks were completed with the broker's: the open charts get them again.
+candleAggregator.on('candle:repaired', ({ symbol, interval, closed }) => {
+    const key = `${symbol}:${interval}`;
+    for (const candle of closed) void historicalCandleService.appendLiveCandle(symbol, interval, candle);
+    const payload = JSON.stringify({
+        type: 'chart:init', symbol, interval, candles: localChartCandles(symbol, interval), stale: false, source: 'broker-once', message: null
+    });
+    for (const [client, subs] of clientChartSubscriptions.entries()) {
+        if (client.readyState === 1 && subs.has(key)) client.send(payload);
+    }
+});
+
 // Wire Feed Health state transitions (also drives Recorder 'Recording'/'Reconnecting' & gap logging)
 feedHealthManager.on('state:change', () => {
     const state = feedHealthManager.getState();
+    if (state.state !== 'LIVE') feedLiveSince = Infinity;
+    else if (feedLiveSince === Infinity) feedLiveSince = Date.now();
     tickRecorder.recordFeedState(state.state, Date.now());
+    if (state.state === 'RECONNECTING' || state.state === 'DISCONNECTED') candleAggregator.unwatch();
     const payload = JSON.stringify({
         type: 'feed:health',
         feedState: state
@@ -616,7 +674,7 @@ function broadcastAccountPayload(snapshot) {
 
 async function publishAccountSnapshot() {
     if (brokerRouter.isPaperMode()) {
-        broadcastAccountPayload(await buildPaperSnapshot(brokerRouter, env.PAPER_TRADING_COINS));
+        broadcastAccountPayload(await buildPaperSnapshot(brokerRouter, env.PAPER_TRADING_COINS, instrumentService));
         return;
     }
     broadcastAccountPayload(accountService.getSnapshot());
@@ -653,13 +711,86 @@ feedHealthManager.on('reconnected', () => {
             void publishChart(client, symbolRef, interval, symbol, { allowBroker: false });
         }
     }
-    void durableOrderStore.reconcileAll(() => brokerRouter.getOrderBook()).catch((error) => {
-        logError('Order reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
-    });
-    void brokerReconciliationService.reconcile().catch((error) => {
-        logError('Reconnect broker reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
-    });
+    void syncWithBroker({ fresh: true });
 });
+
+// How long a start or a mode switch waits for orders of the last run that the broker says nothing about.
+const RESUME_WAIT_MS = 15_000;
+
+/**
+ * Compares the watched positions with the broker. Automated entries stay blocked until the
+ * primary account's positions could be read.
+ */
+async function syncWithBroker({ fresh = false } = {}) {
+    // A comparison that is running already may have read the old state.
+    if (fresh) await brokerReconciliationService.running?.catch(() => {});
+    const result = await brokerReconciliationService.reconcile({ fresh });
+    for (const [id, error] of Object.entries(result.accountErrors)) logError('Positions of an added account could not be read', { id, error });
+    const clean = Object.keys(result.errors).length === 0;
+    if (!clean) logError('The positions of the broker could not be read', { errors: result.errors });
+    return clean;
+}
+
+function setEntriesAllowed(allowed) {
+    signalManager.setStartupSynced(allowed);
+    haHoldManager.setStartupSynced(allowed);
+}
+
+/** Orders that were still open when the app stopped, or when the account left this mode. */
+async function resumeOpenOrders(accountId, router) {
+    let timer;
+    await Promise.race([
+        accountManager.resumeOpenOrders({ accountId, router, riskService: riskManagementService }),
+        new Promise((resolve) => { timer = setTimeout(resolve, RESUME_WAIT_MS); })
+    ]).catch((error) => logError('Orders of the last run could not be read', { accountId, error: error?.message }));
+    clearTimeout(timer);
+}
+
+/**
+ * The app stopped while real trades or orders were open: it goes on in live mode, because in paper
+ * mode nobody would watch their stops. That mode was confirmed when those trades were opened.
+ */
+async function returnToRealTrades() {
+    if (!env.ENABLE_TRADING) return false;
+    await durableOrderStore.load();
+    const real = (item) => item?.mode === BROKER_MODES.LIVE;
+    const open = Array.from(riskManagementService.unconfirmed.values()).some((p) => real(p) && (p.accountId || 'PRIMARY') === 'PRIMARY')
+        || durableOrderStore.openIntents().some((intent) => real(intent.params) && intent.accountId === 'PRIMARY');
+    if (!open) return false;
+    await brokerRouter.setMode(BROKER_MODES.LIVE, { confirmLive: true });
+    logInfo('Real trades or orders of the last run may still be open: starting in live mode to watch them');
+    return true;
+}
+
+/** They turned out to be closed already: start in paper mode, like every other start. */
+async function backToPaperWhenFlat() {
+    try {
+        await brokerRouter.setMode(BROKER_MODES.PAPER);
+    } catch {
+        return; // something real is open, or the broker did not say
+    }
+    logInfo('No real trade is open any more: starting in paper mode');
+    await resumeOpenOrders('PRIMARY', brokerRouter);
+}
+
+/** An account was switched between paper and live: look at what it holds there. */
+async function handleModeChanged(accountId, router) {
+    if (accountId === 'PRIMARY') setEntriesAllowed(false);
+    await resumeOpenOrders(accountId, router);
+    const clean = await syncWithBroker({ fresh: true });
+    if (accountId === 'PRIMARY') setEntriesAllowed(clean);
+    scheduleAccountSnapshot();
+    scheduleSubscriptionSync();
+}
+
+async function readSavedSettings(fileName) {
+    try {
+        return JSON.parse(await readFile(path.join(process.cwd(), '.data', fileName), 'utf8'));
+    } catch (error) {
+        if (error?.code !== 'ENOENT') logError('Saved settings could not be read', { fileName, error: error?.message });
+        return null;
+    }
+}
 
 function isOriginAllowed(origin) {
     return isCorsOriginAllowed(origin, allowedOrigins, env.NODE_ENV);
@@ -692,18 +823,28 @@ async function bootstrap() {
         logInfo('Live trading is disabled. Paper mode only until ENABLE_TRADING=true.');
     }
     await tickRecorder.loadState();
-    if (tickRecorder.enabled) {
-        logInfo('Tick recording is on: raw ticks go to .data/ticks/<SYMBOL>-<date>.jsonl', {
-            pinned: tickRecorder.pinned.map((p) => p.symbol)
-        });
-    }
     await candleAggregator.init();
     // Close candles on the clock so candle-close rules fire at the exact close.
     candleAggregator.startCloseClock();
     // Gate new entries until startup broker sync completes (exits keep working)
     signalManager.setStartupSynced(false);
     haHoldManager.setStartupSynced(false);
+    // Settings and the paper account of the last run come first: positions are compared with them below.
+    const execSettings = await readSavedSettings('execution-settings.json');
+    if (execSettings) {
+        accountManager.setSlippageLimits(execSettings);
+        riskManagementService.setSlippageLimits(execSettings);
+    }
+    await paperStateStore.load();
+    if (!paperStateStore.attach('PRIMARY', paperBroker)) {
+        const startingCoins = Number((await readSavedSettings('paper-settings.json'))?.startingCoins);
+        if (startingCoins > 0) await paperBroker.setCapital(startingCoins);
+    }
     await riskManagementService.init();
+    const realTradesLeft = await returnToRealTrades().catch((error) => {
+        logError('Real trades of the last run could not be taken up again; switch to Real by hand', { error: error?.message });
+        return false;
+    });
 
     // Private Network Access (PNA) hook for Chromium browsers (when HTTPS public origin calls localhost)
     app.addHook('onRequest', async (request, reply) => {
@@ -800,7 +941,9 @@ async function bootstrap() {
         haHoldManager,
         haHoldRuleStore,
         tickRecorder,
-        syncSubscriptions: () => scheduleSubscriptionSync(),
+        keepAwake,
+        algo2Contracts,
+        keepChainLive,
         riskManagementService,
         durableOrderStore,
         executionTimelineTracker,
@@ -819,7 +962,6 @@ async function bootstrap() {
         getWatchlist: () => Array.from(watchlist.values()),
         addToWatchlist: (symbolRef) => {
             watchlist.set(symbolRef.symbol, symbolRef);
-            tickRecorder.pinContract(symbolRef);
             broadcastWatchlist();
             if (Date.now() >= historicalCandleService.rateLimitedUntil) {
                 void historicalCandleService.getCandles({
@@ -838,7 +980,10 @@ async function bootstrap() {
         },
         getLatestTicks: getLatestTickRecord,
         getLatestTick: (symbol) => latestTicks.get(symbol) || null,
-        onOrderExecuted: scheduleAccountSnapshot
+        onOrderExecuted: scheduleAccountSnapshot,
+        onModeChanged: (accountId, router) => {
+            void handleModeChanged(accountId, router).catch((error) => logError('Mode switch could not be finished', { accountId, error: error?.message }));
+        }
         });
     });
 
@@ -853,7 +998,7 @@ async function bootstrap() {
                 type: 'bootstrap',
                 streamState: feedHealthManager.getState().state,
                 feedState: feedHealthManager.getState(),
-                recorder: tickRecorder.getState(),
+                recorder: { ...tickRecorder.getState(), keepAwake: keepAwake.getState() },
                 watchlist: Array.from(watchlist.values()),
                 ticks: getLatestTickRecord(),
                 ...(brokerRouter.isPaperMode() ? {} : { accountSnapshot: accountService.getSnapshot() })
@@ -871,14 +1016,8 @@ async function bootstrap() {
     app.get('/ws', { websocket: true }, wsHandler);
     app.get('/wss', { websocket: true }, wsHandler);
 
-    // Market-hours clock: at 09:15 IST automatically subscribe all pinned contracts;
-    // at 15:30 IST flush buffered ticks cleanly and broadcast status.
-    tickRecorder.startMarketHoursClock((phase) => {
-        if (phase === 'OPEN') {
-            scheduleSubscriptionSync();
-        }
-        broadcastRecorderStatus();
-    }, 15_000);
+    tickRecorder.startClock();
+    keepAwake.start();
 
     // Tick broadcast every 150ms carrying only symbols that changed (delta).
     // Clients merge deltas into the full map they received in `bootstrap`.
@@ -945,18 +1084,19 @@ async function bootstrap() {
     await sessionManager.getValidSession().catch((error) => {
         logError('Startup broker session failed', { error: error instanceof Error ? error.message : String(error) });
     });
-    const startupSync = await brokerReconciliationService.reconcile().catch((error) => {
-        logError('Startup broker reconciliation failed', { error: error instanceof Error ? error.message : String(error) });
-        return { errors: { startup: error instanceof Error ? error.message : String(error) } };
-    });
-    const syncClean = !startupSync?.errors || Object.keys(startupSync.errors).length === 0;
+    await Promise.all([
+        resumeOpenOrders('PRIMARY', brokerRouter),
+        ...Array.from(accountManager.accounts.values(), (account) => resumeOpenOrders(account.id, account.brokerRouter))
+    ]);
+    let syncClean = await syncWithBroker({ fresh: true });
+    if (realTradesLeft && syncClean) {
+        await backToPaperWhenFlat();
+        if (brokerRouter.isPaperMode()) syncClean = await syncWithBroker({ fresh: true });
+    }
     await signalManager.init();
     await haHoldManager.init();
-    signalManager.setStartupSynced(syncClean);
-    haHoldManager.setStartupSynced(syncClean);
-    if (!syncClean) {
-        logError('Startup broker sync had errors; new automated entries stay blocked until clean reconciliation', { errors: startupSync.errors });
-    }
+    setEntriesAllowed(syncClean);
+    if (!syncClean) logError('New automated entries stay blocked until the positions of the broker can be read');
     signalManager.startScheduleClock(1_000);
     haHoldManager.startScheduleClock(1_000);
 
@@ -972,13 +1112,11 @@ async function bootstrap() {
     clockSyncTimer.unref?.();
 
     const reconciliationTimer = setInterval(() => {
-        void brokerReconciliationService.reconcile().then((snap) => {
-            if ((!signalManager.startupSynced || !haHoldManager.startupSynced) && snap && Object.keys(snap.errors || {}).length === 0) {
-                signalManager.setStartupSynced(true);
-                haHoldManager.setStartupSynced(true);
-                logInfo('Broker reconciliation succeeded; automated entries unlocked');
-            }
-        });
+        void syncWithBroker().then((clean) => {
+            if (!clean || (signalManager.startupSynced && haHoldManager.startupSynced)) return;
+            setEntriesAllowed(true);
+            logInfo('The positions of the broker were read; automated entries are allowed again');
+        }).catch((error) => logError('Comparison with the broker failed', { error: error?.message }));
     }, 30_000);
 
     await app.listen({ port: env.PORT, host: '0.0.0.0' });
@@ -993,14 +1131,21 @@ async function bootstrap() {
         signalManager.stopScheduleClock();
         haHoldManager.stopScheduleClock();
         candleAggregator.stopCloseClock();
-        tickRecorder.stopMarketHoursClock();
+        tickRecorder.stopClock();
+        keepAwake.stop();
         accountService.stop();
         feedHealthManager.stop();
         streamClient.stop();
         orderStreamClient.stop();
         orderFillTracker.stop();
         automationPipeline.stop();
-        await durableOrderStore.flush();
+        await Promise.all([
+            riskManagementService.save(),
+            signalManager.trades.save(),
+            haHoldManager.trades.save(),
+            paperStateStore.flush(),
+            durableOrderStore.flush()
+        ]);
         await executionTimelineTracker.flush();
         await tickRecorder.flush();
         await tickRecorder.persistState();
@@ -1047,8 +1192,6 @@ async function handleClientMessage(socket, raw) {
                 subs.add(`${requested}:${interval}`);
             }
 
-            // Auto-pin every opened chart contract for 09:15-15:30 IST backend recording (survives tab close/refresh)
-            tickRecorder.pinContract(symbolRef);
             void streamClient.upsertSubscription(symbolRef, 3);
             void publishChart(socket, symbolRef, interval, canonical).catch((error) => {
                 logError('Chart history seed failed', { symbol: canonical, interval, error: error instanceof Error ? error.message : String(error) });
@@ -1080,7 +1223,6 @@ async function handleClientMessage(socket, raw) {
         if (message.type === 'watchlist:add') {
             const symbolRef = instrumentService.getBySymbol(message.symbol);
             if (!symbolRef) return;
-            tickRecorder.pinContract(symbolRef);
             void streamClient.upsertSubscription(symbolRef, message.mode ?? 3);
             watchlist.set(symbolRef.symbol, symbolRef);
             broadcastWatchlist();
@@ -1128,15 +1270,6 @@ void bootstrap().catch((error) => {
     process.exit(1);
 });
 
-// Dedicated per-trade event hooks ensure every BUY and SELL (including simultaneous CE+PE exits) is recorded cleanly.
-signalManager.on('trade:recorded', (row) => {
-    tickRecorder.recordTradeEvent(row);
-});
-
-haHoldManager.on('trade:recorded', (row) => {
-    tickRecorder.recordTradeEvent(row);
-});
-
 signalManager.on('algo:status', (status) => {
     const payload = JSON.stringify(status);
     for (const client of wsClients) {
@@ -1161,9 +1294,13 @@ haHoldManager.on('haHold:status', (status) => {
     }
 });
 
-// Stop-loss, CTC, profit-lock and universal exits are placed by the risk
-// service directly; refresh positions / P&L for those too.
-riskManagementService.on('risk:force_exit', () => scheduleAccountSnapshot());
+// Whoever closed a position or sent an order: refresh positions, P&L and the needed prices.
+function accountMoved() {
+    scheduleAccountSnapshot();
+    scheduleSubscriptionSync();
+}
+riskManagementService.on('risk:exit', accountMoved);
+accountManager.on('order:ended', accountMoved);
 
 let subscriptionSyncTimer = null;
 function scheduleSubscriptionSync() {
@@ -1182,22 +1319,3 @@ const paperSnapshotTimer = setInterval(() => {
     }
 }, 3_000);
 paperSnapshotTimer.unref?.();
-
-try {
-        const execSettings = JSON.parse(await readFile(path.join(process.cwd(), '.data', 'execution-settings.json'), 'utf8'));
-        if (execSettings && (execSettings.maxSlippagePct != null || execSettings.maxSlippagePts != null)) {
-            accountManager.setSlippageLimits(execSettings);
-            riskManagementService.setSlippageLimits(execSettings);
-        }
-    } catch (error) {
-        if (error?.code !== 'ENOENT') logError('Saved execution slippage settings could not be restored', { error: error?.message });
-    }
-
-try {
-        const paperSettings = JSON.parse(await readFile(path.join(process.cwd(), '.data', 'paper-settings.json'), 'utf8'));
-        if (Number(paperSettings?.startingCoins) > 0) {
-            await paperBroker.setCapital(Number(paperSettings.startingCoins));
-        }
-    } catch (error) {
-        if (error?.code !== 'ENOENT') logError('Saved paper capital could not be restored', { error: error?.message });
-    }

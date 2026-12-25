@@ -93,7 +93,7 @@ export function resolveOptionContract({
         return { ok: false, error: `Invalid optionType "${optionType}". Must be CE or PE.` };
     }
     if (!Number.isFinite(spotPrice) || spotPrice <= 0) {
-        return { ok: false, error: `Spot price is missing or invalid for ${underlying}. Cannot resolve strike safely.` };
+        return { ok: false, code: 'NO_SPOT', error: `There is no live price of ${underlying} yet, so its strike cannot be chosen.` };
     }
     const parsedSel = parseStrikeSelection(selection);
     if (!parsedSel) {
@@ -131,7 +131,8 @@ export function resolveOptionContract({
     if (targetIndex < 0 || targetIndex >= sortedStrikes.length) {
         return {
             ok: false,
-            error: `Requested strike "${selection}" (${type}) is out of available strike range for ${underlying} ${expiry}.`
+            code: 'NOT_LISTED',
+            error: `There is no strike "${selection}" (${type}) for ${underlying} ${expiry}.`
         };
     }
 
@@ -178,8 +179,8 @@ function estimateBsDelta(spot, strike, tYears, optionType, sigma = 0.15, r = 0.0
 }
 
 /**
- * Resolves the CE or PE option contract closest to a target absolute Delta (e.g. 0.30, 0.50).
- * Uses live OptionChainService Greeks when available and falls back to Black-Scholes delta.
+ * The CE or PE contract whose delta is closest to the target (e.g. 0.30), out of all strikes of the expiry.
+ * Deltas are Angel's option Greeks; for a strike without one it is worked out from the live index price.
  */
 export async function resolveOptionContractByDelta({
     instrumentService,
@@ -190,134 +191,53 @@ export async function resolveOptionContractByDelta({
     targetDelta = 0.5,
     spotPrice = 0
 }) {
-    if (!instrumentService) {
-        return { ok: false, error: 'Instrument service unavailable.' };
-    }
     const type = String(optionType || '').trim().toUpperCase();
     if (type !== 'CE' && type !== 'PE') {
         return { ok: false, error: `Invalid optionType "${optionType}". Must be CE or PE.` };
     }
-    const absTarget = Math.min(0.99, Math.max(0.01, Math.abs(Number(targetDelta) || 0.5)));
-
-    let chainRows = [];
-    let chainSpot = Number(spotPrice || 0);
-    let chainAtm = 0;
-    let chainHadOnlyEstimated = false;
-    if (optionChainService?.getOptionChain) {
-        try {
-            const chain = await optionChainService.getOptionChain(underlying, expiry, 12);
-            const rows = Array.isArray(chain?.rows) && chain.rows.length > 0
-                ? chain.rows
-                : (Array.isArray(chain?.strikes) ? chain.strikes : []);
-            const isEstimatedSpot = chain?.spotSource === 'estimated';
-            if (rows.length > 0) {
-                const liveRows = rows.filter((row) => {
-                    const leg = type === 'CE' ? (row.ce || row.call) : (row.pe || row.put);
-                    return leg && leg.estimated !== true;
-                });
-                if (liveRows.length > 0 && !isEstimatedSpot) {
-                    chainRows = liveRows;
-                    if (Number(chain.spotPrice) > 0) chainSpot = Number(chain.spotPrice);
-                    if (Number(chain.atmStrike) > 0) chainAtm = Number(chain.atmStrike);
-                } else if (isEstimatedSpot || liveRows.length === 0) {
-                    // Never trade on estimated option chain values!
-                    chainHadOnlyEstimated = true;
-                }
-            }
-        } catch {
-            // Fall back to Black-Scholes delta over instrument directory only when live spotPrice is provided
-        }
+    const contracts = instrumentService.getOptionsByUnderlyingAndExpiry(underlying, expiry)
+        .filter((opt) => opt.strike > 0 && opt.symbol.endsWith(type));
+    if (contracts.length === 0) {
+        return { ok: false, code: 'NOT_LISTED', error: `No option contracts found for ${underlying} expiry ${expiry}.` };
     }
+    const greeks = await optionChainService?.loadGreeks(underlying, expiry).catch(() => null);
+    const tYears = yearsToExpiry(expiry);
+    const deltaOf = (strike) => {
+        const official = greeks?.byContract.get(`${strike}:${type}`)?.delta;
+        if (official) return official;
+        return spotPrice > 0 ? estimateBsDelta(spotPrice, strike, tYears, type) : NaN;
+    };
 
-    if (chainHadOnlyEstimated && !(Number(spotPrice) > 0)) {
-        return { ok: false, error: `ESTIMATED_OPTION_DATA_BLOCKED: option chain for ${underlying} contains only estimated values (no live quote); trading blocked.` };
+    const target = Math.min(0.99, Math.max(0.01, Math.abs(Number(targetDelta) || 0.5)));
+    let best = null;
+    for (const contract of contracts) {
+        const delta = deltaOf(contract.strike);
+        const distance = Math.abs(Math.abs(delta) - target);
+        if (Number.isFinite(distance) && !(distance >= best?.distance)) best = { contract, delta, distance };
     }
-
-    if (chainRows.length > 0) {
-        let bestRow = null;
-        let bestLeg = null;
-        let bestDiff = Infinity;
-        for (const row of chainRows) {
-            const leg = type === 'CE' ? (row.ce || row.call) : (row.pe || row.put);
-            if (!leg?.symbol || !leg?.token) continue;
-            const delta = Number(leg.delta);
-            if (!Number.isFinite(delta) || delta === 0) continue;
-            const diff = Math.abs(Math.abs(delta) - absTarget);
-            if (diff < bestDiff) {
-                bestDiff = diff;
-                bestRow = row;
-                bestLeg = leg;
-            }
-        }
-        if (bestRow && bestLeg) {
-            const inst = instrumentService.getBySymbol?.(bestLeg.symbol);
-            return {
-                ok: true,
-                contract: {
-                    token: String(bestLeg.token),
-                    symbol: bestLeg.symbol,
-                    strike: Number(bestRow.strikePrice),
-                    lotSize: inst?.lotSize || bestLeg.lotSize || 1,
-                    exchange: inst?.exchange || bestLeg.exchange || 'NFO',
-                    exchangeType: inst?.exchangeType || 2,
-                    expiry: inst?.expiry || expiry,
-                    optionType: type,
-                    delta: Number(bestLeg.delta),
-                    moneyness: classifyStrikeMoneyness(Number(bestRow.strikePrice), chainAtm || chainSpot, type),
-                    atmStrike: chainAtm
-                }
-            };
-        }
+    if (!best) {
+        return { ok: false, code: 'NO_SPOT', error: `There is no live price of ${underlying} and there are no Greeks yet, so the strike cannot be chosen by delta.` };
     }
+    const atmStrike = findAtmStrike(contracts.map((contract) => contract.strike), spotPrice)?.atmStrike ?? 0;
+    return { ok: true, contract: { ...describeContract(best.contract, type, atmStrike), delta: +best.delta.toFixed(3) } };
+}
 
-    if (!Number.isFinite(chainSpot) || chainSpot <= 0) {
-        return { ok: false, error: `Spot price is missing or invalid for ${underlying}. Cannot resolve delta strike.` };
-    }
-
-    const rawOptions = instrumentService.getOptionsByUnderlyingAndExpiry(underlying, expiry) || [];
-    const candidates = rawOptions.filter((opt) => Number.isFinite(opt.strike) && opt.strike > 0 && opt.symbol.endsWith(type));
-    if (candidates.length === 0) {
-        return { ok: false, error: `No option contracts found for ${underlying} expiry ${expiry}.` };
-    }
-
-    const sortedStrikes = Array.from(new Set(candidates.map((c) => c.strike))).sort((a, b) => a - b);
-    const atmStrike = findAtmStrike(sortedStrikes, chainSpot)?.atmStrike || sortedStrikes[0];
-    const tYears = yearsToExpiry(candidates[0]?.expiry || expiry);
-
-    let bestOpt = null;
-    let bestDelta = 0;
-    let bestDiff = Infinity;
-    for (const opt of candidates) {
-        const delta = estimateBsDelta(chainSpot, opt.strike, tYears, type);
-        const diff = Math.abs(Math.abs(delta) - absTarget);
-        if (diff < bestDiff) {
-            bestDiff = diff;
-            bestOpt = opt;
-            bestDelta = +delta.toFixed(3);
-        }
-    }
-
+function describeContract(contract, optionType, atmStrike) {
     return {
-        ok: true,
-        contract: {
-            token: bestOpt.token,
-            symbol: bestOpt.symbol,
-            strike: bestOpt.strike,
-            lotSize: bestOpt.lotSize || 1,
-            exchange: bestOpt.exchange,
-            exchangeType: bestOpt.exchangeType,
-            expiry: bestOpt.expiry,
-            optionType: type,
-            delta: bestDelta,
-            moneyness: classifyStrikeMoneyness(bestOpt.strike, atmStrike, type),
-            atmStrike
-        }
+        token: contract.token,
+        symbol: contract.symbol,
+        strike: contract.strike,
+        lotSize: contract.lotSize || 1,
+        exchange: contract.exchange,
+        exchangeType: contract.exchangeType,
+        expiry: contract.expiry,
+        optionType,
+        moneyness: atmStrike > 0 ? classifyStrikeMoneyness(contract.strike, atmStrike, optionType) : null,
+        atmStrike
     };
 }
 
-/**
- * Resolves an exact strike price contract for an underlying, expiry, and CE/PE optionType.
- */
+/** The contract with exactly this strike. A strike that is not listed is never replaced by another one. */
 export function resolveOptionContractByStrike({
     instrumentService,
     underlying,
@@ -326,48 +246,27 @@ export function resolveOptionContractByStrike({
     strikePrice,
     spotPrice = 0
 }) {
-    if (!instrumentService) {
-        return { ok: false, error: 'Instrument service unavailable.' };
-    }
     const type = String(optionType || '').trim().toUpperCase();
     if (type !== 'CE' && type !== 'PE') {
         return { ok: false, error: `Invalid optionType "${optionType}". Must be CE or PE.` };
     }
     const target = Number(strikePrice);
     if (!Number.isFinite(target) || target <= 0) {
-        return { ok: false, error: 'Strike price must be a positive number.' };
+        return { ok: false, code: 'NOT_LISTED', error: 'Strike price must be a positive number.' };
     }
-
-    const rawOptions = instrumentService.getOptionsByUnderlyingAndExpiry(underlying, expiry) || [];
-    const candidates = rawOptions.filter((opt) => Number.isFinite(opt.strike) && opt.strike > 0 && opt.symbol.endsWith(type));
-    if (candidates.length === 0) {
-        return { ok: false, error: `No option contracts found for ${underlying} expiry ${expiry}.` };
+    const contracts = instrumentService.getOptionsByUnderlyingAndExpiry(underlying, expiry)
+        .filter((opt) => opt.strike > 0 && opt.symbol.endsWith(type));
+    if (contracts.length === 0) {
+        return { ok: false, code: 'NOT_LISTED', error: `No option contracts found for ${underlying} expiry ${expiry}.` };
     }
-
-    let bestOpt = candidates.find((opt) => Math.abs(opt.strike - target) < 1e-6);
-    if (!bestOpt) {
-        bestOpt = candidates.reduce((best, opt) => (
-            Math.abs(opt.strike - target) < Math.abs(best.strike - target) ? opt : best
-        ), candidates[0]);
+    const contract = contracts.find((opt) => Math.abs(opt.strike - target) < 1e-6);
+    if (!contract) {
+        const strikes = contracts.map((opt) => opt.strike);
+        const near = [strikes.findLast((strike) => strike < target), strikes.find((strike) => strike > target)].filter(Boolean);
+        return { ok: false, code: 'NOT_LISTED', error: `Strike ${target} is not listed for ${underlying} ${expiry}. Nearest: ${near.join(' and ')}.` };
     }
-    const sortedStrikes = Array.from(new Set(candidates.map((c) => c.strike))).sort((a, b) => a - b);
-    const atmStrike = spotPrice > 0 ? (findAtmStrike(sortedStrikes, spotPrice)?.atmStrike || bestOpt.strike) : bestOpt.strike;
-
-    return {
-        ok: true,
-        contract: {
-            token: bestOpt.token,
-            symbol: bestOpt.symbol,
-            strike: bestOpt.strike,
-            lotSize: bestOpt.lotSize || 1,
-            exchange: bestOpt.exchange,
-            exchangeType: bestOpt.exchangeType,
-            expiry: bestOpt.expiry,
-            optionType: type,
-            moneyness: classifyStrikeMoneyness(bestOpt.strike, atmStrike, type),
-            atmStrike
-        }
-    };
+    const atmStrike = findAtmStrike(contracts.map((opt) => opt.strike), spotPrice)?.atmStrike ?? 0;
+    return { ok: true, contract: describeContract(contract, type, atmStrike) };
 }
 
 export function extractBidAskFromTick(tick) {

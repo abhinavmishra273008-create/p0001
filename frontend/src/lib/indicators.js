@@ -113,16 +113,13 @@ export function bucketTime(timestampMs, interval = 'ONE_MINUTE') {
     const timestampSec = Math.floor(ms / 1000);
     const duration = INTERVAL_SECONDS[interval] || 60;
 
-    if (interval === 'ONE_DAY' || interval === 'ONE_HOUR') {
-        const istOffsetSec = 5.5 * 3600;
-        const sessionStart = 9 * 3600 + 15 * 60;
-        const ist = timestampSec + istOffsetSec;
-        const open = Math.floor(ist / 86400) * 86400 + sessionStart;
-        if (interval === 'ONE_DAY' || ist < open) return open - istOffsetSec;
-        return open - istOffsetSec + Math.floor((ist - open) / duration) * duration;
-    }
-
-    return Math.floor(timestampSec / duration) * duration;
+    // Counted from the 09:15 IST session start, as in the backend and in Angel's candles.
+    const istOffsetSec = 5.5 * 3600;
+    const sessionStart = 9 * 3600 + 15 * 60;
+    const ist = timestampSec + istOffsetSec;
+    const open = Math.floor(ist / 86400) * 86400 + sessionStart;
+    if (interval === 'ONE_DAY' || (interval === 'ONE_HOUR' && ist < open)) return open - istOffsetSec;
+    return open - istOffsetSec + Math.floor((ist - open) / duration) * duration;
 }
 
 export function applyTickToBar(prev, price, timeSec) {

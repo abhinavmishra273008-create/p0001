@@ -1,8 +1,11 @@
 import { EventEmitter } from 'node:events';
-import { brokerCall } from '../broker/angelRateGate.js';
 
+// A refresh the user asks for may still use an answer this old.
+const FORCED_MAX_AGE_MS = 5_000;
+
+/** Positions, holdings and funds of the live primary account, for the screens. */
 export class AccountPollingService extends EventEmitter {
-    sessionManager;
+    liveBroker;
     snapshot = {
         positions: [],
         holdings: [],
@@ -22,9 +25,9 @@ export class AccountPollingService extends EventEmitter {
     holdingsIntervalMs = 5 * 60_000;
     shouldPoll;
 
-    constructor(sessionManager, shouldPoll = () => true) {
+    constructor(liveBroker, shouldPoll = () => true) {
         super();
-        this.sessionManager = sessionManager;
+        this.liveBroker = liveBroker;
         this.shouldPoll = typeof shouldPoll === 'function' ? shouldPoll : () => true;
     }
 
@@ -59,27 +62,21 @@ export class AccountPollingService extends EventEmitter {
         this.isPolling = true;
 
         try {
-            await this.sessionManager.getValidSession();
-            const sdk = this.sessionManager.getSdk();
-
-            // Stagger broker REST API calls sequentially with a 1-second delay
-            // Angel One restricts account/order endpoints to 1 request/second.
-            // Parallel Promise.allSettled bursts immediately trigger 403 Rate Limit.
-            // getPosition and getHolding are documented at 1/sec, getRMS at 2/sec.
-            // Excess calls return 403. Spacing is owned by angelRateGate, not by a local sleep.
-            const positions = await brokerCall('getPosition', () => sdk.getPosition(), { retryable: true, dedupeKey: 'account:positions', cacheTtlMs: 5_000 }).catch(() => null);
-            // Holdings (delivery stock) only change T+1, and Angel throttles getHolding
-            // hard: polling it every 30s was the main source of 403s in LIVE mode.
+            // The broker object spaces the requests and shares its answers with the rest of the app.
+            // A request that fails keeps the last known value.
+            const opts = force ? { maxAgeMs: FORCED_MAX_AGE_MS } : undefined;
+            const read = (method) => this.liveBroker[method](opts).catch(() => null);
+            const positions = await read('getPositions');
+            // Holdings (delivery stock) hardly change within a day, and Angel refuses frequent requests for them.
             const holdingsDue = force || Date.now() - this.lastHoldingsAt >= this.holdingsIntervalMs;
-            const holdings = holdingsDue
-                ? await brokerCall('getHolding', () => sdk.getHolding(), { retryable: false, dedupeKey: 'account:holdings', cacheTtlMs: 60_000 }).catch(() => null)
-                : null;
-            if (holdingsDue && holdings && holdings.status !== false) this.lastHoldingsAt = Date.now();
-            const rms = await brokerCall('getRMS', () => sdk.getRMS(), { retryable: true, dedupeKey: 'account:rms', cacheTtlMs: 5_000 }).catch(() => null);
+            const holdings = holdingsDue ? await read('getHoldings') : null;
+            if (holdings) this.lastHoldingsAt = Date.now();
+            const rms = await read('getFunds');
+            if (!positions && !holdings && !rms) return;
 
-            const posValue = positions && positions.status !== false ? positions : this.snapshot.positions;
-            const holdingsValue = holdings && holdings.status !== false ? holdings : this.snapshot.holdings;
-            const rmsValue = rms && rms.status !== false ? rms : this.snapshot.rms;
+            const posValue = positions || this.snapshot.positions;
+            const holdingsValue = holdings || this.snapshot.holdings;
+            const rmsValue = rms || this.snapshot.rms;
 
             const parsedMargin = this.parseMarginDetails(rmsValue);
 
@@ -93,8 +90,6 @@ export class AccountPollingService extends EventEmitter {
             };
 
             this.emit('snapshot', this.snapshot);
-        } catch {
-            // Keep previous snapshot on transient network failure
         } finally {
             this.isPolling = false;
         }

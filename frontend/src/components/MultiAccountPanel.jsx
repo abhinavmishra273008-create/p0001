@@ -134,7 +134,11 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
                         {account.lastError && <div className="rounded border border-amber-500/30 bg-amber-950/30 px-2 py-1 text-[10px] text-amber-300">{account.lastError}</div>}
                         <div className="flex gap-2">
                             <button type="button" onClick={() => apiPost(`/api/accounts/${encodeURIComponent(account.id)}/connect`).then(refresh).catch((err) => setError(err.message))} className="rounded bg-cyan-500/15 px-2 py-1 text-[11px] font-bold text-cyan-300">Reconnect</button>
-                            <button type="button" onClick={() => apiDelete(`/api/accounts/${encodeURIComponent(account.id)}`).then(refresh)} className="rounded bg-rose-500/15 px-2 py-1 text-[11px] font-bold text-rose-300">Remove</button>
+                            <button type="button" onClick={() => {
+                                if (window.confirm(`Remove the account ${account.label}? Its login data is deleted.`)) {
+                                    apiDelete(`/api/accounts/${encodeURIComponent(account.id)}`).then(refresh).catch((err) => setError(err.message));
+                                }
+                            }} className="rounded bg-rose-500/15 px-2 py-1 text-[11px] font-bold text-rose-300">Remove</button>
                         </div>
                         <div className="flex flex-wrap gap-2 text-xs">
                             <button type="button" onClick={() => apiPost(`/api/accounts/${encodeURIComponent(account.id)}/mode`, { mode: 'PAPER' }).then(refresh)} className={`rounded px-2 py-1 font-bold ${account.mode === 'PAPER' ? 'bg-amber-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}>PAPER</button>
@@ -181,7 +185,7 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
                     <table className="w-full text-left text-xs">
                         <thead><tr className="border-b border-slate-800 text-slate-400"><th className="py-2">Symbol</th><th>Side</th><th>Account</th><th>Status</th><th>Quantity</th><th>Order ID</th></tr></thead>
                         <tbody>{signalStatus.recentExecutions.flatMap((execution) => execution.results.map((result) => (
-                            <tr key={`${execution.signalId}-${result.accountId}`} className="border-b border-slate-900"><td className="py-2">{execution.symbol}</td><td>{execution.side}</td><td>{result.label}</td><td className={result.status === 'SUBMITTED' ? 'text-emerald-400' : 'text-rose-400'}>{result.status}</td><td>{result.quantity}</td><td>{result.orderId || '-'}</td></tr>
+                            <tr key={`${execution.signalId}-${result.accountId}`} className="border-b border-slate-900"><td className="py-2">{execution.symbol}</td><td>{execution.side}</td><td>{result.label}</td><td className={['FILLED', 'PARTIAL', 'WAITING', 'SUBMITTED'].includes(result.status) ? 'text-emerald-400' : 'text-rose-400'}>{result.status}</td><td>{result.quantity}</td><td>{result.orderId || '-'}</td></tr>
                         )))}</tbody>
                     </table>
                 </div>

@@ -3,6 +3,9 @@ export const BROKER_MODES = {
     LIVE: 'LIVE'
 };
 
+// All other statuses (open, trigger pending, partially filled, ...) can still be filled.
+const FINISHED_ORDER_STATUSES = new Set(['complete', 'rejected', 'cancelled', 'canceled']);
+
 /**
  * Single order-execution & account router.
  * Callers (API routes, algo, risk rules) use this unified interface without
@@ -53,30 +56,29 @@ export class BrokerRouter {
             throw new Error('Switching to LIVE mode requires explicit confirmation.');
         }
 
-        // Block switching modes while there are open positions or pending orders in the current mode
-        const current = this.getActiveBroker();
-        const [positionsRes, ordersRes] = await Promise.all([
-            current.getPositions().catch(() => ({ data: [] })),
-            current.getOrderBook().catch(() => ({ data: [] }))
-        ]);
-
-        const openPositions = (Array.isArray(positionsRes?.data) ? positionsRes.data : []).filter(
-            (p) => Number(p.netqty ?? p.quantity ?? 0) !== 0
-        );
-        const pendingOrders = (Array.isArray(ordersRes?.data) ? ordersRes.data : []).filter((o) =>
-            ['pending', 'open', 'trigger pending', 'after market order req received'].includes(
-                String(o.status || '').toLowerCase()
-            )
-        );
-
-        if (openPositions.length > 0 || pendingOrders.length > 0) {
-            throw new Error(
-                `Cannot switch from ${this.mode} to ${target} while ${openPositions.length} open position(s) or ${pendingOrders.length} pending order(s) exist.`
-            );
-        }
-
+        await this.requireNothingOpen(`switch from ${this.mode} to ${target}`);
         this.mode = target;
         return { ok: true, mode: this.mode };
+    }
+
+    /** Throws while positions or orders are open in the current mode, or when they cannot be read. */
+    async requireNothingOpen(action) {
+        const broker = this.getActiveBroker();
+        let positions;
+        let orders;
+        try {
+            [positions, orders] = await Promise.all([
+                broker.getPositions({ fresh: true }),
+                broker.getOrderBook({ fresh: true })
+            ]);
+        } catch (error) {
+            throw new Error(`Cannot ${action}: the open positions and orders could not be read (${error.message}). Please try again.`);
+        }
+        const openPositions = (positions?.data || []).filter((row) => Number(row.netqty ?? row.quantity ?? 0) !== 0);
+        const openOrders = (orders?.data || []).filter((row) => !FINISHED_ORDER_STATUSES.has(String(row.orderstatus || row.status || '').toLowerCase()));
+        if (openPositions.length > 0 || openOrders.length > 0) {
+            throw new Error(`Cannot ${action} while ${openPositions.length} open position(s) or ${openOrders.length} pending order(s) exist.`);
+        }
     }
 
     /**
@@ -119,12 +121,17 @@ export class BrokerRouter {
         return broker.getOrderStatus(uniqueOrderId);
     }
 
-    getPositions() {
-        return this.getActiveBroker().getPositions();
+    getPositions(opts) {
+        return this.getActiveBroker().getPositions(opts);
     }
 
-    getAccountSummary() {
-        return this.getActiveBroker().getAccountSummary();
+    getAccountSummary(opts) {
+        return this.getActiveBroker().getAccountSummary(opts);
+    }
+
+    /** An order was filled: the next reader gets new positions, funds and order lists. */
+    accountChanged() {
+        this.getActiveBroker().accountChanged?.();
     }
 
     async resetPaper(coins = 10000) {

@@ -1,0 +1,32 @@
+// Tries executeOrder / executeExit with the paper broker: immediate fill, waiting order, exit that has to chase the price, refused exits, feed down, restart.
+import { MultiAccountManager, orderAnswer } from 'file:///C:/Users/pp/OneDrive/Desktop/p001/p001/backend/src/accounts/multiAccountManager.js';
+import { PaperBroker } from 'file:///C:/Users/pp/OneDrive/Desktop/p001/p001/backend/src/broker/paperBroker.js';
+import { BrokerRouter } from 'file:///C:/Users/pp/OneDrive/Desktop/p001/p001/backend/src/broker/brokerAdapter.js';
+import { DurableOrderStore } from 'file:///C:/Users/pp/OneDrive/Desktop/p001/p001/backend/src/services/durableOrderStore.js';
+const keep = setInterval(() => {}, 1000); // the app's own timers do not keep node running
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'exec-'));
+let validFrom = 0;
+const paper = new PaperBroker(100000, { pricesValidFrom: () => validFrom });
+const router = new BrokerRouter({ paperBroker: paper });
+const store = new DurableOrderStore({ filePath: path.join(dir, 'oi.json') });
+const m = new MultiAccountManager({ store: { load: async () => [], save: async () => {} }, durableOrderStore: store });
+const log = []; const risk = { positions: new Map(), isReducingOrder: () => false, canTrade: () => true, registerEntry: (e) => log.push(['registered', e.symbol, e.quantity, e.entryPrice]), record: (t, msg) => log.push([t, msg]) };
+const p = (side, price, q = 65, sym = 'AAA') => ({ tradingsymbol: sym, transactiontype: side, quantity: String(q), price: String(price), ordertype: 'LIMIT', automated: true, producttype: 'INTRADAY', exchange: 'NFO' });
+const show = (n, r) => console.log(n.padEnd(38), JSON.stringify({ status: r.status, pending: r.pending, outcome: r.outcome && { s: r.outcome.status, q: r.outcome.filledQty, p: r.outcome.avgPrice, r: r.outcome.reason, o: r.outcome.orders }, err: r.error }), JSON.stringify(log.splice(0)));
+let trade = 0; const base = { primaryRouter: router, riskService: risk, get tradeId() { trade += 1; return `T${trade}`; } };
+paper.updateQuote('AAA', { ltp: 100, bid: 99.9, ask: 100.1 });
+show('buy, fills at once', await m.executeOrder({ ...base, entryPrice: 100, params: p('BUY', 101) }));
+let r = await m.executeOrder({ ...base, entryPrice: 95, params: p('BUY', 96) }); show('buy below the market: waits', r); let o = await r.settled; show('  after the wait', { status: '-', outcome: o });
+r = await m.executeOrder({ ...base, entryPrice: 99, params: p('BUY', 100) }); setTimeout(() => paper.updateQuote('AAA', { ltp: 99, bid: 98.9, ask: 99.1 }), 300); show('buy, fills after 0.3 s', r); o = await r.settled; show('  after the wait', { status: '-', outcome: o });
+r = await m.executeExit({ ...base, params: p('SELL', 98, 130) }); show('exit at once', r);
+await m.executeOrder({ ...base, entryPrice: 99, params: p('BUY', 101) }); log.length = 0; paper.updateQuote('AAA', { ltp: 90, bid: 80, ask: 91 });
+let t0 = Date.now(); r = await m.executeExit({ ...base, params: p('SELL', 89.1) }); show('exit, bid 11 % below the price', r); o = await r.settled; show(`  after ${Date.now() - t0} ms`, { status: '-', outcome: o });
+await m.executeOrder({ ...base, entryPrice: 90, params: p('BUY', 95) }); log.length = 0; validFrom = Infinity; t0 = Date.now(); r = await m.executeExit({ ...base, params: p('SELL', 79) }); show('exit while the feed is down', r);
+setTimeout(() => { validFrom = Date.now(); }, 400); setTimeout(() => paper.updateQuote('AAA', { ltp: 70, bid: 69.9, ask: 70.1 }), 900); o = await r.settled; show(`  after ${Date.now() - t0} ms`, { status: '-', outcome: o });
+show('exit of nothing', await m.executeExit({ ...base, params: p('SELL', 69) }));
+await m.executeOrder({ ...base, entryPrice: 70, params: p('BUY', 71) }); log.length = 0; paper.configureSimulation({ nextOutcomes: ['REJECT', { type: 'PARTIAL', ratio: 0.5 }] }); t0 = Date.now(); r = await m.executeExit({ ...base, params: p('SELL', 69) }); show('exit refused, then half filled', r); o = await r.settled; show(`  after ${Date.now() - t0} ms`, { status: '-', outcome: o });
+show('buy for too much money', await m.executeOrder({ ...base, entryPrice: 70, params: p('BUY', 71, 6500) }));
+console.log('answers', [{ status: true }, { status: false }, { status: false, errorcode: 'AB1004' }, {}, [], { status: 500 }, { status: 400 }, null].map(orderAnswer).join(' '));
+console.log('open intents', store.openIntents().length, 'balance', (await paper.getAccountSummary()).data.balance, 'held', paper.netQuantity('AAA'));
+await store.flush(); fs.rmSync(dir, { recursive: true }); process.exit(0);

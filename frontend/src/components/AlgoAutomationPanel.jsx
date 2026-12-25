@@ -84,9 +84,16 @@ const STATE_TEXT = {
     SQUARED_OFF: 'Squared off today',
     RISK_LOCKED: 'Risk locked',
     MAX_TRADES_DONE: 'Daily trade limit reached',
+    PROFIT_TARGET_DONE: 'Profit target of the day reached',
+    WAITING_BROKER_SYNC: 'Waiting for the positions of the broker',
     PAUSED: 'Paused (entries blocked)',
     DISABLED: 'Off'
 };
+
+/** Why the legs of a rule do not trade now, e.g. a refused order. */
+export const notesOf = (legNotes, ruleId) => Array.from(new Set(Object.entries(legNotes || {})
+    .filter(([legKey]) => legKey === ruleId || legKey.startsWith(`${ruleId}:`))
+    .map(([, note]) => note.text)));
 
 const stateText = (state) => STATE_TEXT[state] || state || '—';
 
@@ -309,7 +316,10 @@ export function AlgoAutomationPanel({
     const riskPanelRef = useRef(null);
     const indicatorEditorRef = useRef(null);
 
+    // Counts the edits: an answer of the backend must not replace what was typed after the question.
+    const editsRef = useRef(0);
     const markDirty = (value) => {
+        if (value) editsRef.current += 1;
         dirtyRef.current = value;
         setRuleDirty(value);
     };
@@ -381,6 +391,7 @@ export function AlgoAutomationPanel({
                 stopAll: event.stopAll ?? prev.stopAll,
                 ruleStates: event.ruleStates || prev.ruleStates,
                 legContracts: event.legContracts || prev.legContracts,
+                legNotes: event.legNotes || prev.legNotes,
                 spotInstruments: event.spotInstruments || prev.spotInstruments,
                 entriesToday: event.entriesToday || prev.entriesToday,
                 tradeLog: Array.isArray(event.tradeLog) ? event.tradeLog : prev.tradeLog,
@@ -812,13 +823,16 @@ export function AlgoAutomationPanel({
             // "Save Rule" keeps the rule's own switch; only "Save & Enable" turns it on.
             const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean(savedRule?.enabled ?? rule.enabled);
             const payload = { ...rule, enabled: shouldEnable };
+            const edits = editsRef.current;
             const res = await apiPost('/api/algo/rules', payload);
-            if (res?.rule) applyStoredRule(res.rule);
-            markDirty(false);
             initializedRef.current = true;
-            setSuggestions([]);
+            const formUnchanged = edits === editsRef.current;
+            if (formUnchanged) {
+                markDirty(false);
+                setSuggestions([]);
+            }
             setSavedMsg(`Saved: ${describeRule(res?.rule || payload)} (rule, indicator settings and risk rules)`);
-            await refresh(res?.rule?.id || rule.id);
+            await refresh(formUnchanged ? res?.rule?.id || rule.id : null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to save automation rule');
         } finally {
@@ -832,19 +846,16 @@ export function AlgoAutomationPanel({
         setError('');
         setSavedMsg('');
         try {
-            await riskPanelRef.current?.saveIfDirty();
-            await indicatorEditorRef.current?.saveIfDirty();
-            const rulesList = Array.isArray(status.rules) ? status.rules : [];
-            // Turning ON with an unsaved/edited rule on screen: save it (switched on) first.
-            if (nextEnabled && (rulesList.length === 0 || dirtyRef.current)) {
-                if (!rule.strikeSelection?.enabled && !rule.tradingsymbol?.trim() && !rule.symboltoken?.trim()) {
-                    throw new Error('Select any stock/IPO symbol or enable Option Strike Selection before turning Automation ON.');
-                }
-                const saved = await apiPost('/api/algo/rules', { ...rule, enabled: true });
-                if (saved?.rule) applyStoredRule(saved.rule);
-                markDirty(false);
-                initializedRef.current = true;
+            // The switch never saves anything: what is not finished must not start to trade.
+            const unsaved = [
+                dirtyRef.current && 'the rule on the screen',
+                riskPanelRef.current?.isDirty() && 'the risk rules',
+                indicatorEditorRef.current?.isDirty() && 'the indicator settings'
+            ].filter(Boolean);
+            if (nextEnabled && unsaved.length > 0) {
+                throw new Error(`Automation was not switched ON: ${unsaved.join(' and ')} ${unsaved.length > 1 || unsaved[0].endsWith('s') ? 'have' : 'has'} changes that are not saved. Save them first, or open the saved rule again to drop them.`);
             }
+            if (nextEnabled && savedRules.length === 0) throw new Error('There is no saved rule yet. Save a rule first.');
             const res = await apiPost('/api/algo/master', { enabled: nextEnabled });
             if (nextEnabled) {
                 const count = Number(res?.activeRuleCount || 0);
@@ -852,9 +863,9 @@ export function AlgoAutomationPanel({
                     ? `Automation ON — ${count} rule(s) running. Each runs from its start time until risk rules or square-off close it.`
                     : 'Automation ON, but no rule is switched on. Switch a rule ON below.');
             } else {
-                setSavedMsg('Automation OFF — no new entries. Open positions stay protected by risk rules and are squared off at the set time.');
+                setSavedMsg('Automation OFF — no new entries. Open trades keep their exit rule, the risk rules and the square-off time.');
             }
-            await refresh(rule.id);
+            await refresh(null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to toggle automation');
         } finally {
@@ -872,8 +883,8 @@ export function AlgoAutomationPanel({
             setSavedMsg(!item.enabled
                 ? `${label} switched ON${masterOn ? '' : ' — turn the Automation master ON to start it'}`
                 : `${label} switched OFF`);
-            if (item.id === rule.id) markDirty(false);
-            await refresh(item.id === rule.id ? item.id : null);
+            // The form keeps what was typed and not saved yet.
+            await refresh(null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to toggle rule');
         } finally {
@@ -911,10 +922,12 @@ export function AlgoAutomationPanel({
     const removeSingleRule = async (item) => {
         const id = item.id;
         const position = Object.keys(status.activeEntries || {}).some((key) => key === id || key.startsWith(`${id}:`));
-        const warning = position
-            ? `Delete "${describeRule(item)}"?\n\nIt has an OPEN position. Deleting the rule stops automation managing it (risk rules still apply).`
-            : `Delete "${describeRule(item)}"? This cannot be undone.`;
-        if (!window.confirm(warning)) return;
+        setSavedMsg('');
+        if (position) {
+            setError(`"${describeRule(item)}" has an open trade. Close the trade first, then delete the rule.`);
+            return;
+        }
+        if (!window.confirm(`Delete "${describeRule(item)}"? This cannot be undone.`)) return;
         setBusy(true);
         setError('');
         try {
@@ -1021,6 +1034,11 @@ export function AlgoAutomationPanel({
                 </div>
             )}
 
+            {status.risk?.unwatched?.length > 0 && (
+                <p className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+                    No stop watches these contracts, because their price or quantity is not confirmed: {status.risk.unwatched.map((u) => `${u.symbol} (${u.quantity})`).join(', ')}.
+                </p>
+            )}
             {error && <p className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">{error}</p>}
             {savedMsg && <p className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-300">{savedMsg}</p>}
 
@@ -1071,6 +1089,9 @@ export function AlgoAutomationPanel({
                                         <div className={`mt-0.5 truncate text-[10px] font-semibold ${item.enabled && masterOn ? 'text-cyan-300' : 'text-slate-500'}`}>
                                             {stateSummary}
                                         </div>
+                                        {item.enabled && notesOf(status.legNotes, item.id).map((text) => (
+                                            <div key={text} className="mt-0.5 text-[10px] text-amber-300">{text}</div>
+                                        ))}
                                     </button>
                                     <div className="flex items-center gap-1">
                                         <button
@@ -1293,7 +1314,10 @@ export function AlgoAutomationPanel({
 
                         {rule.strikeSelection.optionType === 'BOTH' && (
                             <p className="rounded border border-cyan-500/25 bg-cyan-950/20 px-2.5 py-1.5 text-[11px] text-cyan-200">
-                                Simultaneous CE + PE: both legs are bought at the start time; each leg is held until risk management or square-off closes it, then re-entered on its own.
+                                {rule.entryTrigger.mode === 'IMMEDIATE'
+                                    ? 'CE + PE: both legs are bought at the start time.'
+                                    : 'CE + PE: each leg is bought on its own, when its entry rule fires.'}
+                                {' '}Each leg is sold on its own by its exit rule, the risk rules or the square-off, and can then enter again.
                             </p>
                         )}
 
@@ -1399,7 +1423,7 @@ export function AlgoAutomationPanel({
                             <input type="time" value={rule.schedule[key]} onChange={(event) => updateRuleField((current) => ({ ...current, schedule: { ...current.schedule, [key]: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100" />
                         </label>
                     ))}
-                    <label className="block text-[11px] text-slate-400">Lots (1 lot = broker lot size)
+                    <label htmlFor="algo1-lots" className="block text-[11px] text-slate-400">Lots (1 lot = broker lot size)
                         <div className="mt-1 flex items-center gap-1">
                             <button
                                 type="button"
@@ -1409,6 +1433,7 @@ export function AlgoAutomationPanel({
                                 -
                             </button>
                             <input
+                                id="algo1-lots"
                                 type="number"
                                 min="1"
                                 step="1"

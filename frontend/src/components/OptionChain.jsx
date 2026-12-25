@@ -7,6 +7,101 @@ import { LivePrice } from './LivePrice';
 
 export const UNDERLYING_KEY = 'optionChainUnderlying';
 
+/** One contract of the chosen strike: its values, its buttons and its live chart. */
+function OptionChartPane({
+    contract, interval, onIntervalChange, selected, feedState, tick, onBuy, onAutomate, subscribeChart, unsubscribeChart, addCandleListener
+}) {
+    const { candles, liveCandle, notice } = useLiveCandles({
+        symbol: contract.symbol,
+        interval,
+        exchange: contract.exchange || 'NFO',
+        token: contract.token,
+        tick,
+        fallbackLtp: Number(contract.ltp || 0),
+        subscribeChart,
+        unsubscribeChart,
+        addCandleListener
+    });
+    const isPut = contract.symbol.endsWith('PE');
+    const blocked = Boolean(contract.estimated);
+    return (
+        <div className={`min-w-0 space-y-3 rounded-lg border p-3 ${selected ? 'border-cyan-500/50' : 'border-slate-800'}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold text-slate-950 ${isPut ? 'bg-rose-500' : 'bg-emerald-500'}`}>
+                            {isPut ? 'Put (PE)' : 'Call (CE)'}
+                        </span>
+                        <h3 className="font-bold text-slate-100 text-sm">{contract.symbol}</h3>
+                        {blocked ? (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                ESTIMATED (NO LIVE QUOTE · TRADE BLOCKED)
+                            </span>
+                        ) : (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 animate-pulse">
+                                ● LIVE
+                            </span>
+                        )}
+                        {contract.moneyness && (
+                            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                contract.moneyness === 'ATM'
+                                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                    : contract.moneyness === 'ITM'
+                                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                            }`}>
+                                {contract.moneyness}
+                            </span>
+                        )}
+                    </div>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                        LTP: <strong className={TONE_TEXT[contract.tone || 'flat']}>
+                            <LivePrice value={contract.ltp} /> {contract.change != null ? formatPct(contract.changePct) : ''}
+                        </strong> |
+                        OI: <strong className="text-slate-200">{contract.oi?.toLocaleString?.() ?? 0}</strong> |
+                        IV: <strong className="text-slate-200">{contract.iv}%</strong> |
+                        Delta: <strong className="text-slate-200">{contract.delta}</strong> |
+                        Theta: <strong className="text-rose-300">{contract.theta}</strong>
+                    </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    {onBuy && (
+                        <button
+                            type="button"
+                            disabled={blocked}
+                            onClick={() => onBuy(contract)}
+                            title={blocked ? 'Estimated price — trading blocked until live quote arrives' : undefined}
+                            className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                            {blocked ? 'Estimated (Blocked)' : `Buy ${isPut ? 'Put' : 'Call'}`}
+                        </button>
+                    )}
+                    {onAutomate && (
+                        <button
+                            type="button"
+                            disabled={blocked}
+                            onClick={() => onAutomate(contract)}
+                            title={blocked ? 'Estimated price — automation blocked until live quote arrives' : undefined}
+                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1.5 text-xs font-bold text-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                            ⚡ Automate
+                        </button>
+                    )}
+                </div>
+            </div>
+            <CandleChart
+                candles={candles}
+                liveCandle={liveCandle}
+                interval={interval}
+                onIntervalChange={onIntervalChange}
+                feedState={feedState}
+                symbol={contract.symbol}
+                notice={notice}
+            />
+        </div>
+    );
+}
+
 export function OptionChain({
     onTradeOption,
     onAutomateOption,
@@ -143,21 +238,6 @@ export function OptionChain({
         };
     }, [underlying, selectedExpiry, refreshKey]);
 
-    // Live candles for the selected contract while the chart view is open.
-    const selectedOptionTick = selectedContract?.symbol ? ticks?.[selectedContract.symbol] ?? null : null;
-    const { candles: optionCandles, liveCandle: optionLive, notice: chartNotice } = useLiveCandles({
-        enabled: viewMode === 'chart',
-        symbol: selectedContract?.symbol,
-        interval: candleInterval,
-        exchange: selectedContract?.exchange || 'NFO',
-        token: selectedContract?.token,
-        tick: selectedOptionTick,
-        fallbackLtp: Number(selectedContract?.ltp || 0),
-        subscribeChart,
-        unsubscribeChart,
-        addCandleListener
-    });
-
     // Merge live WebSocket ticks onto option chain rows for up-to-date LTP/OI/Volume
     const liveStrikes = useMemo(() => {
         if (!chainData?.strikes) return [];
@@ -199,12 +279,10 @@ export function OptionChain({
         ) || null;
     }, [liveStrikes, selectedContract]);
 
-    const activeContract = useMemo(() => {
-        if (!selectedContract) return null;
-        if (selectedStrikeRow?.call?.symbol === selectedContract.symbol) return selectedStrikeRow.call;
-        if (selectedStrikeRow?.put?.symbol === selectedContract.symbol) return selectedStrikeRow.put;
-        return selectedContract;
-    }, [selectedContract, selectedStrikeRow]);
+    // The call and the put of the chosen strike, side by side.
+    const chartContracts = selectedStrikeRow
+        ? [selectedStrikeRow.call, selectedStrikeRow.put].filter(Boolean)
+        : [selectedContract].filter(Boolean);
 
     const lastUpdatedLabel = useMemo(() => {
         if (!chainData?.lastUpdated) return '';
@@ -306,7 +384,7 @@ export function OptionChain({
                         </select>
                     </div>
 
-                    {/* Navigation between Table, Put/Call Chart, and OI Graph */}
+                    {/* Navigation between Table, CE + PE Charts, and OI Graph */}
                     <div className="flex flex-wrap items-center gap-1.5">
                         {lastUpdatedLabel && (
                             <span className="text-[10px] text-slate-400 mr-1">
@@ -346,7 +424,7 @@ export function OptionChain({
                                 viewMode === 'chart' ? 'bg-cyan-500 text-slate-950 font-bold' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                             }`}
                         >
-                            {activeContract ? `${activeContract.symbol.endsWith('PE') ? 'Put' : 'Call'} Chart` : 'Option Chart'}
+                            CE + PE Charts
                         </button>
                         <button
                             onClick={() => setViewMode('oi_bars')}
@@ -409,124 +487,48 @@ export function OptionChain({
                 </div>
             )}
 
-            {/* VIEW 1: Option Candlestick Chart (Put Chart / Call Chart) */}
+            {/* VIEW 1: the candles of the call and the put of one strike */}
             {viewMode === 'chart' && (
                 <div className="panel space-y-3 border-cyan-500/30">
-                    {activeContract ? (
-                        <>
-                            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
-                                <div>
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        <h3 className="font-bold text-slate-100 text-sm">
-                                            {activeContract.symbol}
-                                        </h3>
-                                        {activeContract.estimated ? (
-                                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                                                ESTIMATED (NO LIVE QUOTE · TRADE BLOCKED)
-                                            </span>
-                                        ) : (
-                                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 animate-pulse">
-                                                ● LIVE
-                                            </span>
-                                        )}
-                                        {activeContract.moneyness && (
-                                            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
-                                                activeContract.moneyness === 'ATM'
-                                                    ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
-                                                    : activeContract.moneyness === 'ITM'
-                                                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                                                        : 'bg-slate-800 text-slate-400 border-slate-700'
-                                            }`}>
-                                                {activeContract.moneyness}
-                                            </span>
-                                        )}
-                                    </div>
-                                    <p className="text-[11px] text-slate-400 mt-0.5">
-                                        LTP: <strong className={TONE_TEXT[activeContract.tone || 'flat']}>
-                                            <LivePrice value={activeContract.ltp} /> {activeContract.change != null ? formatPct(activeContract.changePct) : ''}
-                                        </strong> |
-                                        OI: <strong className="text-slate-200">{activeContract.oi?.toLocaleString?.() ?? 0}</strong> |
-                                        IV: <strong className="text-slate-200">{activeContract.iv}%</strong> |
-                                        Delta: <strong className="text-slate-200">{activeContract.delta}</strong> |
-                                        Theta: <strong className="text-rose-300">{activeContract.theta}</strong>
-                                    </p>
-                                </div>
-
-                                <div className="flex flex-wrap items-center gap-2">
-                                    {selectedStrikeRow?.call && selectedStrikeRow?.put && (
-                                        <div className="flex rounded-lg bg-slate-900 p-0.5 border border-slate-800">
-                                            <button
-                                                type="button"
-                                                onClick={() => setSelectedContract(selectedStrikeRow.call)}
-                                                className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors ${
-                                                    activeContract.symbol.endsWith('CE')
-                                                        ? 'bg-emerald-500 text-slate-950'
-                                                        : 'text-slate-300 hover:text-white'
-                                                }`}
-                                            >
-                                                Call (CE)
-                                            </button>
-                                            <button
-                                                type="button"
-                                                onClick={() => setSelectedContract(selectedStrikeRow.put)}
-                                                className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-colors ${
-                                                    activeContract.symbol.endsWith('PE')
-                                                        ? 'bg-rose-500 text-slate-950'
-                                                        : 'text-slate-300 hover:text-white'
-                                                }`}
-                                            >
-                                                Put (PE)
-                                            </button>
-                                            </div>
-                                    )}
-                                    {onTradeOption && (
-                                        <button
-                                            disabled={Boolean(activeContract.estimated)}
-                                            onClick={() => !activeContract.estimated && onTradeOption(activeContract.symbol, 'BUY', activeContract.lotSize || 1, activeContract.ltp)}
-                                            title={activeContract.estimated ? 'Estimated price — trading blocked until live quote arrives' : undefined}
-                                            className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-                                        >
-                                            {activeContract.estimated ? 'Estimated (Blocked)' : `Buy ${activeContract.symbol.endsWith('PE') ? 'Put' : 'Call'}`}
-                                        </button>
-                                    )}
-                                    {onAutomateOption && (
-                                        <button
-                                            type="button"
-                                            disabled={Boolean(activeContract.estimated)}
-                                            title={activeContract.estimated ? 'Estimated price — automation blocked until live quote arrives' : undefined}
-                                            onClick={() => !activeContract.estimated && onAutomateOption({
-                                                underlying,
-                                                expiry: selectedExpiry,
-                                                optionType: activeContract.symbol.endsWith('PE') ? 'PE' : 'CE',
-                                                strikePrice: selectedStrikeRow?.strikePrice || 0,
-                                                symbol: activeContract.symbol,
-                                                token: activeContract.token,
-                                                exchange: activeContract.exchange || 'NFO'
-                                            })}
-                                            className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-1.5 text-xs font-bold text-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed"
-                                        >
-                                            ⚡ Automate
-                                        </button>
-                                    )}
-                                    <button
-                                        onClick={() => setViewMode('table')}
-                                        className="rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-300"
-                                    >
-                                        Back to Ladder
-                                    </button>
-                                </div>
-                            </div>
-
-                            <CandleChart
-                                candles={optionCandles}
-                                liveCandle={optionLive}
-                                interval={candleInterval}
-                                onIntervalChange={setCandleInterval}
-                                feedState={feedState}
-                                symbol={activeContract.symbol || ''}
-                                notice={chartNotice}
-                            />
-                        </>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-slate-200">
+                            {selectedStrikeRow ? `${underlying} ${selectedStrikeRow.strikePrice} · ${selectedExpiry}` : 'Option charts'}
+                        </span>
+                        <button
+                            type="button"
+                            onClick={() => setViewMode('table')}
+                            className="rounded-lg bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-300"
+                        >
+                            Back to Ladder
+                        </button>
+                    </div>
+                    {chartContracts.length > 0 ? (
+                        <div className={chartContracts.length > 1 ? 'grid gap-3 lg:grid-cols-2' : ''}>
+                            {chartContracts.map((contract) => (
+                                <OptionChartPane
+                                    key={contract.symbol}
+                                    contract={contract}
+                                    interval={candleInterval}
+                                    onIntervalChange={setCandleInterval}
+                                    selected={contract.symbol === selectedContract?.symbol}
+                                    feedState={feedState}
+                                    tick={ticks?.[contract.symbol] ?? null}
+                                    onBuy={onTradeOption && ((c) => onTradeOption(c.symbol, 'BUY', c.lotSize || 1, c.ltp))}
+                                    onAutomate={onAutomateOption && ((c) => onAutomateOption({
+                                        underlying,
+                                        expiry: selectedExpiry,
+                                        optionType: c.symbol.endsWith('PE') ? 'PE' : 'CE',
+                                        strikePrice: selectedStrikeRow?.strikePrice || 0,
+                                        symbol: c.symbol,
+                                        token: c.token,
+                                        exchange: c.exchange || 'NFO'
+                                    }))}
+                                    subscribeChart={subscribeChart}
+                                    unsubscribeChart={unsubscribeChart}
+                                    addCandleListener={addCandleListener}
+                                />
+                            ))}
+                        </div>
                     ) : (
                         <div className="text-center py-12 text-xs text-slate-400">
                             Select any Put (PE) or Call (CE) contract from the Option Chain ladder below to open its candlestick chart.

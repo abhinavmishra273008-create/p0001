@@ -5,12 +5,12 @@ import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
 import { brokerCall } from '../broker/angelRateGate.js';
 import { buildPaperSnapshot } from '../services/paperSnapshot.js';
-import { parseRecordingMeta, readRecordingBundle, readTickFile } from '../stream/tickRecorder.js';
-import { toEpochMs } from '../stream/candleAggregator.js';
+import { marketableLimitPrice } from '../services/limitPrice.js';
+import { extractOptionMeta, parseRecordingMeta, readRecordingBundle, readRecordingContracts } from '../stream/tickRecorder.js';
+import { waitAtMost } from '../accounts/algoManager.js';
 import { DEFAULT_ALGO_RULE } from '../accounts/algoRuleStore.js';
-import { DEFAULT_HA_HOLD_RULE } from '../accounts/haHoldRuleStore.js';
-import { loadRecordingForReplay, runRecordingBacktest } from '../automation/recordingBacktest.js';
-import crypto from 'node:crypto';
+import { DEFAULT_HA_HOLD_RULE, getHaHoldWarnings } from '../accounts/haHoldRuleStore.js';
+import { loadRecordingForReplay, minuteCandles, recordingLegs, runRecordingBacktest } from '../automation/recordingBacktest.js';
 
 const candleSchema = z.object({
     exchange: z.string().optional(),
@@ -28,7 +28,7 @@ const orderSchema = z.object({
     symbol: z.string().min(1),
     side: z.enum(['BUY', 'SELL']),
     orderType: z.enum(['MARKET', 'LIMIT']).default('MARKET'),
-    productType: z.enum(['INTRADAY', 'DELIVERY']).default('INTRADAY'),
+    productType: z.enum(['INTRADAY', 'DELIVERY', 'CARRYFORWARD', 'MARGIN']).default('INTRADAY'),
     variety: z.enum(['NORMAL', 'AMO']).optional(),
     quantity: z.number().int().positive(),
     price: z.number().positive().optional(),
@@ -55,6 +55,11 @@ function authTokenFromHeader(header) {
     const token = header.startsWith('Bearer ') ? header.slice('Bearer '.length) : header;
     return token.trim() || null;
 }
+
+// How long a cancel waits for the broker before it answers.
+const CANCEL_ANSWER_MS = 5_000;
+// How long a real order placed by hand waits for its fill or refusal before the screen says "waiting".
+const LIVE_ANSWER_WAIT_MS = 1_500;
 
 const loginFailures = new Map();
 
@@ -199,7 +204,7 @@ export async function registerApiRoutes(app, deps) {
 
     app.get('/api/account/snapshot', async () => {
         if (deps.brokerRouter?.isPaperMode?.()) {
-            return buildPaperSnapshot(deps.brokerRouter, env.PAPER_TRADING_COINS);
+            return buildPaperSnapshot(deps.brokerRouter, env.PAPER_TRADING_COINS, deps.instrumentService);
         }
         const snapshot = deps.accountService.getSnapshot();
         const rawPositions = Array.isArray(snapshot?.positions?.data) ? snapshot.positions.data : [];
@@ -286,6 +291,7 @@ export async function registerApiRoutes(app, deps) {
 
         try {
             const res = await deps.brokerRouter.setMode(body.mode, { confirmLive: Boolean(body.confirmLive) });
+            deps.onModeChanged?.('PRIMARY', deps.brokerRouter);
             if (res.mode === 'LIVE') {
                 void deps.accountService?.poll?.({ force: true });
             }
@@ -320,44 +326,10 @@ export async function registerApiRoutes(app, deps) {
         if (!result.ok) {
             return reply.status(404).send({ error: result.error });
         }
-        // Auto-pin ALL opened option chain contracts (CE & PE with strike/expiry/optionType)
-        // for 09:15-15:30 IST backend recording (NOTE: optionChainService returns `result.strikes`).
-        const chainStrikes = Array.isArray(result.strikes) ? result.strikes : (Array.isArray(result.rows) ? result.rows : []);
-        if (deps.tickRecorder?.pinContracts && chainStrikes.length > 0) {
-            const atm = Number(result.atmStrike || 0);
-            const sorted = chainStrikes.slice().sort((a, b) => Math.abs(Number(a.strikePrice) - atm) - Math.abs(Number(b.strikePrice) - atm));
-            const toPin = [];
-            for (const row of sorted.slice(0, 15)) {
-                const strike = Number(row.strikePrice) || null;
-                const expiry = result.expiry || null;
-                if (row.call?.symbol && row.call?.token) {
-                    toPin.push({
-                        symbol: row.call.symbol,
-                        token: row.call.token,
-                        exchange: row.call.exchange || 'NFO',
-                        exchangeType: row.call.exchangeType ?? 2,
-                        strike,
-                        expiry,
-                        optionType: 'CE'
-                    });
-                }
-                if (row.put?.symbol && row.put?.token) {
-                    toPin.push({
-                        symbol: row.put.symbol,
-                        token: row.put.token,
-                        exchange: row.put.exchange || 'NFO',
-                        exchangeType: row.put.exchangeType ?? 2,
-                        strike,
-                        expiry,
-                        optionType: 'PE'
-                    });
-                }
-            }
-            if (toPin.length > 0) {
-                deps.tickRecorder.pinContracts(toPin);
-                deps.syncSubscriptions?.();
-            }
-        }
+        const nearest = result.strikes.slice().sort((x, y) => Math.abs(x.strikePrice - result.atmStrike) - Math.abs(y.strikePrice - result.atmStrike)).slice(0, 15);
+        deps.keepChainLive?.(nearest.flatMap(({ call, put }) => [call, put])
+            .filter((contract) => contract?.symbol && contract.token)
+            .map(({ symbol, token, exchange, exchangeType }) => ({ symbol, token, exchange: exchange || 'NFO', exchangeType: exchangeType ?? 2 })));
         return result;
     });
 
@@ -403,9 +375,10 @@ export async function registerApiRoutes(app, deps) {
             });
         }
 
-        const isPaperMode = deps.brokerRouter
-            ? deps.brokerRouter.isPaperMode()
-            : !env.ENABLE_TRADING;
+        if (!deps.brokerRouter || !deps.accountManager) {
+            return reply.status(503).send({ ok: false, error: 'Order service unavailable' });
+        }
+        const isPaperMode = deps.brokerRouter.isPaperMode();
 
         // A risk halt blocks new exposure only: an order that just reduces or closes an open
         // position is still allowed, so the trader can always get out.
@@ -416,6 +389,11 @@ export async function registerApiRoutes(app, deps) {
                 ok: false,
                 error: `Trading halted by risk management (${status.haltReason || 'risk halt active'}). Closing open positions is still allowed; use Unlock to trade again.`
             });
+        }
+
+        // An exit of this contract is already selling it: a second order would open a new position.
+        if (deps.riskManagementService?.exitingQuantity?.(body.symbol) > 0) {
+            return reply.status(409).send({ ok: false, error: `${body.symbol} is being closed at this moment. Please wait until that is finished.` });
         }
 
         // Duplicate submission prevention (3-second idempotency window)
@@ -463,7 +441,6 @@ export async function registerApiRoutes(app, deps) {
 
         const marketHours = computeMarketHoursIst();
         const variety = body.variety || (marketHours.open ? 'NORMAL' : 'AMO');
-        const priceStr = body.orderType === 'LIMIT' && body.price ? String(body.price) : '0';
 
         if (isPaperMode && !(estPrice > 0)) {
             // Never invent a fill price: a paper fill must reflect a real quote.
@@ -476,73 +453,31 @@ export async function registerApiRoutes(app, deps) {
             });
         }
 
-        recentOrderFingerprints.set(fingerprint, now);
-
-        if (isPaperMode) {
-            const paperEntry = estPrice;
-            const paperStartedAt = Date.now();
-            let paperOrderId = `PAPER-${Date.now()}`;
-            if (deps.accountManager) {
-                const executed = await deps.accountManager.executeOrder({
-                    riskService: deps.riskManagementService,
-                    primaryRouter: deps.brokerRouter,
-                    bypassRisk: reducingOrder,
-                    params: {
-                        tradingsymbol: symbolRef.symbol,
-                        symboltoken: symbolRef.token,
-                        transactiontype: body.side,
-                        exchange: symbolRef.exchange,
-                        ordertype: body.orderType,
-                        producttype: body.productType,
-                        name: symbolRef.name,
-                        instrumentType: symbolRef.instrumentType,
-                        strikePrice: symbolRef.strike,
-                        expiryDate: symbolRef.expiry,
-                        optionType: symbolRef.instrumentType === 'OPTIDX' || symbolRef.instrumentType === 'OPTSTK'
-                            ? (symbolRef.symbol.endsWith('CE') ? 'CE' : symbolRef.symbol.endsWith('PE') ? 'PE' : '-')
-                            : '-',
-                        quantity: body.quantity,
-                        price: paperEntry
-                    }
-                });
-                if (executed.orderId) paperOrderId = executed.orderId;
-                if (executed.status === 'REJECTED') {
-                    return reply.status(423).send({ ok: false, error: executed.error || 'Order rejected by risk or broker' });
-                }
-            }
-            if (deps.streamClient?.upsertSubscription) {
-                void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
-            }
-            deps.onOrderExecuted?.();
-            return {
-                ok: true,
-                orderId: paperOrderId,
-                paperMode: true,
-                latencyMs: Date.now() - paperStartedAt,
-                message: body.orderType === 'LIMIT'
-                    ? `Paper LIMIT order placed at ₹${paperEntry.toFixed(2)}`
-                    : `Paper trade executed at ₹${paperEntry.toFixed(2)}`
-            };
-        }
-
         if (!isPaperMode && !env.ENABLE_TRADING) {
             return reply.status(403).send({
                 error: 'Live trading is disabled. Real orders will not be sent to Angel One.'
             });
         }
 
-        // Without a price the value limit above evaluates 0 and passes, so a
-        // live MARKET order on a symbol with no fresh tick would skip it.
-        if (!isPaperMode && env.MAX_ORDER_VALUE > 0 && !(estPrice > 0)) {
-            recentOrderFingerprints.delete(fingerprint);
+        // Without a price neither the value limit above nor the price limit below can be worked out.
+        if (!isPaperMode && !(estPrice > 0)) {
             if (deps.streamClient?.upsertSubscription) {
                 void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
             }
             return reply.status(409).send({
                 ok: false,
-                error: `No live price for ${symbolRef.symbol}, so the order value limit cannot be checked. Retry in a moment or use a LIMIT price.`
+                error: `No live price for ${symbolRef.symbol}, so the order cannot be priced. Retry in a moment or use a LIMIT price.`
             });
         }
+
+        recentOrderFingerprints.set(fingerprint, now);
+
+        // Angel One takes no MARKET orders from an app (rule since April 2026): a real one is sent
+        // as a LIMIT order that is priced through the market, so it still fills at once.
+        const asLimit = !isPaperMode && body.orderType === 'MARKET';
+        const orderType = asLimit ? 'LIMIT' : body.orderType;
+        let limitPrice = body.orderType === 'LIMIT' && body.price ? body.price : 0;
+        if (asLimit) limitPrice = marketableLimitPrice(estPrice, body.side, 0.05, deps.accountManager.getSlippageLimits());
 
         const orderParams = {
             variety,
@@ -550,37 +485,18 @@ export async function registerApiRoutes(app, deps) {
             symboltoken: symbolRef.token,
             transactiontype: body.side,
             exchange: symbolRef.exchange,
-            ordertype: body.orderType,
+            ordertype: orderType,
             producttype: body.productType,
             duration: 'DAY',
-            price: priceStr,
+            price: String(limitPrice),
             squareoff: '0',
             stoploss: '0',
             quantity: String(body.quantity)
         };
 
-        const intentId = crypto.randomUUID();
-        const idempotencyKey = `${fingerprint}:${Math.floor(Date.now() / 3000)}`;
-        let intent = null;
-        const auditDirReady = ensureAuditDir();
-        if (deps.durableOrderStore) {
-            intent = await deps.durableOrderStore.createIntent({
-                intentId,
-                accountId: 'PRIMARY',
-                idempotencyKey,
-                params: orderParams
-            });
-            if (intent.status === 'SUBMITTED' && intent.brokerOrderId) {
-                return { ok: true, orderId: intent.brokerOrderId, duplicate: true, message: 'Existing submitted order returned; no duplicate order was sent.' };
-            }
-            if (intent.status === 'UNKNOWN') {
-                return reply.status(409).send({ ok: false, ambiguous: true, error: 'This order is UNKNOWN. Reconcile the broker Order Book before retrying.' });
-            }
-            if (intent.intentId !== intentId) {
-                return reply.status(409).send({ ok: false, duplicate: true, error: 'Duplicate order intent already exists. No duplicate broker call was sent.' });
-            }
-        }
-
+        // Real orders are written to the audit log before and after they are sent.
+        const audit = (entry) => (isPaperMode ? Promise.resolve() : ensureAuditDir()
+            .then(() => appendFile(path.join(AUDIT_DIR, 'orders.log'), JSON.stringify(entry) + '\n')));
         const auditEntry = {
             at: new Date().toISOString(),
             status: 'PENDING_SUBMISSION',
@@ -588,112 +504,84 @@ export async function registerApiRoutes(app, deps) {
             estValue: totalValue,
             source: 'trader-dashboard'
         };
+        await audit(auditEntry);
 
-        // Persist pre-order audit before communicating with broker. The audit
-        // directory was created in parallel with the intent write above.
-        await auditDirReady;
-        await appendFile(path.join(AUDIT_DIR, 'orders.log'), JSON.stringify(auditEntry) + '\n');
         const orderStartedAt = Date.now();
+        const executed = await deps.accountManager.executeOrder({
+            riskService: deps.riskManagementService,
+            primaryRouter: deps.brokerRouter,
+            bypassRisk: reducingOrder,
+            entryPrice: estPrice,
+            idempotencyKey: `manual:${fingerprint}:${now}`,
+            params: orderParams
+        });
+        const latencyMs = Date.now() - orderStartedAt;
+        void audit({ ...auditEntry, status: executed.status, response: executed.response, error: executed.error, latencyMs })
+            .catch((error) => logError('Order audit write failed', { error: error?.message }));
+        cachedOrderBook.updatedAt = 0; // the next reader gets a new order book
+        deps.onOrderExecuted?.();
 
-        try {
-            logInfo('Placing live order with BrokerRouter', { symbol: symbolRef.symbol, side: body.side, quantity: body.quantity });
-
-            let response;
-            if (deps.accountManager) {
-                const executed = await deps.accountManager.executeOrder({
-                    riskService: deps.riskManagementService,
-                    primaryRouter: deps.brokerRouter,
-                    bypassRisk: reducingOrder,
-                    skipOrderStore: true,
-                    // A live MARKET order carries price 0: track it at the live price until the
-                    // broker reconciliation replaces it with the real average fill.
-                    entryPrice: estPrice,
-                    params: orderParams
-                });
-                response = executed.response || {
-                    status: executed.status === 'SUBMITTED',
-                    orderId: executed.orderId,
-                    message: executed.error
-                };
-            } else if (deps.brokerRouter) {
-                response = await deps.brokerRouter.placeOrder(orderParams);
-            } else {
-                // Never call the SDK directly: that would skip every LiveBroker safety guard.
-                throw new Error('Broker router unavailable; live order not sent.');
-            }
-
-            auditEntry.response = response;
-            auditEntry.status = (response && (response.status === true || response.status === 'success' || response.data?.orderid))
-                ? 'SUBMITTED'
-                : 'REJECTED';
-            auditEntry.latencyMs = Date.now() - orderStartedAt;
-            // The broker has answered. Record the outcome without making the
-            // trader wait for disk; each store keeps its own writes ordered.
-            if (deps.durableOrderStore && intent) {
-                const recorded = auditEntry.status === 'SUBMITTED'
-                    ? deps.durableOrderStore.markSubmitted(
-                        intent.intentId,
-                        response.data?.orderid || response.data?.uniqueorderid || null,
-                        response
-                    )
-                    : deps.durableOrderStore.markRejected(intent.intentId, response);
-                void Promise.resolve(recorded).catch((error) => logError('Order intent update failed', { error: error?.message }));
-            }
-            void appendFile(path.join(AUDIT_DIR, 'orders.log'), JSON.stringify(auditEntry) + '\n')
-                .catch((error) => logError('Order audit write failed', { error: error?.message }));
-
-            if (response && (response.status === true || response.status === 'success' || response.data?.orderid)) {
-                cachedOrderBook.updatedAt = 0; // Invalidate cache so next fetch gets fresh book immediately
-                deps.onOrderExecuted?.();
-                const orderId = response.data?.orderid || response.data?.uniqueorderid || 'ORDER_PLACED';
-                if (!deps.accountManager) {
-                    deps.riskManagementService?.registerEntry({
-                        symbol: symbolRef.symbol,
-                        side: body.side,
-                        quantity: body.quantity,
-                        entryPrice: estPrice,
-                        exchange: symbolRef.exchange,
-                        token: symbolRef.token,
-                        productType: body.productType
-                    });
-                }
-                if (deps.streamClient?.upsertSubscription) {
-                    void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
-                }
-
-                return {
-                    ok: true,
-                    orderId,
-                    data: response.data,
-                    latencyMs: auditEntry.latencyMs,
-                    message: response.message || 'Order placed successfully'
-                };
-            } else {
-                return reply.status(400).send({
-                    error: response?.message || 'Order rejected by broker'
-                });
-            }
-        } catch (error) {
-            logError('SmartAPI order placement failed or timed out', error);
-            auditEntry.status = 'AMBIGUOUS_TIMEOUT';
-            auditEntry.error = error instanceof Error ? error.message : String(error);
-            if (deps.durableOrderStore && intent) {
-                const reconciled = await deps.durableOrderStore.markUnknownAndReconcile(
-                    intent.intentId,
-                    () => deps.brokerRouter ? deps.brokerRouter.getOrderBook() : Promise.resolve({ data: [] })
-                );
-                auditEntry.status = reconciled?.status === 'SUBMITTED' ? 'RECONCILED_SUBMITTED' : 'UNKNOWN';
-                auditEntry.brokerOrderId = reconciled?.brokerOrderId || null;
-            }
-            await appendFile(path.join(AUDIT_DIR, 'orders.log'), JSON.stringify(auditEntry) + '\n');
-
+        if (executed.status === 'UNKNOWN') {
             return reply.status(504).send({
-                error: 'Order request timed out. No retry was sent. Reconcile the broker Order Book before retrying.',
+                error: 'The broker did not answer, so it is not known yet whether this order was placed. The app keeps checking the order book. Do not send it again before you have looked there.',
                 ambiguous: true,
-                status: auditEntry.status,
-                brokerOrderId: auditEntry.brokerOrderId || null
+                status: 'UNKNOWN',
+                brokerOrderId: null
             });
         }
+        if (executed.status !== 'SUBMITTED') {
+            return reply.status(executed.status === 'DUPLICATE_BLOCKED' ? 409 : 400).send({
+                ok: false,
+                error: executed.error || 'Order rejected by broker'
+            });
+        }
+        if (deps.streamClient?.upsertSubscription) {
+            void deps.streamClient.upsertSubscription(symbolRef, 3).catch(() => {});
+        }
+        const kind = `${isPaperMode ? 'Paper ' : ''}${body.orderType} order`;
+        // Angel One accepts an order first and fills or refuses it a moment later: wait for that.
+        const ended = executed.outcome || (isPaperMode || !executed.settled ? null : await waitAtMost(executed.settled, LIVE_ANSWER_WAIT_MS));
+        if (ended && !(ended.filledQty > 0)) {
+            return reply.status(400).send({ ok: false, error: `Order not filled: ${ended.text || ended.reason || 'cancelled by the broker'}`, orderId: executed.orderId });
+        }
+        const filled = ended;
+        const waitsFor = orderType === 'LIMIT' ? `₹${Number(limitPrice).toFixed(2)}` : 'the next live price';
+        return {
+            ok: true,
+            orderId: executed.orderId,
+            paperMode: isPaperMode,
+            pending: executed.pending && !ended,
+            fillPrice: filled?.avgPrice || null,
+            filledQuantity: filled?.filledQty || executed.filledShares || 0,
+            latencyMs,
+            message: filled
+                ? `${kind} filled: ${filled.filledQty} at ₹${filled.avgPrice.toFixed(2)}`
+                : `${kind} accepted, not filled yet: it waits for ${waitsFor}`
+        };
+    });
+
+    /** Cancel an order placed by hand that is still waiting. */
+    app.post('/api/trade/orders/:id/cancel', async (request, reply) => {
+        const { id } = z.object({ id: z.string().min(1) }).parse(request.params);
+        const mine = (entry) => entry.orderId === id && entry.router === deps.brokerRouter;
+        const [order] = deps.accountManager?.fillTracker.list(mine) || [];
+        if (!order) return reply.status(404).send({ ok: false, error: 'This order is not waiting any more.' });
+        if (order.isExit || order.automated) return reply.status(409).send({ ok: false, error: 'This order belongs to an algo or to an exit; it ends by itself.' });
+        // The answer may take long when a live broker does not reply.
+        const ended = await Promise.race([
+            deps.accountManager.fillTracker.finishNow(mine, 'CANCELLED_BY_USER'),
+            new Promise((resolve) => { setTimeout(resolve, CANCEL_ANSWER_MS).unref(); })
+        ]);
+        cachedOrderBook.updatedAt = 0;
+        deps.onOrderExecuted?.();
+        if (!ended) return { ok: true, status: 'WAITING', message: 'The cancel was sent. The broker has not confirmed it yet.' };
+        const { status, filledQty } = ended[0];
+        return {
+            ok: true,
+            status,
+            filledQuantity: filledQty,
+            message: filledQty > 0 ? `${filledQty} were filled before the order was cancelled.` : 'Order cancelled.'
+        };
     });
 
     let cachedOrderBook = { data: [], updatedAt: 0 };
@@ -711,14 +599,7 @@ export async function registerApiRoutes(app, deps) {
             return { ok: true, data: cachedOrderBook.data, cached: true };
         }
         try {
-            let book;
-            if (deps.brokerRouter) {
-                book = await deps.brokerRouter.getOrderBook();
-            } else {
-                await deps.sessionManager.getValidSession();
-                const sdk = deps.sessionManager.getSdk();
-                book = await brokerCall('getOrderBook', () => sdk.getOrderBook(), { retryable: true, dedupeKey: 'orderbook', cacheTtlMs: 5_000 });
-            }
+            const book = await deps.brokerRouter.getOrderBook(force ? { maxAgeMs: 5_000 } : undefined);
             if (Array.isArray(book?.data)) {
                 cachedOrderBook = { data: book.data, updatedAt: now };
             }
@@ -735,14 +616,7 @@ export async function registerApiRoutes(app, deps) {
             return { ok: true, data: trades.data || [] };
         }
         try {
-            let trades;
-            if (deps.brokerRouter) {
-                trades = await deps.brokerRouter.getTradeBook();
-            } else {
-                await deps.sessionManager.getValidSession();
-                const sdk = deps.sessionManager.getSdk();
-                trades = await brokerCall('getTradeBook', () => sdk.getTradeBook(), { retryable: true, dedupeKey: 'tradebook', cacheTtlMs: 5_000 });
-            }
+            const trades = await deps.brokerRouter.getTradeBook();
             return { ok: true, data: Array.isArray(trades?.data) ? trades.data : [] };
         } catch (err) {
             return { ok: true, data: [] };
@@ -915,7 +789,9 @@ export async function registerApiRoutes(app, deps) {
         if ((ctcEnabled || ctcTrigger > 0 || ctcLock > 0) && ctcLock >= ctcTrigger) {
             return reply.status(400).send({
                 ok: false,
-                error: `ctc_lock_points (${ctcLock}) must be strictly less than ctc_trigger_points (${ctcTrigger}).`
+                error: ctcTrigger > 0
+                    ? `Cost-to-Cost: "Move stop to" (${ctcLock}) must be less than "Activate at" (${ctcTrigger}).`
+                    : 'Cost-to-Cost: "Activate at" must be more than 0 points.'
             });
         }
         const current = deps.indicatorSettingsStore.getSettings('default', 'default')?.settings || {};
@@ -951,8 +827,19 @@ export async function registerApiRoutes(app, deps) {
         // Pause BOTH algos FIRST (persisted across restarts; blocks new entries while exits keep running), THEN close positions.
         await deps.signalManager?.pauseEntries?.('MANUAL_EXIT_ALL');
         await deps.haHoldManager?.pauseEntries?.('MANUAL_EXIT_ALL');
-        await deps.riskManagementService.exitAll('MANUAL_RISK_EXIT');
-        return deps.riskManagementService.getStatus();
+        const { closed, waiting, cancelled } = await deps.riskManagementService.exitAll('MANUAL_RISK_EXIT');
+        const parts = [
+            closed.length > 0 ? `Closed: ${closed.join(', ')}.` : '',
+            waiting.length > 0 ? `Still being closed: ${waiting.join(', ')}.` : '',
+            cancelled > 0 ? `${cancelled} waiting order(s) cancelled.` : ''
+        ].filter(Boolean);
+        return {
+            ...deps.riskManagementService.getStatus(),
+            closed,
+            waiting,
+            cancelled,
+            message: parts.join(' ') || 'Nothing was open.'
+        };
     });
 
     app.get('/api/accounts', async () => ({
@@ -1060,6 +947,7 @@ export async function registerApiRoutes(app, deps) {
         try {
             const result = await account.brokerRouter.setMode(body.mode, { confirmLive: Boolean(body.confirmLive) });
             await deps.accountManager.persist();
+            deps.onModeChanged?.(account.id, account.brokerRouter);
             return { ok: true, mode: result.mode, account: deps.accountManager.publicAccount(account) };
         } catch (error) {
             return reply.status(409).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
@@ -1076,7 +964,7 @@ export async function registerApiRoutes(app, deps) {
         try {
             return await deps.signalManager.setMasterEnabled(body.enabled);
         } catch (error) {
-            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
 
@@ -1123,7 +1011,7 @@ export async function registerApiRoutes(app, deps) {
             const saved = await deps.signalManager.saveRule(body);
             return { ok: true, rule: saved };
         } catch (error) {
-            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
 
@@ -1152,11 +1040,6 @@ export async function registerApiRoutes(app, deps) {
             if (!ceRes?.ok && !peRes?.ok) {
                 return reply.status(400).send({ ok: false, error: ceRes?.error || peRes?.error || 'Could not resolve Call/Put strikes' });
             }
-            const pinList = [ceRes?.contract, peRes?.contract].filter((c) => c?.symbol && c?.token);
-            if (pinList.length > 0 && deps.tickRecorder?.pinContracts) {
-                deps.tickRecorder.pinContracts(pinList);
-                deps.syncSubscriptions?.();
-            }
             return {
                 ok: true,
                 contract: ceRes?.contract || peRes?.contract || null,
@@ -1173,10 +1056,6 @@ export async function registerApiRoutes(app, deps) {
                 ...body
             }
         });
-        if (resolved?.ok && resolved.contract?.symbol && resolved.contract?.token && deps.tickRecorder?.pinContract) {
-            deps.tickRecorder.pinContract(resolved.contract);
-            deps.syncSubscriptions?.();
-        }
         if (!resolved?.ok) {
             return reply.status(400).send({ ok: false, error: resolved?.error || 'Could not resolve strike' });
         }
@@ -1215,7 +1094,7 @@ export async function registerApiRoutes(app, deps) {
         try {
             return await deps.haHoldManager.setMasterEnabled(body.enabled);
         } catch (error) {
-            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
 
@@ -1233,7 +1112,7 @@ export async function registerApiRoutes(app, deps) {
         try {
             return await deps.haHoldManager.saveSettings(body);
         } catch (error) {
-            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
 
@@ -1281,10 +1160,9 @@ export async function registerApiRoutes(app, deps) {
         if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
         try {
             const saved = await deps.haHoldManager.saveRule(body);
-            const warnings = Array.isArray(saved?._warnings) ? saved._warnings : [];
-            return { ok: true, rule: saved, warnings };
+            return { ok: true, rule: saved, warnings: getHaHoldWarnings(saved) };
         } catch (error) {
-            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
 
@@ -1296,12 +1174,12 @@ export async function registerApiRoutes(app, deps) {
         if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
         try {
             const res = await deps.haHoldManager.manualStartEntry(body.ruleId, { optionType: body.optionType || null });
-            if (res?.status !== 'SUBMITTED') {
+            if (res.status === 'REJECTED') {
                 return reply.status(409).send({ ok: false, ...res });
             }
             return { ok: true, ...res };
         } catch (error) {
-            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
 
@@ -1312,9 +1190,12 @@ export async function registerApiRoutes(app, deps) {
         if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
         try {
             const res = await deps.haHoldManager.manualExitLeg(body.legKey);
-            return { ok: res?.status === 'SUBMITTED', ...res };
+            if (res.status === 'REJECTED') {
+                return reply.status(409).send({ ok: false, ...res });
+            }
+            return { ok: true, ...res };
         } catch (error) {
-            return reply.status(400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
     });
 
@@ -1374,7 +1255,6 @@ export async function registerApiRoutes(app, deps) {
     // -------------------------------------------------------------------------
     // Chart Recorder & Replay Lab endpoints
     // -------------------------------------------------------------------------
-    const RECORDINGS_DIR = path.join(process.cwd(), '.data', 'recordings');
     const TICKS_DIR = deps.tickRecorder?.dir || path.join(process.cwd(), '.data', 'ticks');
 
     const safeFileName = (name) => {
@@ -1385,20 +1265,21 @@ export async function registerApiRoutes(app, deps) {
         return clean;
     };
 
-    const listDirFiles = async (dir, type, ext) => {
+    const listTickFiles = async () => {
         try {
-            const names = await readdir(dir);
+            const names = await readdir(TICKS_DIR);
             const items = [];
             for (const name of names) {
-                if (!name.endsWith(ext)) continue;
+                if (!name.endsWith('.jsonl')) continue;
                 try {
-                    const info = await stat(path.join(dir, name));
-                    const meta = parseRecordingMeta(name, type);
+                    const info = await stat(path.join(TICKS_DIR, name));
+                    const { contract, date, time } = parseRecordingMeta(name);
+                    const listed = (await readRecordingContracts(path.join(TICKS_DIR, name))).map((c) => c.symbol);
                     items.push({
-                        type,
                         name,
-                        contract: meta.contract,
-                        date: meta.date,
+                        contracts: listed.length > 0 ? listed : [contract],
+                        date,
+                        time, // of the Start button
                         sizeBytes: info.size,
                         updatedAt: info.mtimeMs
                     });
@@ -1414,30 +1295,33 @@ export async function registerApiRoutes(app, deps) {
 
     // One replay test at a time (each runs up to two worker threads).
     let backtestRunning = false;
-    const recorderState = () => deps.tickRecorder?.getState?.() || {
-        recording: Boolean(deps.tickRecorder?.enabled),
-        buffered: Number(deps.tickRecorder?.buffered || 0),
-        errors: Number(deps.tickRecorder?.errors || 0)
+    // The contracts the Start button would record now.
+    const contractsToRecord = async () => {
+        try {
+            const { contracts, problem } = await deps.algo2Contracts();
+            const symbols = [...new Set(contracts.map((c) => c.symbol))];
+            return { contracts: symbols.map((symbol) => ({ symbol, opt: extractOptionMeta({}, symbol).opt })), problem };
+        } catch (error) {
+            return { contracts: [], problem: error?.message || 'The contracts of Algo 2 could not be read.' };
+        }
     };
 
     app.get('/api/recorder/status', async (request) => {
-        const [tickFiles, snapFiles] = await Promise.all([
-            listDirFiles(TICKS_DIR, 'ticks', '.jsonl'),
-            listDirFiles(RECORDINGS_DIR, 'recordings', '.json')
-        ]);
-        const allFiles = [...snapFiles, ...tickFiles].sort((a, b) => b.updatedAt - a.updatedAt);
+        const allFiles = (await listTickFiles()).sort((a, b) => b.updatedAt - a.updatedAt);
         const dateFilter = String(request.query?.date || '').trim();
         const contractFilter = String(request.query?.contract || '').trim().toUpperCase();
         const files = allFiles.filter((f) => {
             if (dateFilter && f.date !== dateFilter) return false;
-            if (contractFilter && !String(f.contract || f.name || '').toUpperCase().includes(contractFilter)) return false;
+            if (contractFilter && !f.contracts.some((c) => c.toUpperCase().includes(contractFilter))) return false;
             return true;
         });
         const availableDates = Array.from(new Set(allFiles.map((f) => f.date).filter(Boolean))).sort().reverse();
-        const availableContracts = Array.from(new Set(allFiles.map((f) => f.contract).filter(Boolean))).sort();
+        const availableContracts = Array.from(new Set(allFiles.flatMap((f) => f.contracts))).sort();
         return {
             ok: true,
-            ...recorderState(),
+            ...deps.tickRecorder.getState(),
+            toRecord: await contractsToRecord(),
+            keepAwake: deps.keepAwake?.getState?.() || null,
             backtestRunning,
             availableDates,
             availableContracts,
@@ -1445,53 +1329,23 @@ export async function registerApiRoutes(app, deps) {
         };
     });
 
-    app.post('/api/recorder/toggle', async (request, reply) => {
-        const body = z.object({
-            enabled: z.boolean(),
-            // Symbols to add/keep subscribed while recording (merged into existing pins unless replacePinned=true).
-            symbols: z.array(z.string().min(1)).max(60).optional(),
-            replacePinned: z.boolean().optional()
-        }).parse(request.body || {});
-        if (!deps.tickRecorder) return reply.status(503).send({ ok: false, error: 'Tick recorder unavailable' });
-        let pinned;
-        const unknownSymbols = [];
-        if (Array.isArray(body.symbols) && (body.symbols.length > 0 || body.replacePinned === true)) {
-            pinned = [];
-            for (const raw of body.symbols) {
-                const ref = deps.instrumentService?.getBySymbol?.(raw.trim().toUpperCase()) || deps.instrumentService?.getBySymbol?.(raw.trim());
-                if (ref?.token) {
-                    pinned.push({
-                        symbol: ref.symbol,
-                        token: String(ref.token),
-                        exchange: ref.exchange,
-                        exchangeType: ref.exchangeType,
-                        strike: ref.strike ?? null,
-                        expiry: ref.expiry || null
-                    });
-                } else {
-                    unknownSymbols.push(raw);
-                }
-            }
+    app.post('/api/recorder/start', async (request, reply) => {
+        try {
+            return { ok: true, ...(await deps.tickRecorder.start()) };
+        } catch (error) {
+            return reply.status(error?.statusCode || 500).send({ ok: false, error: error?.message || 'The recording could not be started.' });
         }
-        if (deps.tickRecorder.setEnabled) {
-            await deps.tickRecorder.setEnabled(body.enabled, pinned, { replacePinned: body.replacePinned === true });
-        } else {
-            deps.tickRecorder.enabled = body.enabled;
-            if (!body.enabled) await deps.tickRecorder.flush();
-        }
-        deps.syncSubscriptions?.();
-        const state = recorderState();
-        logInfo('Live tick recorder toggled', { enabled: state.recording, pinned: (state.pinned || []).map((p) => p.symbol) });
-        // Unknown symbols are not kept subscribed; everything already streaming is still recorded.
-        return { ok: true, ...state, unknownSymbols };
     });
+
+    app.post('/api/recorder/stop', async () => ({ ok: true, ...(await deps.tickRecorder.stop()) }));
 
     // Replay a recording through the real Algo 1 / Algo 2 engines (paper, simulated clock,
     // each algo alone in a worker thread). Works any time, also after market hours.
     app.post('/api/recorder/backtest', async (request, reply) => {
         const body = z.object({
-            type: z.enum(['ticks', 'recordings']),
             name: z.string().min(1),
+            // The contracts on the screen (CE and PE); omitted: all of the recording.
+            symbols: z.array(z.string().min(1)).min(1).max(4).optional(),
             // Saved rule id, 'default' for the default rule, null / omitted to skip that algo.
             algo1RuleId: z.string().min(1).nullable().optional(),
             haHoldRuleId: z.string().min(1).nullable().optional()
@@ -1524,29 +1378,27 @@ export async function registerApiRoutes(app, deps) {
                 haHold: { initialStopEnabled: false, stopBufferPts: null, targetPts: 10 }
             });
             const instrumentFor = (symbol) => deps.instrumentService?.getBySymbol?.(symbol) || null;
-            const filePath = path.join(body.type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR, name);
             let recording;
             try {
-                recording = await loadRecordingForReplay({ type: body.type, filePath, instrumentFor });
+                recording = await loadRecordingForReplay({ filePath: path.join(TICKS_DIR, name), instrumentFor, symbols: body.symbols });
             } catch (error) {
                 return reply.status(404).send({ ok: false, error: error instanceof Error ? error.message : 'Recording not found' });
             }
-            const instrument = instrumentFor(recording.symbol);
             // Past 1-minute candles before the recording (from the disk cache only, no broker
             // call) so indicators and Heikin-Ashi start from the same bars the chart had.
-            let seedBars = [];
-            if (recording.source === 'ticks' && recording.token && deps.historicalCandleService?.getCandles) {
+            for (const leg of recording.legs) {
+                if (!leg.token || !deps.historicalCandleService?.getCandles) continue;
                 try {
                     const res = await deps.historicalCandleService.getCandles({
-                        exchange: recording.exchange,
-                        symboltoken: recording.token,
+                        exchange: leg.exchange,
+                        symboltoken: leg.token,
                         interval: 'ONE_MINUTE',
-                        symbol: recording.symbol,
+                        symbol: leg.symbol,
                         allowBroker: false
                     });
-                    seedBars = Array.isArray(res) ? res : (res?.candles || []);
+                    leg.seedBars = Array.isArray(res) ? res : (res?.candles || []);
                 } catch {
-                    seedBars = [];
+                    // tested without earlier candles
                 }
             }
             const settings = deps.indicatorSettingsStore?.getSettings?.('default', 'default')?.settings || {};
@@ -1563,8 +1415,6 @@ export async function registerApiRoutes(app, deps) {
                 haHoldRule,
                 settings,
                 haHoldSettings: deps.haHoldRuleStore?.getSettings?.() || null,
-                instrument,
-                seedBars,
                 capital
             });
             const describe = (rule, label) => (rule ? {
@@ -1572,13 +1422,14 @@ export async function registerApiRoutes(app, deps) {
                 label,
                 lots: rule.lots,
                 chartType: rule.chartType,
+                signalSource: rule.signalSource || null,
                 entryMode: rule.entryTrigger?.mode || null,
                 exitMode: rule.exitTrigger?.mode || null,
                 schedule: rule.schedule,
                 haHold: rule.haHold || null
             } : null);
             logInfo('Replay test finished', {
-                file: name, symbol: result.symbol, ticks: result.ticks,
+                file: name, contracts: result.legs.map((leg) => leg.symbol), ticks: result.ticks,
                 algo1Trades: result.algo1?.trades?.length ?? null, haHoldTrades: result.haHold?.trades?.length ?? null
             });
             return {
@@ -1598,113 +1449,37 @@ export async function registerApiRoutes(app, deps) {
         }
     });
 
-    app.post('/api/recorder/snapshot', async (request, reply) => {
-        const body = z.object({
-            symbol: z.string().min(1),
-            interval: z.string().default('ONE_MINUTE'),
-            candles: z.array(z.object({
-                time: z.number(),
-                open: z.number(),
-                high: z.number(),
-                low: z.number(),
-                close: z.number(),
-                volume: z.number().optional()
-            })).min(1)
-        }).parse(request.body || {});
-
-        await mkdir(RECORDINGS_DIR, { recursive: true });
-        const symSafe = body.symbol.toUpperCase().replace(/[^A-Za-z0-9._-]/g, '_');
-        const istStamp = new Date(Date.now() + 19_800_000).toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const name = `${symSafe}-${istStamp}.json`;
-        const filePath = path.join(RECORDINGS_DIR, name);
-        const payload = {
-            version: 1,
-            symbol: body.symbol.toUpperCase(),
-            interval: body.interval,
-            savedAt: Date.now(),
-            candles: body.candles
-        };
-        await writeFile(filePath, JSON.stringify(payload), 'utf8');
-        logInfo('Chart snapshot recorded', { symbol: payload.symbol, candles: payload.candles.length, file: name });
-        return reply.send({ ok: true, file: { type: 'recordings', name, symbol: payload.symbol, count: payload.candles.length } });
-    });
-
-    app.get('/api/recorder/file/:type/:name', async (request, reply) => {
-        const type = request.params?.type;
+    app.get('/api/recorder/file/ticks/:name', async (request, reply) => {
         const name = safeFileName(request.params?.name);
-        if (!name || (type !== 'ticks' && type !== 'recordings')) {
+        if (!name) {
             return reply.status(400).send({ ok: false, error: 'Invalid recording path' });
         }
-        const dir = type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR;
-        const filePath = path.join(dir, name);
+        const filePath = path.join(TICKS_DIR, name);
         try {
-            if (type === 'recordings') {
-                const raw = await readFile(filePath, 'utf8');
-                const parsed = JSON.parse(raw);
-                return {
-                    ok: true,
-                    type,
-                    name,
-                    symbol: parsed.symbol || name.replace(/\.json$/, ''),
-                    interval: parsed.interval || 'ONE_MINUTE',
-                    savedAt: parsed.savedAt || null,
-                    candles: Array.isArray(parsed.candles) ? parsed.candles : []
-                };
-            }
-            const bundle = await readRecordingBundle(filePath);
-            const ticks = bundle.ticks;
-            const buckets = new Map();
-            let symbol = '';
-            for (const t of ticks) {
-                if (!symbol && t.sym) symbol = t.sym;
-                const ms = toEpochMs(t.et) || Number(t.rt) || 0;
-                if (!(ms > 0)) continue;
-                const bucketSec = Math.floor(ms / 60_000) * 60;
-                const price = Number(t.ltp);
-                if (!(price > 0)) continue;
-                const existing = buckets.get(bucketSec);
-                if (!existing) {
-                    buckets.set(bucketSec, {
-                        time: bucketSec,
-                        open: price,
-                        high: price,
-                        low: price,
-                        close: price,
-                        volume: Number(t.q || 0)
-                    });
-                } else {
-                    if (price > existing.high) existing.high = price;
-                    if (price < existing.low) existing.low = price;
-                    existing.close = price;
-                    existing.volume += Number(t.q || 0);
-                }
-            }
-            const candles = Array.from(buckets.values()).sort((a, b) => a.time - b.time);
-            return {
-                ok: true,
-                type,
-                name,
-                symbol: symbol || name.replace(/\.jsonl$/, ''),
-                interval: 'ONE_MINUTE',
-                ticksCount: ticks.length,
-                gaps: bundle.gaps,
-                recordedTrades: bundle.trades,
-                candles
-            };
+            const { ticks, gaps } = await readRecordingBundle(filePath);
+            const legs = recordingLegs(ticks).map(({ symbol, ticks: own }) => ({
+                symbol,
+                ...extractOptionMeta(own[0], symbol),
+                ticksCount: own.length,
+                candles: minuteCandles(own),
+                gaps: gaps.filter((gap) => gap.sym === symbol)
+            }));
+            return { ok: true, name, interval: 'ONE_MINUTE', ticksCount: ticks.length, legs };
         } catch (err) {
             return reply.status(404).send({ ok: false, error: err instanceof Error ? err.message : 'Recording not found' });
         }
     });
 
-    app.delete('/api/recorder/file/:type/:name', async (request, reply) => {
-        const type = request.params?.type;
+    app.delete('/api/recorder/file/ticks/:name', async (request, reply) => {
         const name = safeFileName(request.params?.name);
-        if (!name || (type !== 'ticks' && type !== 'recordings')) {
+        if (!name) {
             return reply.status(400).send({ ok: false, error: 'Invalid recording path' });
         }
-        const dir = type === 'ticks' ? TICKS_DIR : RECORDINGS_DIR;
+        if (deps.tickRecorder.getState().file === name) {
+            return reply.status(409).send({ ok: false, error: 'This recording is still running. Stop it first.' });
+        }
         try {
-            await unlink(path.join(dir, name));
+            await unlink(path.join(TICKS_DIR, name));
             return { ok: true };
         } catch {
             return reply.status(404).send({ ok: false, error: 'Recording not found' });

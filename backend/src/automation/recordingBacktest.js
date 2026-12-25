@@ -1,26 +1,22 @@
 // Replay Lab: run the real Algo 1 / Algo 2 (HA Hold) engines over a recording.
 //
-// A recording is either live ticks (.data/ticks/<SYMBOL>-<date>.jsonl, from the tick
-// recorder) or a chart snapshot (.data/recordings/*.json, 1-minute candles only). Snapshot
-// candles are turned into ticks (open -> low/high -> high/low -> close per minute), so those
-// results are approximate; tick recordings replay exactly what arrived.
+// A recording holds the live ticks of the CE and the PE of Algo 2 (.data/ticks, from the tick recorder;
+// older files hold one contract). They are replayed exactly as they arrived, both contracts together.
 //
 // Each algo runs alone in its own worker thread (replayWorker.js) on a simulated clock, in
-// paper mode, with the rule moved onto the recorded symbol. A worker has its own Date, so the
+// paper mode, with the rule moved onto the recorded contracts. A worker has its own Date, so the
 // simulated time never reaches the live engine running in the server's thread.
 import { Worker } from 'node:worker_threads';
-import { readFile } from 'node:fs/promises';
-import { readTickFile } from '../stream/tickRecorder.js';
+import { extractOptionMeta, readTickFile } from '../stream/tickRecorder.js';
 import { toEpochMs } from '../stream/candleAggregator.js';
 import { calculateOrderCharges, calculateRoundTripPnl } from '../../../shared/charges.js';
 
 const IST_OFFSET_MS = 19_800_000;
 const SEED_BARS = 400;
 const WORKER_TIMEOUT_MS = 5 * 60_000;
-const MAX_EVENTS = 400;
+const MAX_EVENTS = 800;
 
 export const istDayOfMs = (ms) => new Date(Number(ms) + IST_OFFSET_MS).toISOString().slice(0, 10);
-const istDayOfSec = (sec) => istDayOfMs(Number(sec) * 1000);
 const round2 = (n) => Math.round(Number(n) * 100) / 100;
 
 /** Arrival time of a recorded tick (ms): receive time, else the exchange time. */
@@ -49,57 +45,88 @@ export function candlesToTicks(candles, inst) {
     return ticks;
 }
 
-/**
- * The ticks to replay from one recording file. Tick files hold one symbol and one day; a
- * snapshot is replayed on its latest day, its earlier candles becoming past history.
- * Returns { symbol, token, exchange, exchangeType, source, day, ticks, seedBars }.
- */
-export async function loadRecordingForReplay({ type, filePath, instrumentFor = () => null }) {
-    if (type === 'ticks') {
-        const all = (await readTickFile(filePath)).filter((t) => tickMs(t) > 0);
-        if (all.length === 0) throw new Error('This recording has no ticks.');
-        // One symbol per file; keep the one most ticks belong to.
-        const counts = new Map();
-        for (const t of all) counts.set(t.sym, (counts.get(t.sym) || 0) + 1);
-        const symbol = Array.from(counts.entries()).sort((a, b) => b[1] - a[1])[0][0];
-        const ticks = all.filter((t) => t.sym === symbol).sort((a, b) => tickMs(a) - tickMs(b));
-        const first = ticks[0];
-        const ref = instrumentFor(symbol) || {};
-        return {
-            symbol,
-            token: String(first.tok || ref.token || ''),
-            exchange: first.ex || ref.exchange || 'NSE',
-            exchangeType: first.xt ?? ref.exchangeType ?? 1,
-            source: 'ticks',
-            day: istDayOfMs(tickMs(first)),
-            ticks,
-            seedBars: []
-        };
+/** The ticks of each contract in a recording, in order of arrival: [{ symbol, ticks }], the contract with most ticks first. */
+export function recordingLegs(ticks) {
+    const legs = new Map();
+    for (const tick of ticks) {
+        if (!(tickMs(tick) > 0)) continue;
+        if (!legs.has(tick.sym)) legs.set(tick.sym, []);
+        legs.get(tick.sym).push(tick);
     }
-    const parsed = JSON.parse(await readFile(filePath, 'utf8'));
-    const symbol = String(parsed?.symbol || '').toUpperCase();
-    const candles = (Array.isArray(parsed?.candles) ? parsed.candles : [])
-        .filter((c) => Number.isFinite(Number(c?.time)) && Number(c?.open) > 0 && Number(c?.close) > 0)
-        .sort((a, b) => a.time - b.time);
-    if (!symbol || candles.length === 0) throw new Error('This snapshot has no candles.');
-    const ref = instrumentFor(symbol) || {};
-    const inst = { symbol: ref.symbol || symbol, token: String(ref.token || ''), exchange: ref.exchange || 'NSE', exchangeType: ref.exchangeType ?? 1 };
-    const day = istDayOfSec(candles[candles.length - 1].time);
-    const dayBars = candles.filter((c) => istDayOfSec(c.time) === day);
-    return {
-        ...inst,
-        source: 'candles',
-        day,
-        ticks: candlesToTicks(dayBars, inst),
-        seedBars: candles.filter((c) => istDayOfSec(c.time) !== day).slice(-SEED_BARS)
-    };
+    return Array.from(legs, ([symbol, own]) => ({ symbol, ticks: own.sort((a, b) => tickMs(a) - tickMs(b)) }))
+        .sort((a, b) => b.ticks.length - a.ticks.length);
 }
 
-/** A saved rule moved onto the recorded symbol: a single-leg rule on that contract's own candles. */
-export function ruleForRecording(rule, inst) {
-    const { resolvedContracts, ...rest } = rule || {};
+/** The 1-minute candles of the ticks of one contract, as the live chart had them. */
+export function minuteCandles(ticks) {
+    const bars = new Map();
+    // Volume of a candle = growth of the day volume, as in the live candles. Ticks are not every trade.
+    let dayVolume = null;
+    let day = '';
+    for (const t of ticks) {
+        const ms = toEpochMs(t.et) || tickMs(t);
+        const time = Math.floor(ms / 60_000) * 60;
+        const price = Number(t.ltp);
+        let volume = Number(t.q || 0);
+        if (t.v != null) {
+            const tickDay = istDayOfMs(ms);
+            volume = day === tickDay && dayVolume != null ? Math.max(0, Number(t.v) - dayVolume) : 0;
+            dayVolume = day === tickDay ? Math.max(dayVolume ?? 0, Number(t.v)) : Number(t.v);
+            day = tickDay;
+        }
+        const bar = bars.get(time);
+        if (!bar) {
+            bars.set(time, { time, open: price, high: price, low: price, close: price, volume });
+            continue;
+        }
+        bar.high = Math.max(bar.high, price);
+        bar.low = Math.min(bar.low, price);
+        bar.close = price;
+        bar.volume += volume;
+    }
+    return Array.from(bars.values()).sort((a, b) => a.time - b.time);
+}
+
+/**
+ * The part of a recording to replay: the chosen contracts, or all of them.
+ * Returns { day, ticks, legs: [{ symbol, opt, strike, token, exchange, exchangeType, instrument, ticks }] }.
+ */
+export async function loadRecordingForReplay({ filePath, instrumentFor = () => null, symbols = null }) {
+    const legs = recordingLegs(await readTickFile(filePath))
+        .filter((leg) => !symbols || symbols.includes(leg.symbol))
+        .map(({ symbol, ticks }) => {
+            const [first] = ticks;
+            const instrument = instrumentFor(symbol);
+            return {
+                symbol,
+                ...extractOptionMeta(first, symbol),
+                token: String(first.tok || instrument?.token || ''),
+                exchange: first.ex || instrument?.exchange || 'NSE',
+                exchangeType: first.xt ?? instrument?.exchangeType ?? 1,
+                instrument,
+                ticks
+            };
+        });
+    if (legs.length === 0) throw new Error('This recording has no ticks.');
+    const ticks = legs.flatMap((leg) => leg.ticks).sort((a, b) => tickMs(a) - tickMs(b));
+    return { day: istDayOfMs(tickMs(ticks[0])), ticks, legs };
+}
+
+/**
+ * A saved rule moved onto the recorded contracts: one rule for each, on that contract's own candles. A CE rule gets only
+ * the CE, a PE rule only the PE. When the recording lacks that side, the rule is tested on what there is.
+ */
+export function rulesForRecording(rule, instruments) {
+    const side = rule.strikeSelection?.enabled ? rule.strikeSelection.optionType : 'BOTH';
+    const wanted = instruments.filter((inst) => side === 'BOTH' || inst.opt === side);
+    return (wanted.length > 0 ? wanted : instruments).map((inst) => ruleForContract(rule, inst));
+}
+
+function ruleForContract(rule, inst) {
+    const { resolvedContracts, ...rest } = rule;
     return {
         ...rest,
+        id: `${rule.id}-${inst.symbol}`,
         enabled: true,
         accountId: null,
         tradingsymbol: inst.symbol,
@@ -112,9 +139,9 @@ export function ruleForRecording(rule, inst) {
 
 /**
  * Pair a strategy's trade log into trades: each BUY with the next SELL of the same leg.
- * A BUY with no SELL is still open at the end of the recording (valued at `lastPrice`).
+ * A BUY with no SELL is still open at the end of the recording (valued at its price in `lastPrices`).
  */
-export function pairTrades(tradeLog, lastPrice = 0) {
+export function pairTrades(tradeLog, lastPrices = {}) {
     const trades = [];
     const open = new Map();
     for (const row of Array.isArray(tradeLog) ? tradeLog : []) {
@@ -167,7 +194,7 @@ export function pairTrades(tradeLog, lastPrice = 0) {
         }
     }
     for (const trade of open.values()) {
-        trade.lastPrice = Number(lastPrice) || trade.entryPrice;
+        trade.lastPrice = Number(lastPrices[trade.symbol]) || trade.entryPrice;
         const gross = round2((trade.lastPrice - trade.entryPrice) * trade.quantity);
         const buyChg = calculateOrderCharges({ side: 'BUY', price: trade.entryPrice, quantity: trade.quantity }).total;
         trade.pnl = gross;
@@ -179,14 +206,14 @@ export function pairTrades(tradeLog, lastPrice = 0) {
 }
 
 /** The parts of a replay run the Replay Lab shows, for one algo. */
-export function summarizeReplay(result, { algo, symbol }) {
-    const lastPrice = Number(result?.lastPrices?.[symbol] || 0);
+export function summarizeReplay(result, { algo }) {
+    const lastPrices = result?.lastPrices || {};
     if (algo === 'haHold') {
         return {
             algo,
-            trades: pairTrades(result.haHoldTradeLog, lastPrice),
-            events: (result.haHoldDecisions || []).slice(-MAX_EVENTS).map((d) => ({
-                at: d.ts, action: d.decision, reason: d.reason, price: d.ltp,
+            trades: pairTrades(result.haHoldTradeLog, lastPrices),
+            events: (result.haHoldDecisions || []).filter((d) => d.action !== 'SKIP' || d.reason !== 'HISTORY_NOT_LOADED').slice(-MAX_EVENTS).map((d) => ({
+                at: d.at, symbol: d.symbol ?? null, action: d.action, reason: d.reason, price: d.price ?? d.candle?.close ?? null,
                 initialPoint: d.initialPoint ?? null, stopPrice: d.stopPrice ?? null, targetPrice: d.targetPrice ?? null
             })),
             riskEvents: (result.riskEvents || []).slice(0, 100),
@@ -196,9 +223,9 @@ export function summarizeReplay(result, { algo, symbol }) {
     const decisions = (result?.decisions || []).filter((d) => d.action !== 'SKIP' || d.reason !== 'HISTORY_NOT_LOADED');
     return {
         algo,
-        trades: pairTrades(result.algo1TradeLog, lastPrice),
+        trades: pairTrades(result.algo1TradeLog, lastPrices),
         events: decisions.slice(-MAX_EVENTS).map((d) => ({
-            at: d.at, action: d.action, reason: d.reason, price: d.price ?? d.candle?.close ?? null,
+            at: d.at, symbol: d.symbol ?? null, action: d.action, reason: d.reason, price: d.price ?? d.candle?.close ?? null,
             result: d.result ?? null, candleTime: d.candle?.time ?? null
         })),
         riskEvents: (result.riskEvents || []).slice(0, 100),
@@ -234,6 +261,7 @@ export function runReplayInWorker(job, { timeoutMs = WORKER_TIMEOUT_MS } = {}) {
 
 /**
  * Replay one recording through each chosen algo (each alone, in parallel).
+ * `recording`: from loadRecordingForReplay; a leg can have `seedBars`, 1-minute candles from before the recording.
  * `algo1Rule` / `haHoldRule`: a saved rule (or a default one), or null to skip that algo.
  */
 export async function runRecordingBacktest({
@@ -242,55 +270,44 @@ export async function runRecordingBacktest({
     haHoldRule = null,
     settings = {},
     haHoldSettings = null,
-    instrument = null,
-    seedBars = [],
     capital = null,
     timeoutMs = WORKER_TIMEOUT_MS,
     run = runReplayInWorker
 }) {
-    const inst = {
-        symbol: recording.symbol,
-        token: recording.token,
-        exchange: recording.exchange,
-        exchangeType: recording.exchangeType,
-        lotSize: Math.max(1, Number(instrument?.lotSize) || 1),
-        name: instrument?.name || recording.symbol,
-        instrumentType: instrument?.instrumentType || '',
-        expiry: instrument?.expiry || '',
-        strike: instrument?.strike ?? null
+    const seedHistory = {};
+    const instruments = recording.legs.map(({ symbol, opt, token, exchange, exchangeType, instrument, ticks, seedBars = [] }) => {
+        const firstBucket = Math.floor(tickMs(ticks[0]) / 60_000) * 60;
+        const seed = dedupeBars(seedBars.filter((bar) => Number(bar?.time) < firstBucket)).slice(-SEED_BARS);
+        if (seed.length > 0) seedHistory[symbol] = seed;
+        return {
+            symbol,
+            opt,
+            token,
+            exchange,
+            exchangeType,
+            lotSize: Math.max(1, Number(instrument?.lotSize) || 1),
+            name: instrument?.name || symbol,
+            instrumentType: instrument?.instrumentType || '',
+            expiry: instrument?.expiry || '',
+            strike: instrument?.strike ?? null
+        };
+    });
+    const usableCapital = Number(capital) > 0 ? Number(capital) : null;
+    const test = async (algo, rule, extra = {}) => {
+        if (!rule) return null;
+        const moved = rulesForRecording(rule, instruments);
+        const job = { ticks: recording.ticks, settings, instruments, seedHistory, capital: usableCapital, algo, rules: [], haHoldRules: [], ...extra };
+        job[algo === 'haHold' ? 'haHoldRules' : 'rules'] = moved;
+        return { ...(await run(job, { timeoutMs })), symbols: moved.map((r) => r.tradingsymbol) };
     };
-    const firstMs = tickMs(recording.ticks[0]);
-    const firstBucket = Math.floor(firstMs / 60_000) * 60;
-    const seed = [...(recording.seedBars || []), ...(seedBars || [])]
-        .filter((b) => Number(b?.time) < firstBucket)
-        .sort((a, b) => a.time - b.time);
-    const seedHistory = seed.length ? { [inst.symbol]: dedupeBars(seed).slice(-SEED_BARS) } : null;
-    const base = {
-        ticks: recording.ticks,
-        settings,
-        instruments: [inst],
-        seedHistory,
-        capital: Number(capital) > 0 ? Number(capital) : null,
-        symbol: inst.symbol
-    };
-    const jobs = [];
-    if (algo1Rule) {
-        jobs.push(run({ ...base, algo: 'algo1', rules: [ruleForRecording(algo1Rule, inst)], haHoldRules: [] }, { timeoutMs }));
-    } else jobs.push(Promise.resolve(null));
-    if (haHoldRule) {
-        jobs.push(run({ ...base, algo: 'haHold', rules: [], haHoldRules: [ruleForRecording(haHoldRule, inst)], haHoldSettings }, { timeoutMs }));
-    } else jobs.push(Promise.resolve(null));
-    const [algo1, haHold] = await Promise.all(jobs);
+    const [algo1, haHold] = await Promise.all([test('algo1', algo1Rule), test('haHold', haHoldRule, { haHoldSettings })]);
     return {
-        symbol: inst.symbol,
         day: recording.day,
-        source: recording.source,
         ticks: recording.ticks.length,
-        from: firstMs,
+        from: tickMs(recording.ticks[0]),
         until: tickMs(recording.ticks[recording.ticks.length - 1]),
-        lotSize: inst.lotSize,
-        seededBars: seedHistory ? seedHistory[inst.symbol].length : 0,
-        capital: Number(capital) > 0 ? Number(capital) : null,
+        legs: instruments.map(({ symbol, opt, lotSize }) => ({ symbol, opt, lotSize, seededBars: seedHistory[symbol]?.length || 0 })),
+        capital: usableCapital,
         algo1,
         haHold
     };

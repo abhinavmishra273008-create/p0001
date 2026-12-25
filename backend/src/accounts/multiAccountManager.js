@@ -5,15 +5,54 @@ import { SessionManager } from '../auth/sessionManager.js';
 import { PaperBroker } from '../broker/paperBroker.js';
 import { LiveBroker } from '../broker/liveBroker.js';
 import { BrokerRouter, BROKER_MODES } from '../broker/brokerAdapter.js';
-import { brokerCall } from '../broker/angelRateGate.js';
 import { env } from '../config.js';
+import { logError, logWarn } from '../logger.js';
+import { isMarketOpen } from '../services/historicalCandleService.js';
+import { marketableLimitPrice } from '../services/limitPrice.js';
+import { OrderFillTracker } from '../services/orderFillTracker.js';
+import { positionKey } from '../services/riskManagementService.js';
+
+// An automated buy is priced through the market, so it fills at once or hardly ever: after this
+// time it is cancelled.
+const ENTRY_WAIT_MS = 5_000;
+// An exit order that is not filled by then is cancelled, and the rest is sent again at the current
+// price. Each new try may be filled further from the market: 2 %, 4 %, 8 %, then 10 %.
+const EXIT_WAIT_MS = 2_000;
+const EXIT_MAX_ALLOWANCE_PCT = 10;
+// Pause before the next try when the broker refused an exit.
+const EXIT_REFUSED_PAUSES_MS = [2_000, 4_000, 8_000, 15_000, 30_000];
+// How often an exit without a live price looks for one (paper, price feed down).
+const PRICE_CHECK_MS = 250;
+// Angel's "something went wrong": such an answer does not say whether the order was placed.
+const UNCLEAR_ERROR_CODES = new Set(['AB1004', 'AB2000', 'AB2001']);
+const ORDER_STATUS = { ACCEPTED: 'SUBMITTED', REFUSED: 'REJECTED', LOST: 'UNKNOWN', DUPLICATE: 'DUPLICATE_BLOCKED' };
+
+/** What the answer to a new order means: 'ACCEPTED', 'REFUSED', or 'LOST' (it may have been placed). */
+export function orderAnswer(response) {
+    if (response?.status === true || response?.status === 'success' || response?.data?.orderid) return 'ACCEPTED';
+    const httpStatus = Number(response?.status);
+    if (httpStatus >= 400 && httpStatus < 500 && httpStatus !== 408) return 'REFUSED';
+    const code = String(response?.errorcode || response?.errorCode || '').toUpperCase();
+    return response?.status === false && !UNCLEAR_ERROR_CODES.has(code) ? 'REFUSED' : 'LOST';
+}
+
+const refusedOrder = (error) => ({ status: 'REJECTED', error, pending: false, settled: null, outcome: null });
 
 export class MultiAccountManager extends EventEmitter {
+    /**
+     * @param {object} [opts.paperBrokerOptions] options for the paper broker of each added account
+     * @param {() => number} [opts.paperStartingBalance] paper money an added account starts with
+     * @param {PaperStateStore} [opts.paperStateStore] keeps those paper accounts over a restart
+     */
     constructor({
         store,
         initialMode = 'PAPER',
         feedStateProvider = () => ({ state: 'LIVE' }),
         durableOrderStore = null,
+        fillTracker = null,
+        paperBrokerOptions = {},
+        paperStartingBalance = () => env.PAPER_TRADING_COINS,
+        paperStateStore = null,
         maxQty = 0,
         maxValue = 0,
         maxSlippagePct = 1.0,
@@ -21,6 +60,9 @@ export class MultiAccountManager extends EventEmitter {
     } = {}) {
         super();
         this.store = store;
+        this.paperBrokerOptions = paperBrokerOptions;
+        this.paperStartingBalance = paperStartingBalance;
+        this.paperStateStore = paperStateStore;
         this.initialMode = initialMode;
         this.feedStateProvider = feedStateProvider;
         this.durableOrderStore = durableOrderStore;
@@ -31,12 +73,10 @@ export class MultiAccountManager extends EventEmitter {
         this.killSwitch = false;
         this.accounts = new Map();
         this.pollTimer = null;
-        this.fillTracker = null;
-        this.timelineTracker = null;
-    }
-
-    setTimelineTracker(tracker) {
-        this.timelineTracker = tracker || null;
+        // Entry orders whose answer is still missing.
+        this.sending = new Set();
+        // Follows every order until it is known how it ended.
+        this.fillTracker = fillTracker || new OrderFillTracker();
     }
 
     setSlippageLimits({ maxSlippagePct = undefined, maxSlippagePts = undefined } = {}) {
@@ -56,11 +96,6 @@ export class MultiAccountManager extends EventEmitter {
             maxSlippagePct: this.maxSlippagePct,
             maxSlippagePts: this.maxSlippagePts
         };
-    }
-
-    /** Watches live entry orders until their real fill price is known (see OrderFillTracker). */
-    setFillTracker(tracker) {
-        this.fillTracker = tracker || null;
     }
 
     setDurableOrderStore(store) {
@@ -103,7 +138,8 @@ export class MultiAccountManager extends EventEmitter {
     async restore(record) {
         if (!record?.id || this.accounts.size >= 3) return;
         const sessionManager = new SessionManager(record.credentials);
-        const paperBroker = new PaperBroker(env.PAPER_TRADING_COINS);
+        const paperBroker = new PaperBroker(this.paperStartingBalance(), this.paperBrokerOptions);
+        this.paperStateStore?.attach(record.id, paperBroker);
         const liveBroker = new LiveBroker(
             sessionManager,
             () => false,
@@ -195,6 +231,7 @@ export class MultiAccountManager extends EventEmitter {
 
     async removeAccount(id) {
         if (!this.accounts.delete(id)) throw new Error('Trading account not found');
+        this.paperStateStore?.remove(id);
         await this.persist();
         return { ok: true };
     }
@@ -268,20 +305,9 @@ export class MultiAccountManager extends EventEmitter {
             return account.snapshot;
         }
         try {
-            await account.sessionManager.getValidSession();
-            const sdk = account.sessionManager.getSdk();
-            const positions = await brokerCall('getPosition', () => sdk.getPosition(), {
-                retryable: true,
-                dedupeKey: `acct:positions:${id}`,
-                cacheTtlMs: 10_000
-            }).catch(() => null);
-            const rms = await brokerCall('getRMS', () => sdk.getRMS(), {
-                retryable: true,
-                dedupeKey: `acct:rms:${id}`,
-                cacheTtlMs: 10_000
-            }).catch(() => null);
-            const positionsData = Array.isArray(positions?.data) ? positions.data : [];
-            const rmsData = rms?.data || {};
+            // A failed request throws: the last snapshot then stays, instead of showing no positions.
+            const positionsData = (await account.liveBroker.getPositions()).data;
+            const rmsData = (await account.liveBroker.getFunds()).data || {};
             const dayPnl = positionsData.reduce((total, position) => total + (Number(position.pnl || 0) || 0), 0);
             account.snapshot = {
                 positions: positionsData,
@@ -315,13 +341,19 @@ export class MultiAccountManager extends EventEmitter {
         }
     }
 
+    // ---------------------------------------------------------------- orders
+
     /**
-     * Places an order and registers the fill with risk management. `entryPrice` is the price
-     * the signal saw (LTP / candle close). A live order's own price is a protected LIMIT
-     * (LTP + 1%), not its fill, so a live entry is tracked at `entryPrice` as an interim price
-     * and the broker's average price replaces it when the fill is reported (order stream or
-     * the 1 s status poll). Paper orders fill at their price at once.
-     * A halt only blocks orders that add exposure: closing a tracked position is allowed.
+     * Sends one order and follows it until the broker says how it ended. Risk management learns
+     * about an entry only when it is filled, with the real price and quantity.
+     *
+     * Resolves to { status: 'SUBMITTED' | 'REJECTED' | 'UNKNOWN' | 'DUPLICATE_BLOCKED', error, orderId, ... } and
+     *   pending: false - the order has ended: `outcome` says how (null when it was refused);
+     *   pending: true  - it waits at the broker, or its answer got lost: `settled` resolves to the outcome.
+     * An outcome is a result of OrderFillTracker: { status, filledQty, avgPrice, fillAt, reason, text }.
+     *
+     * entryPrice is the price the signal saw. A halt only blocks orders that add exposure:
+     * closing a tracked position is allowed.
      */
     async executeOrder({
         accountId = null,
@@ -336,292 +368,477 @@ export class MultiAccountManager extends EventEmitter {
         legId = null,
         tradeId = null,
         idempotencyKey = null,
-        orderStore = null,
-        skipOrderStore = false,
         manageOwnStops = false,
         params = {}
     }) {
-        const reducing = Boolean(riskService?.isReducingOrder?.(params.tradingsymbol, params.transactiontype, params.quantity));
-        const isExposureAdding = !isExit && !reducing;
-
-        // 1. Backend Kill Switch (blocks all new entries in both paper and live; exits remain allowed)
-        if (isExposureAdding && this.isKillSwitchActive()) {
-            return { status: 'REJECTED', error: 'KILL_SWITCH_ACTIVE: new entries blocked by kill switch' };
+        const reducing = Boolean(riskService?.isReducingOrder?.(params.tradingsymbol, params.transactiontype, params.quantity, accountId || 'PRIMARY'));
+        if (!isExit && !reducing) {
+            const problem = this.entryProblem({ accountId, riskService, bypassRisk, entryPrice, marketQuote, params });
+            if (problem) return refusedOrder(problem);
         }
+        const { router, error } = this.findRouter(accountId, primaryRouter, { forExit: isExit || reducing });
+        if (!router) return refusedOrder(error);
 
-        // 2. Backend Risk Halt & Max Daily Loss enforcement
-        if (!bypassRisk && isExposureAdding && riskService) {
-            if (typeof riskService.enforceDailyLossLimitSync === 'function') {
-                const lossCheck = riskService.enforceDailyLossLimitSync();
-                if (lossCheck?.blocked) {
-                    return { status: 'REJECTED', error: `MAX_DAILY_LOSS_REACHED: ${lossCheck.reason}` };
-                }
-            }
-            if (!riskService.canTrade()) {
-                return { status: 'REJECTED', error: 'Trading halted by risk management' };
-            }
-        }
-
-        // 3. Backend Stale-Feed Block (enforced for new entries in both paper and live)
-        if (isExposureAdding && this.isFeedUnsafe()) {
-            return { status: 'REJECTED', error: 'MARKET_FEED_UNSAFE: new entries blocked because market feed is stale or disconnected' };
-        }
-
-        // 4. Backend Max Quantity & Max Order Value (enforced in both paper and live)
-        if (isExposureAdding) {
-            const qty = Math.abs(Number(params.quantity || 0));
-            const effMaxQty = Math.min(
-                Number.isFinite(this.maxQty) ? this.maxQty : Infinity,
-                Number.isFinite(riskService?.maxQty) ? riskService.maxQty : Infinity
-            );
-            if (Number.isFinite(effMaxQty) && effMaxQty > 0 && qty > effMaxQty) {
-                return { status: 'REJECTED', error: `ORDER_QTY_LIMIT: quantity ${qty} exceeds max ${effMaxQty}` };
-            }
-            const estPrice = Number(entryPrice) > 0 ? Number(entryPrice) : Number(params.price || 0);
-            const effMaxValue = Math.min(
-                Number.isFinite(this.maxValue) ? this.maxValue : Infinity,
-                Number.isFinite(riskService?.maxValue) ? riskService.maxValue : Infinity
-            );
-            if (Number.isFinite(effMaxValue) && effMaxValue > 0 && estPrice > 0 && qty * estPrice > effMaxValue) {
-                return { status: 'REJECTED', error: `ORDER_VALUE_LIMIT: estimated value exceeds ₹${effMaxValue}` };
-            }
-
-            // 4b. Pre-order Max Slippage Guard for new entries (rejects wide-spread spikes before sending to broker)
-            const refPrice = Number(entryPrice) > 0 ? Number(entryPrice) : 0;
-            const isBuy = String(params.transactiontype || 'BUY').toUpperCase() === 'BUY';
-            const liveExecQuote = isBuy
-                ? Number(marketQuote?.ask || 0)
-                : Number(marketQuote?.bid || 0);
-            if (refPrice > 0 && liveExecQuote > 0) {
-                const expectedSlipPts = isBuy ? (liveExecQuote - refPrice) : (refPrice - liveExecQuote);
-                const expectedSlipPct = (expectedSlipPts / refPrice) * 100;
-                const effPct = Number(riskService?.maxSlippagePct) > 0 ? Number(riskService.maxSlippagePct) : this.maxSlippagePct;
-                const effPts = Number(riskService?.maxSlippagePts) > 0 ? Number(riskService.maxSlippagePts) : this.maxSlippagePts;
-                if (effPct > 0 && expectedSlipPct > effPct + 1e-6) {
-                    return {
-                        status: 'REJECTED',
-                        error: `MAX_SLIPPAGE_EXCEEDED: live quote ₹${liveExecQuote.toFixed(2)} vs trigger ₹${refPrice.toFixed(2)} (${expectedSlipPct.toFixed(2)}% > max ${effPct}%)`
-                    };
-                }
-                if (effPts > 0 && expectedSlipPts > effPts + 1e-6) {
-                    return {
-                        status: 'REJECTED',
-                        error: `MAX_SLIPPAGE_EXCEEDED: live quote ₹${liveExecQuote.toFixed(2)} vs trigger ₹${refPrice.toFixed(2)} (${expectedSlipPts.toFixed(2)} pts > max ${effPts} pts)`
-                    };
-                }
-            }
-        }
-
-        let account = null;
-        let router = primaryRouter;
-        if (accountId && accountId !== 'PRIMARY') {
-            account = this.accounts.get(accountId);
-            if (!account || !account.enabled) return { status: 'REJECTED', error: 'Trading account unavailable' };
-            if (!account.credentials) return { status: 'REJECTED', error: 'Account credentials unavailable' };
-            router = account.brokerRouter;
-        }
-        if (!router) return { status: 'REJECTED', error: 'Broker router unavailable' };
-
-        const isPaper = router.isPaperMode?.() ?? true;
-        const orderParams = isPaper
-            ? { ...params, strategyId, ruleId, legId }
-            : params;
-
-        // 5. DurableOrderStore with idempotency key (prevents duplicate buys/sells and blind retries after timeout)
-        const store = skipOrderStore ? null : (orderStore || this.durableOrderStore);
-        let intent = null;
-        let resolvedIdempotencyKey = idempotencyKey || null;
-        if (store) {
-            const effKey = idempotencyKey || (tradeId
-                ? `${accountId || 'PRIMARY'}:${strategyId}:${legId || ruleId || 'leg'}:${params.transactiontype}:${tradeId}`
-                : `${accountId || 'PRIMARY'}:${strategyId}:${legId || ruleId || 'ord'}:${params.tradingsymbol}:${params.transactiontype}:${params.quantity}:${Math.floor(Date.now() / 3000)}`);
-            resolvedIdempotencyKey = effKey;
-            const intentId = crypto.randomUUID();
-            intent = await store.createIntent({
-                intentId,
-                accountId: accountId || 'PRIMARY',
-                idempotencyKey: effKey,
-                params: { ...params, strategyId, ruleId, legId, tradeId }
-            });
-            if (intent.intentId !== intentId) {
-                if (['SUBMITTED', 'COMPLETE', 'OPEN'].includes(intent.status)) {
-                    return {
-                        accountId: accountId || 'PRIMARY',
-                        status: 'DUPLICATE_BLOCKED',
-                        duplicate: true,
-                        orderId: intent.brokerOrderId || null,
-                        intentId: intent.intentId,
-                        error: 'Duplicate order prevented by DurableOrderStore idempotency key'
-                    };
-                }
-                if (['UNKNOWN', 'PENDING_SUBMISSION'].includes(intent.status)) {
-                    const reconciled = await store.markUnknownAndReconcile(
-                        intent.intentId,
-                        () => router.getOrderBook ? router.getOrderBook() : Promise.resolve({ data: [] })
-                    );
-                    if (reconciled && ['SUBMITTED', 'COMPLETE'].includes(reconciled.status)) {
-                        return {
-                            accountId: accountId || 'PRIMARY',
-                            status: 'DUPLICATE_BLOCKED',
-                            duplicate: true,
-                            orderId: reconciled.brokerOrderId || null,
-                            intentId: reconciled.intentId,
-                            error: 'Broker already accepted timed-out order; duplicate prevented'
-                        };
-                    }
-                    if (!reconciled || reconciled.status === 'UNKNOWN') {
-                        return {
-                            accountId: accountId || 'PRIMARY',
-                            status: 'UNKNOWN',
-                            ambiguous: true,
-                            intentId: intent.intentId,
-                            error: 'Previous order timed out with UNKNOWN broker status; retry blocked until reconciled'
-                        };
-                    }
-                    // Previous intent was confirmed REJECTED/CANCELLED at broker: create a fresh intent for retry
-                    const retryIntentId = crypto.randomUUID();
-                    intent = await store.createIntent({
-                        intentId: retryIntentId,
-                        accountId: accountId || 'PRIMARY',
-                        idempotencyKey: `${effKey}:retry:${Date.now()}`,
-                        params: { ...params, strategyId, ruleId, legId, tradeId }
-                    });
-                }
-            }
-        }
-
-        const registerIfEntry = (orderId, uniqueOrderId, fillPx = null, pending = false, filledQty = null) => {
+        const automated = params.automated === true;
+        const account = accountId || 'PRIMARY';
+        const order = {
+            router,
+            accountId: account,
+            owner: { strategyId, ruleId, legId, tradeId },
+            isExit,
+            marketQuote,
+            // A manual order waits as long as the exchange lets it.
+            waitMs: automated ? ENTRY_WAIT_MS : null,
+            idempotencyKey: idempotencyKey || (tradeId
+                ? `${account}:${strategyId}:${legId || ruleId || 'leg'}:${params.transactiontype}:${tradeId}`
+                : `${account}:${strategyId}:${legId || ruleId || 'ord'}:${params.tradingsymbol}:${params.transactiontype}:${params.quantity}:${Math.floor(Date.now() / 3000)}`),
+            params
+        };
+        const register = ({ quantity, price }) => {
             if (!riskService || isExit) return;
-            const registerEntry = (px, extra = {}, qtyOverride = null) => riskService.registerEntry({
+            riskService.registerEntry({
                 symbol: params.tradingsymbol,
                 side: params.transactiontype,
-                quantity: Number(qtyOverride || filledQty || params.quantity || 0),
-                entryPrice: Number(px || 0),
+                quantity,
+                // Only when the broker filled the order without telling the price.
+                entryPrice: price > 0 ? price : (Number(entryPrice) || Number(params.price) || 0),
                 exchange: params.exchange,
                 token: params.symboltoken,
                 productType: params.producttype,
-                accountId: accountId || 'PRIMARY',
+                accountId: account,
                 strategyId,
                 ruleId,
                 legId,
-                manageOwnStops,
-                ...extra
+                manageOwnStops
             });
-            const paperBroker = isPaper ? router.paperBroker : null;
-            if (pending && paperBroker?.onOrderFilled && orderId) {
-                paperBroker.onOrderFilled(orderId, (_order, filledPx, actualQty) => registerEntry(filledPx, {}, actualQty));
-            } else if (!isPaper && orderId) {
-                const interim = Number(fillPx) > 0
-                    ? Number(fillPx)
-                    : (Number(entryPrice) > 0 ? Number(entryPrice) : Number(params.price || 0));
-                registerEntry(interim, { pendingFill: { orderId, uniqueOrderId } });
-                this.fillTracker?.track({
-                    symbol: params.tradingsymbol,
-                    orderId,
-                    uniqueOrderId,
-                    accountId: accountId || 'PRIMARY',
-                    router,
-                    quantity: Number(params.quantity || 0)
-                });
-            } else {
-                const px = Number(fillPx) > 0 ? Number(fillPx) : (Number(params.price) > 0 ? params.price : entryPrice);
-                registerEntry(px);
-            }
         };
 
-        let response;
-        const orderSentAt = Date.now();
-        const orderSentPerf = performance.now();
-        let brokerAcceptedAt = null;
-        let brokerAcceptedPerf = null;
-        try {
-            response = await router.placeOrder(orderParams, {
-                isExit: isExit === true,
-                marketQuote,
-                shadowMeta: {
-                    accountId: accountId || 'PRIMARY',
-                    strategyId,
-                    ruleId,
-                    legId,
-                    tradeId,
-                    idempotencyKey: resolvedIdempotencyKey
-                }
-            });
-            brokerAcceptedAt = Date.now();
-            brokerAcceptedPerf = performance.now();
-        } catch (error) {
-            // Timeout / network error: ALWAYS check broker before allowing any retry!
-            if (store && intent) {
-                const reconciled = await store.markUnknownAndReconcile(
-                    intent.intentId,
-                    () => router.getOrderBook ? router.getOrderBook() : Promise.resolve({ data: [] })
-                );
-                if (reconciled && ['SUBMITTED', 'COMPLETE'].includes(reconciled.status)) {
-                    const brokerFill = Number(reconciled.averagePrice || 0) || null;
-                    registerIfEntry(reconciled.brokerOrderId, null, brokerFill, false);
-                    return {
-                        accountId: accountId || 'PRIMARY',
-                        status: 'SUBMITTED',
-                        recoveredFromTimeout: true,
-                        orderId: reconciled.brokerOrderId,
-                        fillPrice: brokerFill,
-                        intentId: intent.intentId,
-                        error: null,
-                        response: { status: true, data: { orderid: reconciled.brokerOrderId, fillPrice: brokerFill } }
-                    };
-                }
-                if (reconciled && ['REJECTED', 'CANCELLED'].includes(reconciled.status)) {
-                    return {
-                        accountId: accountId || 'PRIMARY',
-                        status: 'REJECTED',
-                        intentId: intent.intentId,
-                        error: `Order timed out and broker confirmed ${reconciled.status}`,
-                        response: null
-                    };
-                }
-            }
-            return {
-                accountId: accountId || 'PRIMARY',
-                status: 'UNKNOWN',
-                ambiguous: true,
-                intentId: intent?.intentId || null,
-                error: error instanceof Error ? error.message : String(error),
-                response: null
-            };
+        const sending = this.sendOrder(order);
+        if (!isExit) this.sending.add(sending);
+        const sent = await sending.finally(() => this.sending.delete(sending));
+        if (sent.answer === 'REFUSED' || sent.answer === 'DUPLICATE') {
+            return { ...this.describeOrder(order, sent), pending: false, settled: null, outcome: null };
         }
+        const outcome = this.filledAtOnce(order, sent);
+        if (outcome) {
+            register({ quantity: outcome.filledQty, price: outcome.avgPrice });
+            return { ...this.describeOrder(order, sent), pending: false, settled: null, outcome };
+        }
+        // An automated order is registered once, when it has ended. A manual one can wait for hours
+        // with a part of it filled, so each part is protected as soon as it is held.
+        const settled = this.followOrder(order, sent, automated ? null : register).then((ended) => {
+            if (automated && ended.filledQty > 0) register({ quantity: ended.filledQty, price: ended.avgPrice });
+            return ended;
+        });
+        return { ...this.describeOrder(order, sent), pending: true, settled, outcome: null };
+    }
 
-        const success = Boolean(response?.status === true || response?.status === 'success' || response?.data?.orderid);
-        const orderId = response?.data?.orderid || response?.orderId || null;
-        if (store && intent) {
-            if (success) {
-                await store.markSubmitted(intent.intentId, orderId, response);
-            } else {
-                await store.markRejected(intent.intentId, response);
-            }
-        }
-        if (success) {
-            registerIfEntry(
-                orderId,
-                response?.data?.uniqueorderid || null,
-                Number(response?.data?.fillPrice || 0) || null,
-                response?.data?.pending === true,
-                Number(response?.data?.filledShares || 0) || null
-            );
-        }
-        return {
+    /**
+     * Closes a held quantity, however many orders that takes: an order that is not filled within
+     * EXIT_WAIT_MS is cancelled, and the rest is sent again at the current price with more room.
+     * A refused order is sent again after a pause. Never sells more than is held.
+     *
+     * Resolves like executeOrder() once the first order was answered. The outcome is that of the whole
+     * exit: { status: 'FILLED' | 'PARTIAL' | 'NOT_FILLED' | 'NOT_HELD', filledQty, avgPrice, fillAt, orders, reason }.
+     * PARTIAL and NOT_FILLED: the market closed first, or somebody else closed the rest.
+     */
+    async executeExit({
+        accountId = null,
+        riskService = null,
+        primaryRouter = null,
+        marketQuote = null,
+        strategyId = 'algo1',
+        ruleId = null,
+        legId = null,
+        tradeId = null,
+        params = {}
+    }) {
+        const { router, error } = this.findRouter(accountId, primaryRouter, { forExit: true });
+        if (!router) return refusedOrder(error);
+        const exit = {
+            router,
             accountId: accountId || 'PRIMARY',
-            status: success ? 'SUBMITTED' : 'REJECTED',
-            orderId,
-            intentId: intent?.intentId || null,
-            fillPrice: Number(response?.data?.fillPrice || 0) || null,
-            filledShares: Number(response?.data?.filledShares || 0) || null,
-            orderSentAt,
-            orderSentPerf,
-            brokerAcceptedAt,
-            brokerAcceptedPerf,
-            error: success ? null : (response?.message || 'Broker rejected order'),
-            response
+            owner: { strategyId, ruleId, legId, tradeId },
+            isExit: true,
+            marketQuote,
+            waitMs: EXIT_WAIT_MS,
+            idempotencyKey: null,
+            params,
+            riskService,
+            quantity: Number(params.quantity) || 0,
+            sold: 0,
+            value: 0,
+            priceKnown: true,
+            fillAt: null,
+            orders: 0,
+            waitedForPrice: false,
+            brokerHolds: null,
+            unfilled: 0,
+            refused: 0,
+            outcome: null
         };
+        if (this.marketClosedFor(exit)) return refusedOrder('MARKET_CLOSED: the exchange takes no orders now');
+        const first = await this.sendExitOrder(exit);
+        // Goes on by itself until everything is closed. A paper order that is filled at once ends it right here.
+        const settled = this.completeExit(exit, first);
+        return {
+            ...this.describeOrder(exit, first),
+            pending: !exit.outcome,
+            settled: exit.outcome ? null : settled,
+            outcome: exit.outcome
+        };
+    }
+
+    async completeExit(exit, firstOrder) {
+        let sent = firstOrder;
+        for (;;) {
+            if (sent.answer === 'NOT_HELD') return this.endExit(exit, exit.sold > 0 ? 'PARTIAL' : 'NOT_HELD', 'NOTHING_LEFT_TO_CLOSE');
+            let pauseMs = 0;
+            if (sent.answer === 'NO_PRICE') {
+                exit.waitedForPrice = true;
+                pauseMs = PRICE_CHECK_MS;
+            } else {
+                let refusal = sent.error;
+                if (sent.answer !== 'REFUSED') {
+                    const part = this.filledAtOnce(exit, sent) || await this.followOrder(exit, sent);
+                    exit.sold += part.filledQty;
+                    exit.value += part.filledQty * part.avgPrice;
+                    if (part.filledQty > 0) {
+                        exit.fillAt = part.fillAt;
+                        if (!(part.avgPrice > 0)) exit.priceKnown = false;
+                    }
+                    if (exit.sold >= exit.quantity) return this.endExit(exit, 'FILLED');
+                    refusal = part.reason === 'ORDER_REJECTED' ? (part.text || 'the exchange refused the order') : null;
+                }
+                if (refusal) {
+                    pauseMs = EXIT_REFUSED_PAUSES_MS[Math.min(exit.refused, EXIT_REFUSED_PAUSES_MS.length - 1)];
+                    exit.refused += 1;
+                    // Maybe the position was closed somewhere else, e.g. in the broker's own app.
+                    exit.brokerHolds = await this.readBrokerHolding(exit);
+                } else {
+                    exit.unfilled += 1;
+                }
+                this.reportExitRetry(exit, refusal, pauseMs);
+            }
+            if (this.marketClosedFor(exit)) return this.endExit(exit, exit.sold > 0 ? 'PARTIAL' : 'NOT_FILLED', 'MARKET_CLOSED');
+            if (pauseMs > 0) await this.fillTracker.wait(pauseMs);
+            sent = await this.sendExitOrder(exit);
+        }
+    }
+
+    endExit(exit, status, reason = '') {
+        const { sold } = exit;
+        exit.outcome = {
+            status,
+            filledQty: sold,
+            avgPrice: sold > 0 && exit.priceKnown ? Number((exit.value / sold).toFixed(4)) : 0,
+            fillAt: exit.fillAt || Date.now(),
+            orders: exit.orders,
+            reason
+        };
+        return exit.outcome;
+    }
+
+    reportExitRetry(exit, refusal, pauseMs) {
+        const symbol = String(exit.params.tradingsymbol || '').toUpperCase();
+        const left = exit.quantity - exit.sold;
+        const message = refusal
+            ? `${symbol}: the exit order was refused (${refusal}). Next try in ${pauseMs / 1000} s.`
+            : `${symbol}: the exit order was not filled within ${EXIT_WAIT_MS / 1000} s. ${left} are offered again at the current price.`;
+        if (exit.riskService?.record) exit.riskService.record('EXIT_RETRY', message, { symbol, left, orders: exit.orders });
+        else logWarn(message);
+    }
+
+    /** Paper exits never stop by themselves: outside market hours they trade at the last price. */
+    marketClosedFor(exit) {
+        return !exit.router.isPaperMode() && !isMarketOpen(exit.params.exchange);
+    }
+
+    /** Send the next order of an exit, for what is left of it. */
+    async sendExitOrder(exit) {
+        const left = Math.min(exit.quantity - exit.sold, this.heldQuantity(exit));
+        if (!(left > 0)) return { answer: 'NOT_HELD', params: exit.params };
+        const symbol = exit.params.tradingsymbol;
+        if (exit.router.isPaperMode() && !exit.router.paperBroker.hasLivePrice(symbol)) return { answer: 'NO_PRICE', params: exit.params };
+        const price = this.exitLimitPrice(exit);
+        exit.orders += 1;
+        return this.sendOrder({ ...exit, params: { ...exit.params, quantity: String(left), price: String(price) } });
+    }
+
+    /** What the account still holds of the position this exit closes. */
+    heldQuantity({ router, accountId, riskService, params, sold, brokerHolds }) {
+        const symbol = String(params.tradingsymbol || '').toUpperCase();
+        if (router.isPaperMode()) {
+            const net = router.paperBroker.netQuantity(symbol, params.producttype);
+            return params.transactiontype === 'SELL' ? net : -net;
+        }
+        // Live: the position list of the broker is read into the risk service.
+        if (!riskService?.positions) return brokerHolds ?? Infinity;
+        const tracked = Number(riskService.positions.get(positionKey(symbol, accountId))?.quantity || 0) - sold;
+        return Math.min(tracked, brokerHolds ?? Infinity);
+    }
+
+    /** Live: what the broker's own list shows for this contract now; null when it does not answer. */
+    async readBrokerHolding({ router, params }) {
+        if (router.isPaperMode()) return null;
+        try {
+            const symbol = String(params.tradingsymbol || '').toUpperCase();
+            const { data } = await router.getPositions({ fresh: true });
+            const net = data.reduce((sum, row) => (String(row.tradingsymbol || '').toUpperCase() === symbol
+                && row.producttype === params.producttype ? sum + (Number(row.netqty) || 0) : sum), 0);
+            return Math.max(0, params.transactiontype === 'SELL' ? net : -net);
+        } catch {
+            return null;
+        }
+    }
+
+    /** The caller's own price for the first order; later ones start at the current bid (ask) with more and more room. */
+    exitLimitPrice(exit) {
+        const { params, router, orders, unfilled, waitedForPrice } = exit;
+        const quote = router.paperBroker?.quotes?.get(String(params.tradingsymbol || '').toUpperCase());
+        const best = Number(params.transactiontype === 'SELL' ? quote?.bid : quote?.ask) || Number(quote?.ltp) || 0;
+        const callerPriceIsCurrent = orders === 0 && !waitedForPrice;
+        if (Number(params.price) > 0 && (callerPriceIsCurrent || !(best > 0))) return Number(params.price);
+        const allowance = Math.min(EXIT_MAX_ALLOWANCE_PCT, this.maxSlippagePct * (2 ** unfilled));
+        return marketableLimitPrice(best, params.transactiontype, 0.05, { maxSlippagePct: allowance });
+    }
+
+    /** The broker router of an account, or why it cannot be used. A switched-off account can still close its positions. */
+    findRouter(accountId, primaryRouter, { forExit = false } = {}) {
+        if (!accountId || accountId === 'PRIMARY') {
+            return primaryRouter ? { router: primaryRouter } : { error: 'Broker router unavailable' };
+        }
+        const account = this.accounts.get(accountId);
+        if (!account || (!account.enabled && !forExit)) return { error: 'Trading account unavailable' };
+        if (!account.credentials) return { error: 'Account credentials unavailable' };
+        return { router: account.brokerRouter };
+    }
+
+    /** Why an order that adds exposure must not be sent now, or null. Paper and live follow the same rules. */
+    entryProblem({ accountId, riskService, bypassRisk, entryPrice, marketQuote, params }) {
+        if (this.isKillSwitchActive()) return 'KILL_SWITCH_ACTIVE: new entries blocked by kill switch';
+        if (!bypassRisk && riskService) {
+            const lossCheck = riskService.enforceDailyLossLimitSync?.();
+            if (lossCheck?.blocked) return `Trading is stopped by the risk rules (${lossCheck.reason})`;
+        }
+        if (this.isFeedUnsafe()) return 'MARKET_FEED_UNSAFE: new entries blocked because market feed is stale or disconnected';
+        if (riskService?.unconfirmed?.has(positionKey(params.tradingsymbol, accountId))) {
+            return `${params.tradingsymbol} is still open from the last run, and the app cannot see that position now (opened in the other mode?)`;
+        }
+
+        const quantity = Math.abs(Number(params.quantity || 0));
+        const maxQty = Math.min(this.maxQty, Number.isFinite(riskService?.maxQty) ? riskService.maxQty : Infinity);
+        if (maxQty > 0 && quantity > maxQty) return `ORDER_QTY_LIMIT: quantity ${quantity} exceeds max ${maxQty}`;
+        const refPrice = Number(entryPrice) > 0 ? Number(entryPrice) : 0;
+        const estPrice = refPrice || Number(params.price || 0);
+        const maxValue = Math.min(this.maxValue, Number.isFinite(riskService?.maxValue) ? riskService.maxValue : Infinity);
+        if (maxValue > 0 && estPrice > 0 && quantity * estPrice > maxValue) return `ORDER_VALUE_LIMIT: estimated value exceeds ₹${maxValue}`;
+
+        // Do not chase a price that already ran away from the one the signal saw.
+        const isBuy = String(params.transactiontype || 'BUY').toUpperCase() === 'BUY';
+        const quote = Number((isBuy ? marketQuote?.ask : marketQuote?.bid) || 0);
+        if (refPrice > 0 && quote > 0) {
+            const points = isBuy ? quote - refPrice : refPrice - quote;
+            const pct = (points / refPrice) * 100;
+            const maxPct = Number(riskService?.maxSlippagePct) > 0 ? Number(riskService.maxSlippagePct) : this.maxSlippagePct;
+            const maxPts = Number(riskService?.maxSlippagePts) > 0 ? Number(riskService.maxSlippagePts) : this.maxSlippagePts;
+            const seen = `MAX_SLIPPAGE_EXCEEDED: live quote ₹${quote.toFixed(2)} vs trigger ₹${refPrice.toFixed(2)}`;
+            if (maxPct > 0 && pct > maxPct + 1e-6) return `${seen} (${pct.toFixed(2)}% > max ${maxPct}%)`;
+            if (maxPts > 0 && points > maxPts + 1e-6) return `${seen} (${points.toFixed(2)} pts > max ${maxPts} pts)`;
+        }
+        return null;
+    }
+
+    /**
+     * Sends one order. The order store gets it first, so that a restart can find out what became of
+     * it. Resolves to { answer: 'ACCEPTED' | 'REFUSED' | 'LOST' | 'DUPLICATE', orderId, error, response, ... }.
+     */
+    async sendOrder({ router, accountId, owner, isExit, marketQuote, idempotencyKey, params }) {
+        const isPaper = router.isPaperMode?.() ?? true;
+        const intentId = crypto.randomUUID();
+        // Angel gives the tag back in its order book (it may have 20 characters).
+        const tag = intentId.replaceAll('-', '').slice(0, 20);
+        const store = this.durableOrderStore;
+        if (store) {
+            const saved = await store.createIntent({
+                intentId,
+                accountId,
+                idempotencyKey: idempotencyKey || intentId,
+                params: { ...params, ...owner, tag, isExit, mode: isPaper ? BROKER_MODES.PAPER : BROKER_MODES.LIVE }
+            });
+            if (saved.intentId !== intentId) {
+                return {
+                    answer: 'DUPLICATE',
+                    params,
+                    intentId: saved.intentId,
+                    orderId: saved.brokerOrderId || null,
+                    error: 'This order was already sent; it is not sent twice.'
+                };
+            }
+        }
+
+        const sent = { params, tag, intentId: store ? intentId : null, orderId: null, uniqueOrderId: null, response: null, error: null };
+        sent.orderSentAt = Date.now();
+        sent.orderSentPerf = performance.now();
+        try {
+            sent.response = await router.placeOrder(
+                isPaper ? { ...params, ...owner } : { ...params, ordertag: tag },
+                { isExit, marketQuote, shadowMeta: { accountId, ...owner, idempotencyKey: idempotencyKey || intentId } }
+            );
+            sent.answer = orderAnswer(sent.response);
+            if (sent.answer !== 'ACCEPTED') sent.error = sent.response?.message || 'Broker rejected order';
+        } catch (error) {
+            sent.answer = isPaper || error?.answerLost === false ? 'REFUSED' : 'LOST';
+            sent.error = error instanceof Error ? error.message : String(error);
+        }
+        sent.brokerAcceptedAt = Date.now();
+        sent.brokerAcceptedPerf = performance.now();
+        sent.orderId = sent.response?.data?.orderid || null;
+        sent.uniqueOrderId = sent.response?.data?.uniqueorderid || null;
+        if (sent.answer === 'ACCEPTED') store?.markSubmitted(intentId, sent.orderId, sent.response);
+        else if (sent.answer === 'REFUSED') store?.markRejected(intentId, sent.response || { message: sent.error });
+        else store?.markUnknown(intentId, sent.error);
+        return sent;
+    }
+
+    /** The fields callers show and log. */
+    describeOrder(order, sent) {
+        const data = sent.response?.data;
+        return {
+            accountId: order.accountId,
+            status: ORDER_STATUS[sent.answer] || 'REJECTED',
+            orderId: sent.orderId || null,
+            intentId: sent.intentId || null,
+            orderPrice: Number(sent.params?.price) || null,
+            fillPrice: Number(data?.fillPrice) || null,
+            filledShares: Number(data?.filledShares) || null,
+            orderSentAt: sent.orderSentAt ?? null,
+            orderSentPerf: sent.orderSentPerf ?? null,
+            brokerAcceptedAt: sent.brokerAcceptedAt ?? null,
+            brokerAcceptedPerf: sent.brokerAcceptedPerf ?? null,
+            error: sent.error || null,
+            response: sent.response || null
+        };
+    }
+
+    /** The outcome of an order that was already filled when the broker answered (paper), else null. */
+    filledAtOnce(order, sent) {
+        const data = sent.response?.data;
+        if (sent.answer !== 'ACCEPTED' || data?.pending !== false || !(Number(data.fillPrice) > 0)) return null;
+        const outcome = {
+            orderId: sent.orderId,
+            uniqueOrderId: sent.uniqueOrderId,
+            status: 'FILLED',
+            filledQty: Number(data.filledShares || sent.params.quantity),
+            avgPrice: Number(data.fillPrice),
+            fillAt: sent.brokerAcceptedAt,
+            waitedMs: 0,
+            reason: '',
+            text: ''
+        };
+        this.orderEnded(order, sent, outcome);
+        return outcome;
+    }
+
+    /** Resolves to how an order ended that was not filled at once, or whose answer got lost. */
+    async followOrder(order, sent, onFill = null) {
+        const { params } = sent;
+        const followed = {
+            router: order.router,
+            symbol: params.tradingsymbol,
+            side: params.transactiontype,
+            quantity: params.quantity,
+            waitMs: order.waitMs,
+            isExit: order.isExit,
+            automated: params.automated === true,
+            strategyId: order.owner.strategyId,
+            legId: order.owner.legId,
+            onFill
+        };
+        const outcome = sent.answer === 'LOST'
+            ? await this.fillTracker.followLost({
+                ...followed,
+                tag: sent.tag,
+                sentAt: sent.orderSentAt,
+                isKnownOrder: (orderId) => Boolean(this.durableOrderStore?.findByOrderId(orderId))
+            })
+            : await this.fillTracker.follow({ ...followed, orderId: sent.orderId, uniqueOrderId: sent.uniqueOrderId });
+        this.orderEnded(order, sent, outcome);
+        return outcome;
+    }
+
+    orderEnded(order, sent, outcome) {
+        if (sent.intentId) this.durableOrderStore?.markFinished(sent.intentId, outcome);
+        if (outcome.filledQty > 0) order.router.accountChanged?.();
+        this.emit('order:ended', { accountId: order.accountId, symbol: sent.params.tradingsymbol, side: sent.params.transactiontype, automated: sent.params.automated === true, outcome });
+    }
+
+    /** Cancels every order that waits, except exits. Resolves to how each one ended. */
+    async cancelOpenOrders(reason) {
+        const ended = [];
+        for (;;) {
+            ended.push(...await this.fillTracker.finishNow((entry) => !entry.isExit, reason));
+            if (this.sending.size === 0) return ended;
+            // Orders on their way to the broker can only be cancelled once they are answered.
+            await Promise.allSettled([...this.sending]);
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+    }
+
+    /**
+     * Orders placed by hand to close a position would open a new one as soon as nothing is left to
+     * close. Cancels those that are larger than `room`. Returns null when there are none.
+     */
+    cancelOrdersBeyond({ accountId = 'PRIMARY', symbol, side, room, primaryRouter = null }) {
+        const { router } = this.findRouter(accountId, primaryRouter, { forExit: true });
+        let left = room;
+        const tooMany = new Set(this.fillTracker
+            .list((entry) => entry.router === router && !entry.isExit && entry.symbol === symbol && entry.side === side)
+            .filter((entry) => {
+                left -= entry.quantity - entry.filledQty;
+                return left < 0;
+            }));
+        return tooMany.size > 0 ? this.fillTracker.finishNow((entry) => tooMany.has(entry), 'POSITION_CLOSED') : null;
+    }
+
+    /**
+     * After a restart (or a switch to live): orders of the last run that could still be filled.
+     * Automated ones are cancelled, because their rule decides anew; manual ones go on waiting and
+     * are registered with risk management when they are filled. Resolves when the automated ones have ended.
+     */
+    async resumeOpenOrders({ accountId = 'PRIMARY', router, riskService = null }) {
+        const store = this.durableOrderStore;
+        if (!store || !router) return;
+        await store.load();
+        const waits = [];
+        for (const intent of store.openIntents()) {
+            const { tag, mode = BROKER_MODES.PAPER, isExit = false, strategyId, ruleId, legId, tradeId, ...params } = intent.params || {};
+            if (intent.accountId !== accountId || mode !== router.getMode()) continue;
+            const automated = params.automated === true;
+            const order = { router, accountId, owner: { strategyId, ruleId, legId, tradeId }, isExit, waitMs: automated ? 0 : null };
+            const sent = {
+                answer: intent.brokerOrderId ? 'ACCEPTED' : 'LOST',
+                params,
+                tag,
+                intentId: intent.intentId,
+                orderId: intent.brokerOrderId,
+                uniqueOrderId: intent.response?.data?.uniqueorderid || null,
+                orderSentAt: Date.parse(intent.createdAt) || Date.now()
+            };
+            const ended = this.followOrder(order, sent, automated ? null : ({ quantity, price }) => riskService?.registerEntry({
+                symbol: params.tradingsymbol,
+                side: params.transactiontype,
+                quantity,
+                entryPrice: price || Number(params.price) || 0,
+                exchange: params.exchange,
+                token: params.symboltoken,
+                productType: params.producttype,
+                accountId,
+                strategyId
+            })).catch((error) => logError('An order of the last run could not be followed', { error: error?.message }));
+            if (automated) waits.push(ended);
+        }
+        await Promise.all(waits);
     }
 }
 

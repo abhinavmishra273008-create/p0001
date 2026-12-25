@@ -1,6 +1,8 @@
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { env } from '../config.js';
+import { logWarn } from '../logger.js';
+import { writeFileAtomic } from './atomicFile.js';
 
 function getIstDateKey(date = new Date()) {
     return new Intl.DateTimeFormat('en-CA', {
@@ -24,6 +26,9 @@ const MONTHS = {
     JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11
 };
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const OPTION_TYPES = new Set(['OPTIDX', 'OPTSTK']);
+
 export function parseExpiryTimestamp(str) {
     if (!str || str.length < 9) return 0;
     const day = parseInt(str.slice(0, 2), 10);
@@ -37,6 +42,10 @@ export class InstrumentMasterService {
     symbols = [];
     bySymbol = new Map();
     byToken = new Map();
+    // underlying -> expiry -> its option contracts, lowest strike first. The list has about 130,000
+    // contracts: going through all of them for each price would take longer than the time between two prices.
+    options = new Map();
+    spotByUnderlying = new Map();
 
     async init() {
         await mkdir(path.dirname(this.cachePath), { recursive: true });
@@ -60,6 +69,7 @@ export class InstrumentMasterService {
             await this.refresh();
         } catch (err) {
             if (existing.length > 0 && existing[0].name !== undefined) {
+                logWarn('The contract list could not be renewed; the last saved one is used', { error: err?.message });
                 this.symbols = existing;
                 this.indexSymbols();
                 return;
@@ -74,13 +84,18 @@ export class InstrumentMasterService {
             throw new Error(`Instrument master fetch failed with ${response.status}`);
         }
         const data = (await response.json());
-        this.symbols = data
+        const symbols = data
             .map((item) => this.mapToSymbol(item))
             .filter((v) => v !== null);
+        // An empty or cut-off answer must not take the place of a good list.
+        const known = this.symbols.length || (await this.loadFromDisk()).length;
+        if (symbols.length === 0 || symbols.length < known / 2) {
+            throw new Error(`The broker sent ${symbols.length} contracts instead of about ${known || '130,000'}. The list in use stays.`);
+        }
+        this.symbols = symbols;
         this.indexSymbols();
         try {
-            await mkdir(path.dirname(this.cachePath), { recursive: true });
-            await writeFile(this.cachePath, JSON.stringify(this.symbols));
+            await writeFileAtomic(this.cachePath, JSON.stringify(this.symbols));
         } catch {
             // Non-fatal disk cache write failure
         }
@@ -135,7 +150,11 @@ export class InstrumentMasterService {
     getSpotInstrument(underlying = 'NIFTY') {
         const target = String(underlying || '').trim().toUpperCase();
         if (!target) return null;
+        if (!this.spotByUnderlying.has(target)) this.spotByUnderlying.set(target, this.findSpotInstrument(target));
+        return this.spotByUnderlying.get(target);
+    }
 
+    findSpotInstrument(target) {
         const indexAliases = {
             NIFTY: ['NIFTY', 'NIFTY 50'],
             BANKNIFTY: ['BANKNIFTY', 'NIFTY BANK'],
@@ -169,51 +188,31 @@ export class InstrumentMasterService {
     }
 
     getOptionUnderlyings() {
-        const indexSet = new Set();
-        const stockSet = new Set();
-
-        for (const s of this.symbols) {
-            if (s.exchange !== 'NFO' && s.exchange !== 'BFO') continue;
-            if (!s.name || !s.expiry) continue;
-            if (s.instrumentType === 'OPTIDX') indexSet.add(s.name);
-            else if (s.instrumentType === 'OPTSTK') stockSet.add(s.name);
+        const indices = [];
+        const stocks = [];
+        for (const [name, expiries] of this.options) {
+            const [[first]] = expiries.values();
+            (first.instrumentType === 'OPTIDX' ? indices : stocks).push(name);
         }
-
-        const indices = Array.from(indexSet).sort((a, b) => a.localeCompare(b));
-        const stocks = Array.from(stockSet).sort((a, b) => a.localeCompare(b));
-        return [...indices, ...stocks];
+        const byName = (a, b) => a.localeCompare(b);
+        return [...indices.sort(byName), ...stocks.sort(byName)];
     }
 
     getExpiries(underlying = 'NIFTY') {
         return this.getOptionExpiries(underlying);
     }
 
+    /** Expiries that have not passed, the nearest one first. The expiry day itself still counts. */
     getOptionExpiries(underlying = 'NIFTY') {
-        const target = underlying.trim().toUpperCase();
-        const expiries = new Set();
-        const now = Date.now() - 24 * 60 * 60 * 1000; // allow current day expiry
-
-        for (const s of this.symbols) {
-            if ((s.exchange === 'NFO' || s.exchange === 'BFO') && s.name === target && s.expiry && (s.instrumentType === 'OPTIDX' || s.instrumentType === 'OPTSTK')) {
-                const ts = parseExpiryTimestamp(s.expiry);
-                if (ts >= now) {
-                    expiries.add(s.expiry);
-                }
-            }
-        }
-
-        return Array.from(expiries).sort((a, b) => parseExpiryTimestamp(a) - parseExpiryTimestamp(b));
+        const expiries = this.options.get(underlying.trim().toUpperCase());
+        return Array.from(expiries?.keys() || [])
+            .filter((expiry) => parseExpiryTimestamp(expiry) >= Date.now() - DAY_MS)
+            .sort((a, b) => parseExpiryTimestamp(a) - parseExpiryTimestamp(b));
     }
 
-    getOptionsByUnderlyingAndExpiry(underlying = 'NIFTY', expiry = '') {
-        const target = underlying.trim().toUpperCase();
-        const targetExpiry = expiry.trim().toUpperCase();
-
-        return this.symbols.filter((s) => {
-            if ((s.exchange !== 'NFO' && s.exchange !== 'BFO') || s.name !== target) return false;
-            if (targetExpiry && s.expiry.toUpperCase() !== targetExpiry) return false;
-            return s.instrumentType === 'OPTIDX' || s.instrumentType === 'OPTSTK';
-        }).sort((a, b) => (a.strike ?? 0) - (b.strike ?? 0));
+    /** The option contracts of one expiry, lowest strike first. The array belongs to the index: do not change it. */
+    getOptionsByUnderlyingAndExpiry(underlying, expiry) {
+        return this.options.get(underlying.trim().toUpperCase())?.get(expiry.trim().toUpperCase()) || [];
     }
 
     async loadFromDisk() {
@@ -265,9 +264,24 @@ export class InstrumentMasterService {
     indexSymbols() {
         this.bySymbol = new Map();
         this.byToken = new Map();
+        this.options = new Map();
+        this.spotByUnderlying = new Map();
         for (const symbol of this.symbols) {
             this.bySymbol.set(symbol.symbol.toUpperCase(), symbol);
             this.byToken.set(`${symbol.exchangeType}:${symbol.token}`, symbol);
+            if (symbol.name && symbol.expiry && OPTION_TYPES.has(symbol.instrumentType)
+                && (symbol.exchange === 'NFO' || symbol.exchange === 'BFO')) this.indexOption(symbol);
         }
+        for (const expiries of this.options.values()) {
+            for (const contracts of expiries.values()) contracts.sort((a, b) => (a.strike ?? 0) - (b.strike ?? 0));
+        }
+    }
+
+    indexOption(symbol) {
+        const expiry = symbol.expiry.toUpperCase();
+        if (!this.options.has(symbol.name)) this.options.set(symbol.name, new Map());
+        const expiries = this.options.get(symbol.name);
+        if (!expiries.has(expiry)) expiries.set(expiry, []);
+        expiries.get(expiry).push(symbol);
     }
 }

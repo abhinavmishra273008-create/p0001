@@ -120,6 +120,61 @@ export class OptionChainService {
         return result;
     }
 
+    /** The broker connection, or null while there is none. */
+    async connectedSdk() {
+        try {
+            await this.sessionManager.getValidSession();
+            return this.sessionManager.getSdk();
+        } catch (err) {
+            logInfo('Option chain session note', { message: err?.message });
+            return null;
+        }
+    }
+
+    /**
+     * Angel's Greeks for every strike of one expiry, asked at most once a minute.
+     * Resolves to { byContract: Map('24500:CE' -> { iv, delta, theta, gamma, vega, volume }), pcr }.
+     */
+    async loadGreeks(underlying, expiry) {
+        const cacheKey = `${underlying}:${expiry}`;
+        const cached = this.greeksCache.get(cacheKey);
+        if (cached && Date.now() - cached.timestamp < 60_000) return cached;
+        const sdk = await this.connectedSdk();
+        if (!sdk) return cached || { byContract: new Map(), pcr: null };
+
+        const [greeksRes, pcrRes] = await Promise.allSettled([
+            brokerCall('optionGreek', () => sdk.optionGreek({ name: underlying, expirydate: expiry }), {
+                retryable: true,
+                dedupeKey: `greek:${cacheKey}`,
+                cacheTtlMs: 60_000
+            }),
+            brokerCall('unspecifiedRead', () => sdk.putCallRatio(), {
+                retryable: true,
+                dedupeKey: 'pcr',
+                cacheTtlMs: 60_000
+            })
+        ]);
+        const greeks = { byContract: new Map(), pcr: null, timestamp: Date.now() };
+        if (greeksRes.status === 'fulfilled' && Array.isArray(greeksRes.value?.data)) {
+            for (const item of greeksRes.value.data) {
+                greeks.byContract.set(`${parseFloat(item.strikePrice || 0)}:${item.optionType?.toUpperCase()}`, {
+                    iv: parseFloat(item.impliedVolatility || 0),
+                    delta: parseFloat(item.delta || 0),
+                    theta: parseFloat(item.theta || 0),
+                    gamma: parseFloat(item.gamma || 0),
+                    vega: parseFloat(item.vega || 0),
+                    volume: parseFloat(item.tradeVolume || 0)
+                });
+            }
+        }
+        if (pcrRes.status === 'fulfilled' && Array.isArray(pcrRes.value?.data)) {
+            const match = pcrRes.value.data.find((x) => x.tradingSymbol?.includes(underlying));
+            if (match?.pcr) greeks.pcr = parseFloat(match.pcr);
+        }
+        this.greeksCache.set(cacheKey, greeks);
+        return greeks;
+    }
+
     async getOptionChain(underlying = 'NIFTY', requestedExpiry = '', strikeRange = 12) {
         const targetUnderlying = underlying.trim().toUpperCase();
         const expiries = this.getExpiries(targetUnderlying);
@@ -176,72 +231,8 @@ export class OptionChainService {
 
         const now = Date.now();
         const cacheKey = `${targetUnderlying}:${selectedExpiry}`;
-
-        // Fetch official Angel One Option Greeks & PCR (cached for 60s)
-        let officialGreeksMap = new Map();
-        let brokerPcr = null;
-        const cachedGreeks = this.greeksCache.get(cacheKey);
-        let sdk = null;
-
-        try {
-            await this.sessionManager.getValidSession();
-            sdk = this.sessionManager.getSdk();
-        } catch (err) {
-            logInfo('Option chain session note', { message: err?.message });
-        }
-
-        if (cachedGreeks && now - cachedGreeks.timestamp < 60_000) {
-            officialGreeksMap = cachedGreeks.officialGreeksMap;
-            brokerPcr = cachedGreeks.brokerPcr;
-        } else if (sdk) {
-            try {
-                const [greeksRes, pcrRes] = await Promise.allSettled([
-                    brokerCall('optionGreek', () => sdk.optionGreek({ name: targetUnderlying, expirydate: selectedExpiry }), {
-                        retryable: true,
-                        dedupeKey: `greek:${cacheKey}`,
-                        cacheTtlMs: 60_000
-                    }),
-                    brokerCall('unspecifiedRead', () => sdk.putCallRatio(), {
-                        retryable: true,
-                        dedupeKey: 'pcr',
-                        cacheTtlMs: 60_000
-                    })
-                ]);
-
-                if (greeksRes.status === 'fulfilled' && Array.isArray(greeksRes.value?.data)) {
-                    for (const item of greeksRes.value.data) {
-                        const key = `${parseFloat(item.strikePrice || 0)}:${item.optionType?.toUpperCase()}`;
-                        officialGreeksMap.set(key, {
-                            iv: parseFloat(item.impliedVolatility || 0),
-                            delta: parseFloat(item.delta || 0),
-                            theta: parseFloat(item.theta || 0),
-                            gamma: parseFloat(item.gamma || 0),
-                            vega: parseFloat(item.vega || 0),
-                            volume: parseFloat(item.tradeVolume || 0)
-                        });
-                    }
-                }
-
-                if (pcrRes.status === 'fulfilled' && Array.isArray(pcrRes.value?.data)) {
-                    const match = pcrRes.value.data.find(x => x.tradingSymbol?.includes(targetUnderlying));
-                    if (match?.pcr) {
-                        brokerPcr = parseFloat(match.pcr);
-                    }
-                }
-
-                this.greeksCache.set(cacheKey, {
-                    officialGreeksMap,
-                    brokerPcr,
-                    timestamp: now
-                });
-            } catch (err) {
-                if (cachedGreeks) {
-                    officialGreeksMap = cachedGreeks.officialGreeksMap;
-                    brokerPcr = cachedGreeks.brokerPcr;
-                }
-                logInfo('Option Greeks API note: Using real-time calculation model', { message: err?.message });
-            }
-        }
+        const { byContract: officialGreeksMap, pcr: brokerPcr } = await this.loadGreeks(targetUnderlying, selectedExpiry);
+        const sdk = await this.connectedSdk();
 
         // Fetch live spot quote if not in live WebSocket ticks
         const quoteCacheEntry = this.quoteCache.get(cacheKey);

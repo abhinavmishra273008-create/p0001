@@ -87,18 +87,29 @@ function tradeBarTimestamp(trade, candleInterval) {
     return bucketTime(Number(trade?.time) || Date.now(), candleInterval);
 }
 
+/** Buys and sells of the trade list, one row per trade. A trade that was sold in parts gets one exit at the average price. */
 function pairRoundTrips(symbolTrades) {
     const trips = [];
     for (const t of symbolTrades) {
-        if (t.reason === 'ENTRY') {
+        if (!t.exitReason) {
             trips.push({ entry: t, exit: null });
-        } else {
-            const open = [...trips].reverse().find((r) => !r.exit);
-            if (open) open.exit = t;
-            else trips.push({ entry: null, exit: t });
+            continue;
         }
+        const trip = trips.find((r) => r.entry?.tradeId && r.entry.tradeId === t.tradeId);
+        if (!trip) trips.push({ entry: null, exit: t });
+        else trip.exit = trip.exit ? joinExits(trip.exit, t) : t;
     }
     return trips;
+}
+
+/** What a sale earned after charges, or null when its price is not known. */
+const netPnlOf = (exit) => (Number.isFinite(exit?.netPnl ?? NaN) ? exit.netPnl : null);
+
+function joinExits(a, b) {
+    const quantity = a.quantity + b.quantity;
+    const price = a.price > 0 && b.price > 0 ? ((a.price * a.quantity) + (b.price * b.quantity)) / quantity : null;
+    const sum = (key) => (a[key] == null || b[key] == null ? null : a[key] + b[key]);
+    return { ...b, quantity, price, fillPrice: price ?? 'UNKNOWN', pnl: sum('pnl'), grossPnl: sum('grossPnl'), charges: sum('charges'), netPnl: sum('netPnl') };
 }
 
 const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
@@ -193,9 +204,10 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
     const summaryMovePts = summaryInitialPrice > 0 && summaryRefEndPrice > 0
         ? summaryRefEndPrice - summaryInitialPrice
         : null;
-    const summaryNetPnl = summaryMovePts != null && summaryQty > 0
-        ? summaryMovePts * summaryQty
-        : pnl;
+    // After charges once the trade is closed; an open one has only its price move.
+    const summaryNetPnl = !position && latestTrip?.exit
+        ? netPnlOf(latestTrip.exit)
+        : (summaryMovePts != null && summaryQty > 0 ? summaryMovePts * summaryQty : pnl);
 
     return (
         <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
@@ -342,9 +354,9 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
                             {roundTrips.map((trip, idx) => {
                                 const qty = Number(trip.entry?.quantity || trip.exit?.quantity || 0);
                                 const entryPx = trip.entry ? Number(trip.entry.price) : null;
-                                const exitPx = trip.exit ? Number(trip.exit.price) : (position && ltp > 0 ? ltp : null);
+                                const exitPx = trip.exit ? (Number(trip.exit.price) || null) : (position && ltp > 0 ? ltp : null);
                                 const movePts = entryPx != null && exitPx != null ? exitPx - entryPx : null;
-                                const tripPnl = movePts != null && qty > 0 ? movePts * qty : null;
+                                const tripPnl = trip.exit ? netPnlOf(trip.exit) : (movePts != null && qty > 0 ? movePts * qty : null);
                                 return (
                                     <tr key={`${trip.entry?.time || ''}-${trip.exit?.time || ''}-${idx}`} className="border-t border-slate-800 text-slate-300">
                                         <td className="py-1 pr-2 text-slate-500">{idx + 1}</td>
@@ -353,7 +365,7 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
                                         </td>
                                         <td className="py-1 pr-2 font-mono">
                                             {trip.exit
-                                                ? `${formatTime(trip.exit.time)} @ ₹${Number(trip.exit.price).toFixed(2)}`
+                                                ? `${formatTime(trip.exit.time)} ${exitPx ? `@ ₹${exitPx.toFixed(2)}` : '(price not known)'}`
                                                 : <span className="font-sans font-semibold text-emerald-400">OPEN{ltp > 0 ? ` (₹${ltp.toFixed(2)})` : ''}</span>}
                                         </td>
                                         <td className={`py-1 pr-2 font-mono font-semibold ${movePts == null ? 'text-slate-500' : movePts >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
@@ -362,6 +374,7 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
                                         <td className="py-1 pr-2 text-slate-400">{trip.exit ? exitReasonText(trip.exit.reason) : 'Active'}</td>
                                         <td className={`py-1 text-right font-mono font-semibold ${tripPnl == null ? 'text-slate-500' : tripPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                                             {tripPnl == null ? '—' : `${tripPnl >= 0 ? '+' : ''}₹${tripPnl.toFixed(2)}`}
+                                            {tripPnl != null && !trip.exit && <span className="block font-sans text-[10px] font-normal text-slate-500">before charges</span>}
                                         </td>
                                     </tr>
                                 );

@@ -1,30 +1,33 @@
-// Backend raw tick, quote, trade, exit & gap recorder for deterministic replay.
+// Records the live prices of the CE and PE that Algo 2 runs on, from the Start button to the Stop button of the
+// Replay Lab (at the latest until 15:40 IST). Nothing starts by itself. Trades are not recorded.
 //
-// Auto-records during Indian market hours (09:15-15:30 IST, Mon-Fri) when
-// `autoMarketHours: true` (default in server.js), OR whenever manually toggled on
-// or forced via TICK_RECORD=true. Every opened contract (option chain, CE, PE,
-// chart, watchlist) is pinned and persisted to disk so recording continues
-// seamlessly across browser tab closes, page refreshes, screen locks, and feed
-// reconnects.
+// The backend records, so a closed browser does not matter. After a restart of the app the recording goes on.
 //
-// One JSON line per event in .data/ticks/<SYMBOL>-<IST date>.jsonl:
+// One recording is one file, .data/ticks/Algo2-<IST date>-<time>.jsonl, with one JSON line per event:
+//   META:  { type:'META', startedAt, ist, contracts:[{ symbol, token, exchange, exchangeType, strike, expiry, optionType }] }
 //   TICK:  { type:'TICK', rt, ist, et, lt, ltp, bid, ask, oi, v, q, seq, sym, tok, ex, xt, strike, expiry, opt }
 //   GAP:   { type:'GAP', rt, ist, sym, fromMs, toMs, durationMs, reason }   (never fake data!)
-//   TRADE / EXIT: { type:'TRADE'|'EXIT', rt, ist, sym, strike, expiry, opt, strategyId, tradeId, side, quantity, fillPrice, triggerPrice, pnl, grossPnl, charges, netPnl, exitReason }
-import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { toEpochMs } from './candleAggregator.js';
+import { writeFileAtomic } from '../services/atomicFile.js';
 import { extractBidAskFromTick } from '../services/optionStrikeService.js';
-import { logError } from '../logger.js';
+import { logError, logInfo } from '../logger.js';
 
-const MAX_PINNED = 120;
+const SESSION_PREFIX = 'Algo2';
 const FLUSH_MS = 1_000;
 const STATE_SAVE_THROTTLE_MS = 30_000;
+const CONTRACT_CHECK_MS = 5_000;
 const MAX_BUFFERED_LINES = 5_000;
 const DEFAULT_GAP_THRESHOLD_MS = 10_000;
 const IST_OFFSET_MS = 19_800_000;
 const MARKET_OPEN_MIN = 9 * 60 + 15; // 09:15 IST
-const MARKET_CLOSE_MIN = 15 * 60 + 30; // 15:30 IST
+// The exchange closes at 15:30; prices still come until 15:40.
+const RECORDING_END_MIN = 15 * 60 + 40; // 15:40 IST
+// Enough of the end of a file to find the last tick of each contract.
+const FILE_TAIL_BYTES = 256 * 1024;
+const FILE_HEAD_BYTES = 16 * 1024;
+const FEED_DOWN = ['DISCONNECTED', 'RECONNECTING', 'STALE', 'DEGRADED'];
 
 export function istDate(ms) {
     return new Date(Number(ms) + IST_OFFSET_MS).toISOString().slice(0, 10);
@@ -39,19 +42,15 @@ export function isWithinIstMarketHours(ms = Date.now()) {
     const day = shifted.getUTCDay(); // 0=Sun .. 6=Sat
     if (day === 0 || day === 6) return false;
     const minutes = shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
-    return minutes >= MARKET_OPEN_MIN && minutes <= MARKET_CLOSE_MIN;
+    return minutes >= MARKET_OPEN_MIN && minutes < RECORDING_END_MIN;
 }
 
-export function parseRecordingMeta(name, type = 'ticks') {
+/** Name of a recording: Algo2-<date>-<time>.jsonl, or <SYMBOL>-<date>.jsonl for the older files of one contract. */
+export function parseRecordingMeta(name) {
     const clean = String(name || '');
-    if (type === 'ticks') {
-        const match = /^(.+)-(\d{4}-\d{2}-\d{2})\.jsonl$/i.exec(clean);
-        if (match) return { contract: match[1], date: match[2] };
-        return { contract: clean.replace(/\.jsonl$/i, ''), date: null };
-    }
-    const snapMatch = /^(.+)-(\d{4}-\d{2}-\d{2})T.*\.json$/i.exec(clean);
-    if (snapMatch) return { contract: snapMatch[1], date: snapMatch[2] };
-    return { contract: clean.replace(/\.json$/i, ''), date: null };
+    const match = /^(.+?)-(\d{4}-\d{2}-\d{2})(?:-(\d{2})(\d{2})(\d{2}))?\.jsonl$/i.exec(clean);
+    if (!match) return { contract: clean.replace(/\.jsonl$/i, ''), date: null, time: null };
+    return { contract: match[1], date: match[2], time: match[3] ? `${match[3]}:${match[4]}:${match[5]}` : null };
 }
 
 /**
@@ -79,10 +78,6 @@ export function extractOptionMeta(ref = {}, fallbackSymbol = '') {
     return { strike, expiry: expiry || null, opt };
 }
 
-function safeName(symbol) {
-    return String(symbol || 'UNKNOWN').replace(/[^A-Za-z0-9._-]/g, '_');
-}
-
 const numOrNull = (value) => {
     if (value === null || value === undefined || value === '') return null;
     const n = Number(value);
@@ -90,37 +85,41 @@ const numOrNull = (value) => {
 };
 
 export class TickRecorder {
+    /**
+     * @param {object} opts
+     * @param {Function} [opts.getContracts] - the CE and PE Algo 2 runs on now: { contracts, problem }, `problem` is
+     *   the text for the screen when there is nothing to record
+     * @param {Function} [opts.onContractsChange] - the recorded contracts changed: their prices must be subscribed
+     */
     constructor({
         dir = path.join(process.cwd(), '.data', 'ticks'),
-        enabled = false,
-        autoMarketHours = false,
         gapThresholdMs = DEFAULT_GAP_THRESHOLD_MS,
         stateFile = null,
-        onStatusChange = null
+        getContracts = async () => ({ contracts: [], problem: null }),
+        onStatusChange = null,
+        onContractsChange = null
     } = {}) {
         this.dir = dir;
-        this.forcedOn = Boolean(enabled);
-        this.enabled = Boolean(enabled);
-        this.autoMarketHours = Boolean(autoMarketHours);
         this.gapThresholdMs = Math.max(1_000, Number(gapThresholdMs) || DEFAULT_GAP_THRESHOLD_MS);
         this.stateFile = stateFile;
-        this.onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : null;
-        this.pinned = []; // [{ symbol, token, exchange, exchangeType, strike, expiry, optionType }]
-        this.startedAt = this.enabled ? Date.now() : null;
-        this.recordedTicks = 0;
-        this.recordedTrades = 0;
-        this.gapsLogged = 0;
-        this.lastTickAt = null;
+        this.getContracts = getContracts;
+        this.onStatusChange = onStatusChange;
+        this.onContractsChange = onContractsChange;
+        // The running recording: { file, startedAt, endAt, contracts, ticks, gaps }, null while nothing is recorded.
+        this.session = null;
+        this.lastStop = null; // { file, at, reason, ticks } of the last recording
         this.lastSavedAt = null;
         this.lastStatePersistedAt = 0;
         this.feedState = 'LIVE';
         this.disconnectStartedAt = null;
         this.lastTickBySymbol = new Map(); // sym -> ms
+        this.lastTickBeforeStart = new Map(); // sym -> ms, from the file, after a restart of the app
         this.buffers = new Map(); // file name -> lines[]
         this.buffered = 0;
         this.timer = null;
-        this.marketClockTimer = null;
-        this.lastClockActive = null;
+        this.clock = null;
+        this.lastContractCheck = 0;
+        this.starting = false;
         this.writing = Promise.resolve();
         this.stateWriteQueue = Promise.resolve();
         this.dirReady = null;
@@ -128,209 +127,213 @@ export class TickRecorder {
         this.lastError = null;
     }
 
-    /** True if recording should accept events at `nowMs` (manual ON, forced ON, or 09:15-15:30 IST auto). */
     isActiveAt(nowMs = Date.now()) {
-        if (this.forcedOn || this.enabled) return true;
-        if (this.autoMarketHours && isWithinIstMarketHours(nowMs)) return true;
-        return false;
+        return Boolean(this.session) && nowMs < this.session.endAt;
     }
 
-    /** User-facing status: 'Recording' | 'Reconnecting' | 'Stopped'. */
-    getDisplayStatus(nowMs = Date.now()) {
-        if (!this.isActiveAt(nowMs)) return 'Stopped';
-        const state = String(this.feedState || 'LIVE').toUpperCase();
-        if (['RECONNECTING', 'DISCONNECTED', 'STALE', 'DEGRADED', 'CONNECTING'].includes(state)) {
-            return 'Reconnecting';
-        }
-        return 'Recording';
-    }
+    // ---------------------------------------------------------------- start and stop
 
-    notifyStatusChange(nowMs = Date.now()) {
-        if (this.onStatusChange) {
-            try {
-                this.onStatusChange(this.getState(nowMs));
-            } catch {
-                // ignore listener failure
-            }
-        }
-    }
-
-    /**
-     * Watches IST market-hours transitions (09:15 open & 15:30 close).
-     * Fixes the bug where contracts pinned before 09:15 IST were never subscribed at market open,
-     * and ensures buffered ticks are flushed immediately at 15:30 IST close.
-     */
-    startMarketHoursClock(onTransition = null, intervalMs = 15_000) {
-        this.stopMarketHoursClock();
-        this.lastClockActive = this.isActiveAt(Date.now());
-        this.marketClockTimer = setInterval(() => {
-            const now = Date.now();
-            const active = this.isActiveAt(now);
-            if (active !== this.lastClockActive) {
-                this.lastClockActive = active;
-                if (active) {
-                    if (!this.startedAt) this.startedAt = now;
-                    onTransition?.('OPEN', this.getState(now));
-                } else {
-                    void this.flush().finally(() => {
-                        void this.persistState();
-                        onTransition?.('CLOSE', this.getState(Date.now()));
-                    });
-                }
-                this.notifyStatusChange(now);
-            }
-        }, Math.max(1_000, Number(intervalMs) || 15_000));
-        this.marketClockTimer.unref?.();
-    }
-
-    stopMarketHoursClock() {
-        if (this.marketClockTimer) {
-            clearInterval(this.marketClockTimer);
-            this.marketClockTimer = null;
-        }
-    }
-
-    /** Restore the saved on/off switch and pinned contracts (call once at startup). */
-    async loadState() {
-        if (!this.stateFile) return this.getState();
+    /** The Start button. Throws an error with a text for the screen when nothing can be recorded now. */
+    async start() {
+        if (this.session || this.starting) throw refused('A recording is already running.', 409);
+        const closed = closedText(Date.now());
+        if (closed) throw refused(closed);
+        this.starting = true;
         try {
-            const saved = JSON.parse(await readFile(this.stateFile, 'utf8'));
-            this.pinned = normalizePinned(saved?.pinned);
-            if (saved?.enabled === true && !this.enabled) {
-                this.enabled = true;
-                this.startedAt = Number(saved.startedAt) || Date.now();
-            }
-            if (Number(saved?.lastSavedAt) > 0) this.lastSavedAt = Number(saved.lastSavedAt);
-        } catch {
-            // nothing saved yet
-        }
-        return this.getState();
-    }
-
-    persistState() {
-        if (!this.stateFile) return Promise.resolve();
-        this.stateWriteQueue = this.stateWriteQueue.then(async () => {
-            try {
-                await mkdir(path.dirname(this.stateFile), { recursive: true });
-                const tmp = `${this.stateFile}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
-                await writeFile(tmp, JSON.stringify({
-                    enabled: this.enabled,
-                    startedAt: this.startedAt,
-                    lastSavedAt: this.lastSavedAt,
-                    pinned: this.pinned,
-                    updatedAt: new Date().toISOString()
-                }, null, 2), 'utf8');
-                await rename(tmp, this.stateFile);
-                this.lastStatePersistedAt = Date.now();
-            } catch (err) {
-                this.errors += 1;
-                this.lastError = err instanceof Error ? err.message : String(err);
-                logError('TickRecorder failed to persist recorder-state.json', { error: this.lastError });
-            }
-        });
-        return this.stateWriteQueue;
-    }
-
-    /**
-     * Pin one or more opened contracts (option chain, CE, PE, chart, watchlist) so backend
-     * recording continues even after tab close, refresh, screen lock, or WebSocket reconnect.
-     * Uses LRU rotation at MAX_PINNED so newly opened views are never silently dropped.
-     */
-    pinContract(instrument) {
-        if (!instrument?.symbol) return false;
-        return this.pinContracts([instrument]) > 0;
-    }
-
-    pinContracts(instruments = []) {
-        let changed = 0;
-        for (const item of Array.isArray(instruments) ? instruments : []) {
-            const normalized = normalizePinItem(item);
-            if (!normalized) continue;
-            const upper = normalized.symbol.toUpperCase();
-            const existingIdx = this.pinned.findIndex((p) => p.symbol.toUpperCase() === upper);
-            if (existingIdx >= 0) {
-                // Refresh only non-empty metadata fields (never erase a valid token/exchange!) & move to MRU tail
-                const prev = this.pinned[existingIdx];
-                const merged = {
-                    ...prev,
-                    ...(normalized.token ? { token: normalized.token } : {}),
-                    ...(normalized.exchange ? { exchange: normalized.exchange } : {}),
-                    ...(normalized.exchangeType != null ? { exchangeType: normalized.exchangeType } : {}),
-                    ...(normalized.strike != null ? { strike: normalized.strike } : {}),
-                    ...(normalized.expiry ? { expiry: normalized.expiry } : {}),
-                    ...(normalized.optionType ? { optionType: normalized.optionType } : {})
-                };
-                this.pinned.splice(existingIdx, 1);
-                this.pinned.push(merged);
-                continue;
-            }
-            if (this.pinned.length >= MAX_PINNED) {
-                this.pinned.shift(); // Evict oldest unused pin so new views always record
-            }
-            this.pinned.push(normalized);
-            changed += 1;
-        }
-        if (changed > 0) void this.persistState();
-        return changed;
-    }
-
-    /**
-     * Toggle manual recording. By default, any passed `pinned` list is MERGED into
-     * existing pins so toggling recording on/off never wipes out already-opened option
-     * chain / CE / PE / chart subscriptions (pass `{ replacePinned: true }` to overwrite).
-     */
-    async setEnabled(enabled, pinned = undefined, { replacePinned = false } = {}) {
-        const next = Boolean(enabled) || this.forcedOn;
-        if (pinned !== undefined) {
-            if (replacePinned) {
-                this.pinned = normalizePinned(pinned);
-            } else if (Array.isArray(pinned) && pinned.length > 0) {
-                this.pinContracts(pinned);
-            }
-        }
-        if (next && !this.enabled) {
-            this.startedAt = Date.now();
-            this.recordedTicks = 0;
-        }
-        this.enabled = next;
-        if (!next) {
-            this.startedAt = null;
-            await this.flush();
+            const { contracts: found, problem } = await this.getContracts();
+            if (problem) throw refused(problem);
+            const contracts = normalizeContracts(found);
+            const now = Date.now();
+            this.lastTickBySymbol.clear();
+            this.lastTickBeforeStart.clear();
+            this.lastContractCheck = now;
+            this.session = {
+                file: `${SESSION_PREFIX}-${istDate(now)}-${istTimestamp(now).slice(11, 19).replace(/:/g, '')}.jsonl`,
+                startedAt: now,
+                endAt: recordingEndMs(now),
+                contracts,
+                ticks: 0,
+                gaps: 0
+            };
+            logInfo('Recording started', { file: this.session.file, contracts: contracts.map((c) => c.symbol) });
+        } finally {
+            this.starting = false;
         }
         await this.persistState();
+        this.onContractsChange?.();
         this.notifyStatusChange();
         return this.getState();
     }
 
-    /** Instruments to keep subscribed so their ticks are recorded even with all tabs closed. */
-    getPinnedInstruments(nowMs = Date.now()) {
-        return this.isActiveAt(nowMs) ? this.pinned.slice() : [];
+    /** The Stop button, and 15:40. */
+    async stop(reason = 'BUTTON') {
+        const { session } = this;
+        if (!session) return this.getState();
+        this.session = null;
+        this.lastStop = { file: session.file, at: Date.now(), reason, ticks: session.ticks };
+        logInfo('Recording stopped', this.lastStop);
+        await this.flush();
+        await this.persistState();
+        this.onContractsChange?.();
+        this.notifyStatusChange();
+        return this.getState();
+    }
+
+    /** Stops the recording at 15:40 and adds the new contracts when the strike of Algo 2 changes. */
+    startClock() {
+        this.stopClock();
+        this.clock = setInterval(() => {
+            if (!this.session) return;
+            const now = Date.now();
+            if (now >= this.session.endAt) void this.stop('END_OF_DAY');
+            else if (now - this.lastContractCheck >= CONTRACT_CHECK_MS) void this.addNewContracts(now);
+        }, 1_000);
+        this.clock.unref?.();
+    }
+
+    stopClock() {
+        clearInterval(this.clock);
+        this.clock = null;
+    }
+
+    async addNewContracts(nowMs = Date.now()) {
+        this.lastContractCheck = nowMs;
+        const { session } = this;
+        try {
+            const known = new Set(session.contracts.map((c) => c.symbol));
+            const added = normalizeContracts((await this.getContracts()).contracts).filter((c) => !known.has(c.symbol));
+            if (added.length === 0 || this.session !== session) return;
+            session.contracts = [...session.contracts, ...added];
+            logInfo('Recording: contracts added', { contracts: added.map((c) => c.symbol) });
+            // Before the first price the file does not exist yet; its first line then names all contracts.
+            if (session.ticks > 0) this.writeHeader();
+            void this.persistState();
+            this.onContractsChange?.();
+            this.notifyStatusChange();
+        } catch (error) {
+            this.fail('TickRecorder could not read the contracts of Algo 2', error);
+        }
+    }
+
+    /** Contracts whose prices must keep coming while the recording runs, also with the browser closed. */
+    getRecordedInstruments(nowMs = Date.now()) {
+        return this.isActiveAt(nowMs) ? this.session.contracts.slice() : [];
+    }
+
+    // ---------------------------------------------------------------- status
+
+    /** User-facing status: 'Recording' | 'Reconnecting' | 'Stopped'. */
+    getDisplayStatus(nowMs = Date.now()) {
+        if (!this.isActiveAt(nowMs)) return 'Stopped';
+        return FEED_DOWN.includes(this.feedState) || this.feedState === 'CONNECTING' ? 'Reconnecting' : 'Recording';
     }
 
     getState(nowMs = Date.now()) {
-        const active = this.isActiveAt(nowMs);
+        const { session } = this;
         return {
-            recording: active,
-            manualEnabled: this.enabled,
-            autoMarketHours: this.autoMarketHours,
+            recording: this.isActiveAt(nowMs),
             displayStatus: this.getDisplayStatus(nowMs),
             feedState: this.feedState,
-            forcedOn: this.forcedOn,
-            startedAt: this.startedAt,
-            recordedTicks: this.recordedTicks,
-            recordedTrades: this.recordedTrades,
-            gapsLogged: this.gapsLogged,
-            lastTickAt: this.lastTickAt,
+            file: session?.file || null,
+            startedAt: session?.startedAt || null,
+            contracts: session?.contracts.map(({ symbol, optionType, strike }) => ({ symbol, opt: optionType || null, strike: strike ?? null })) || [],
+            recordedTicks: session?.ticks || 0,
+            gapsLogged: session?.gaps || 0,
+            lastStop: this.lastStop,
             lastSavedAt: this.lastSavedAt,
-            pinned: this.pinned.slice(),
             buffered: this.buffered,
             errors: this.errors,
             lastError: this.lastError
         };
     }
 
-    fileFor(symbol, ms) {
-        return `${safeName(symbol)}-${istDate(ms)}.jsonl`;
+    notifyStatusChange(nowMs = Date.now()) {
+        try {
+            this.onStatusChange?.(this.getState(nowMs));
+        } catch {
+            // a screen that cannot be told must not stop the recording
+        }
+    }
+
+    fail(text, error) {
+        this.errors += 1;
+        this.lastError = error instanceof Error ? error.message : String(error);
+        logError(text, { error: this.lastError });
+    }
+
+    // ---------------------------------------------------------------- restart of the app
+
+    /** Goes on with the recording that ran when the app stopped (call once at startup). */
+    async loadState() {
+        if (!this.stateFile) return this.getState();
+        try {
+            const saved = JSON.parse(await readFile(this.stateFile, 'utf8'));
+            if (Number(saved?.lastSavedAt) > 0) this.lastSavedAt = Number(saved.lastSavedAt);
+            this.lastStop = saved?.lastStop || null;
+            const session = saved?.session;
+            if (session?.file && Date.now() < Number(session.endAt)) {
+                this.session = { ...session, contracts: normalizeContracts(session.contracts) };
+                await this.loadLastTicks();
+                logInfo('Recording goes on after a restart', { file: session.file });
+            } else if (session?.file) {
+                this.lastStop = { file: session.file, at: Number(session.endAt), reason: 'END_OF_DAY', ticks: session.ticks };
+                await this.persistState();
+            }
+        } catch {
+            // nothing saved yet
+        }
+        return this.getState();
+    }
+
+    /** The last tick of each contract in the file: the time the app was off is a gap of the recording. */
+    async loadLastTicks() {
+        try {
+            const file = await open(path.join(this.dir, this.session.file), 'r+');
+            try {
+                const { size } = await file.stat();
+                const length = Math.min(size, FILE_TAIL_BYTES);
+                const { buffer } = await file.read(Buffer.alloc(length), 0, length, size - length);
+                // A crash can cut the last line: the next one must not be joined to it.
+                if (length > 0 && buffer[length - 1] !== 10) await file.write('\n', size);
+                for (const line of buffer.toString('utf8').split('\n')) {
+                    // The first line of the piece and the last one of a crash may be cut.
+                    if (!line.startsWith('{"type":"TICK"') || !line.trimEnd().endsWith('}')) continue;
+                    const { sym, rt } = JSON.parse(line);
+                    this.lastTickBeforeStart.set(sym, rt);
+                }
+            } finally {
+                await file.close();
+            }
+        } catch (error) {
+            if (error?.code === 'ENOENT') this.session.ticks = 0; // stopped before the first price was saved
+            else this.fail('TickRecorder could not read the last ticks of the recording', error);
+        }
+    }
+
+    persistState() {
+        if (!this.stateFile) return Promise.resolve();
+        this.stateWriteQueue = this.stateWriteQueue.then(async () => {
+            try {
+                await writeFileAtomic(this.stateFile, JSON.stringify({
+                    session: this.session,
+                    lastStop: this.lastStop,
+                    lastSavedAt: this.lastSavedAt,
+                    updatedAt: new Date().toISOString()
+                }, null, 2));
+                this.lastStatePersistedAt = Date.now();
+            } catch (error) {
+                this.fail('TickRecorder failed to persist recorder-state.json', error);
+            }
+        });
+        return this.stateWriteQueue;
+    }
+
+    // ---------------------------------------------------------------- lines of the file
+
+    /** The first line of a recording: which contracts it holds. Written again when one is added. */
+    writeHeader() {
+        const { file, startedAt, contracts } = this.session;
+        this.enqueueLine(file, { type: 'META', startedAt, ist: istTimestamp(startedAt), contracts });
     }
 
     enqueueLine(file, payload) {
@@ -348,111 +351,58 @@ export class TickRecorder {
         }
     }
 
-    /** Track feed disconnects/reconnects and log explicit GAP entries (never fake data). */
-    recordFeedState(nextState, nowMs = Date.now()) {
-        const upper = String(nextState || 'LIVE').toUpperCase();
-        const prev = String(this.feedState || 'LIVE').toUpperCase();
-        this.feedState = upper;
-        const isDown = ['DISCONNECTED', 'RECONNECTING', 'STALE', 'DEGRADED'].includes(upper);
-        const wasDown = ['DISCONNECTED', 'RECONNECTING', 'STALE', 'DEGRADED'].includes(prev);
+    writeGap(sym, fromMs, toMs, reason) {
+        this.session.gaps += 1;
+        this.enqueueLine(this.session.file, { type: 'GAP', rt: toMs, ist: istTimestamp(toMs), sym, fromMs, toMs, durationMs: toMs - fromMs, reason });
+        // The next gap starts here.
+        this.lastTickBySymbol.set(sym, toMs);
+        this.lastTickBeforeStart.delete(sym);
+    }
 
-        if (isDown && !this.disconnectStartedAt) {
-            this.disconnectStartedAt = Number(nowMs);
-        } else if (!isDown && wasDown && this.disconnectStartedAt) {
-            const fromMs = this.disconnectStartedAt;
+    /** A time without a connection is written as a gap (never fake data). */
+    recordFeedState(nextState, nowMs = Date.now()) {
+        const next = String(nextState || 'LIVE').toUpperCase();
+        const prev = this.feedState;
+        this.feedState = next;
+        if (FEED_DOWN.includes(next)) {
+            this.disconnectStartedAt ??= nowMs;
+        } else if (this.disconnectStartedAt) {
+            const downSince = this.disconnectStartedAt;
             this.disconnectStartedAt = null;
-            if (this.isActiveAt(nowMs) && nowMs > fromMs) {
-                const targets = new Set([
-                    ...this.lastTickBySymbol.keys(),
-                    ...this.pinned.map((p) => p.symbol)
-                ]);
-                for (const sym of targets) {
-                    this.gapsLogged += 1;
-                    this.enqueueLine(this.fileFor(sym, nowMs), {
-                        type: 'GAP',
-                        rt: Number(nowMs),
-                        ist: istTimestamp(nowMs),
-                        sym,
-                        fromMs,
-                        toMs: Number(nowMs),
-                        durationMs: Number(nowMs) - fromMs,
-                        reason: 'FEED_DISCONNECT'
-                    });
+            if (this.isActiveAt(nowMs) && this.session.ticks > 0) {
+                for (const { symbol } of this.session.contracts) {
+                    const before = this.lastTickBeforeStart.get(symbol);
+                    const last = before || this.lastTickBySymbol.get(symbol);
+                    if (last) this.writeGap(symbol, Math.min(last, downSince), nowMs, before ? 'APP_RESTART' : 'FEED_DISCONNECT');
                 }
             }
         }
-        if (upper !== prev) this.notifyStatusChange(nowMs);
+        if (next !== prev) this.notifyStatusChange(nowMs);
     }
 
-    /** Record a trade entry or exit event (including P&L and exit reason) alongside ticks. */
-    recordTradeEvent(event, nowMs = Date.now()) {
-        if (!this.isActiveAt(nowMs) || !event?.symbol) return;
-        try {
-            const sym = String(event.symbol).toUpperCase();
-            const ts = Number(event.fillAt || event.time || nowMs);
-            const side = String(event.side || 'BUY').toUpperCase();
-            const pinMeta = this.pinned.find((p) => p.symbol.toUpperCase() === sym) || {};
-            const { strike, expiry, opt } = extractOptionMeta({ ...pinMeta, ...event }, sym);
-            this.recordedTrades += 1;
-            this.enqueueLine(this.fileFor(sym, ts), {
-                type: side === 'SELL' ? 'EXIT' : 'TRADE',
-                rt: ts,
-                ist: istTimestamp(ts),
-                sym,
-                strike,
-                expiry,
-                opt,
-                strategyId: event.strategyId || null,
-                tradeId: event.tradeId || null,
-                side,
-                quantity: numOrNull(event.quantity),
-                fillPrice: event.fillPrice === 'UNKNOWN' ? 'UNKNOWN' : numOrNull(event.fillPrice ?? event.price),
-                triggerPrice: numOrNull(event.triggerPrice),
-                pnl: numOrNull(event.netPnl ?? event.pnl),
-                grossPnl: numOrNull(event.grossPnl),
-                charges: numOrNull(event.charges),
-                netPnl: numOrNull(event.netPnl),
-                exitReason: event.exitReason || event.reason || null
-            });
-        } catch (err) {
-            this.errors += 1;
-            this.lastError = err instanceof Error ? err.message : String(err);
-            logError('TickRecorder failed to record trade event', { error: this.lastError });
-        }
-    }
-
-    /** Record one raw tick (IST timestamp, strike/expiry/CE-PE, LTP, bid, ask, OI, volume). Logs gaps; never fakes data. */
+    /** One live price. Only those of the recorded contracts are kept, from Start to Stop. */
     record(symbolRef, tick, receivedAt = Date.now()) {
-        if (!this.isActiveAt(receivedAt) || !symbolRef?.symbol || !tick) return;
+        const rt = Number(receivedAt);
+        if (!tick || !this.isActiveAt(rt) || rt < this.session.startedAt) return;
+        const contract = this.session.contracts.find((c) => c.symbol === symbolRef?.symbol);
+        if (!contract) return;
         try {
-            const rt = Number(receivedAt);
-            const sym = symbolRef.symbol;
-            const dayMs = toEpochMs(numOrNull(tick.exchangeTimestamp)) || rt;
-            const file = this.fileFor(sym, dayMs);
+            // The first message after a subscription can carry the last price of an earlier day.
+            const exchangeMs = toEpochMs(numOrNull(tick.exchangeTimestamp));
+            if (exchangeMs && istDate(exchangeMs) !== istDate(rt)) return;
+            if (this.session.ticks === 0) this.writeHeader();
 
-            // Detect inter-tick data gap and log explicitly (never interpolate!)
-            const prevAt = this.lastTickBySymbol.get(sym);
-            if (prevAt && rt - prevAt > this.gapThresholdMs) {
-                this.gapsLogged += 1;
-                this.enqueueLine(file, {
-                    type: 'GAP',
-                    rt,
-                    ist: istTimestamp(rt),
-                    sym,
-                    fromMs: prevAt,
-                    toMs: rt,
-                    durationMs: rt - prevAt,
-                    reason: 'TICK_GAP'
-                });
-            }
+            const sym = contract.symbol;
+            const before = this.lastTickBeforeStart.get(sym);
+            const last = before || this.lastTickBySymbol.get(sym);
+            if (last && rt - last > this.gapThresholdMs) this.writeGap(sym, last, rt, before ? 'APP_RESTART' : 'TICK_GAP');
+            this.lastTickBeforeStart.delete(sym);
             this.lastTickBySymbol.set(sym, rt);
 
-            this.recordedTicks += 1;
-            this.lastTickAt = rt;
+            this.session.ticks += 1;
             const { bid, ask } = extractBidAskFromTick(tick);
-            const pinMeta = this.pinned.find((p) => p.symbol.toUpperCase() === sym.toUpperCase()) || {};
-            const { strike, expiry, opt } = extractOptionMeta({ ...pinMeta, ...symbolRef }, sym);
-            const line = {
+            const { strike, expiry, opt } = extractOptionMeta(contract, sym);
+            this.enqueueLine(this.session.file, {
                 type: 'TICK',
                 rt,
                 ist: istTimestamp(rt),
@@ -472,12 +422,9 @@ export class TickRecorder {
                 strike,
                 expiry,
                 opt
-            };
-            this.enqueueLine(file, line);
-        } catch (err) {
-            this.errors += 1;
-            this.lastError = err instanceof Error ? err.message : String(err);
-            logError('TickRecorder failed to enqueue tick', { error: this.lastError });
+            });
+        } catch (error) {
+            this.fail('TickRecorder failed to enqueue tick', error);
         }
     }
 
@@ -499,10 +446,8 @@ export class TickRecorder {
                 try {
                     await appendFile(path.join(this.dir, file), `${lines.join('\n')}\n`, 'utf8');
                     wrote = true;
-                } catch (err) {
-                    this.errors += 1;
-                    this.lastError = err instanceof Error ? err.message : String(err);
-                    logError('TickRecorder disk flush failed', { file, lines: lines.length, error: this.lastError });
+                } catch (error) {
+                    this.fail(`TickRecorder disk flush failed (${lines.length} lines of ${file})`, error);
                     // Re-queue failed batch (bounded) so transient lock errors do not silently drop ticks
                     if (this.buffered + lines.length <= MAX_BUFFERED_LINES) {
                         const existing = this.buffers.get(file) || [];
@@ -514,78 +459,88 @@ export class TickRecorder {
             if (wrote) {
                 this.lastError = null;
                 this.lastSavedAt = Date.now();
-                if (this.stateFile && this.lastSavedAt - this.lastStatePersistedAt >= STATE_SAVE_THROTTLE_MS) {
-                    void this.persistState();
-                }
+                if (this.lastSavedAt - this.lastStatePersistedAt >= STATE_SAVE_THROTTLE_MS) void this.persistState();
                 this.notifyStatusChange(this.lastSavedAt);
             }
-        }).catch((err) => {
-            this.errors += 1;
-            this.lastError = err instanceof Error ? err.message : String(err);
+        }).catch((error) => {
             this.dirReady = null;
-            logError('TickRecorder flush chain error', { error: this.lastError });
+            this.fail('TickRecorder flush chain error', error);
         });
         return this.writing;
     }
 }
 
-function normalizePinItem(item) {
-    const symbol = String(item?.symbol || '').trim();
-    if (!symbol) return null;
-    const strike = numOrNull(item?.strike ?? item?.strikePrice);
-    const expiry = item?.expiry || item?.expiryDate ? String(item.expiry || item.expiryDate).trim() : null;
-    const rawOpt = item?.optionType ? String(item.optionType).toUpperCase() : null;
-    const opt = (rawOpt === 'CE' || rawOpt === 'PE') ? rawOpt : null;
-    return {
-        symbol,
-        token: String(item?.token ?? '').trim(),
-        exchange: String(item?.exchange || '').trim().toUpperCase() || null,
-        ...(item?.exchangeType != null ? { exchangeType: item.exchangeType } : {}),
-        ...(strike != null && strike > 0 ? { strike } : {}),
-        ...(expiry ? { expiry } : {}),
-        ...(opt ? { optionType: opt } : {})
-    };
+function refused(text, statusCode = 400) {
+    return Object.assign(new Error(text), { statusCode });
 }
 
-function normalizePinned(list) {
-    const out = [];
-    const seen = new Set();
+/** Today's 15:40 IST. */
+function recordingEndMs(nowMs) {
+    return Date.parse(`${istDate(nowMs)}T00:00:00Z`) - IST_OFFSET_MS + RECORDING_END_MIN * 60_000;
+}
+
+/** Why nothing can be recorded at this time, '' when it can. Before 09:15 the recording waits for the first price. */
+function closedText(nowMs) {
+    const day = new Date(nowMs + IST_OFFSET_MS).getUTCDay();
+    if (day === 0 || day === 6) return 'The market is closed today (weekend). Start the recording on a trading day.';
+    if (nowMs >= recordingEndMs(nowMs)) return 'The market is closed for today. Recording is possible until 15:40 IST.';
+    return '';
+}
+
+function normalizeContracts(list) {
+    const out = new Map();
     for (const item of Array.isArray(list) ? list : []) {
-        const normalized = normalizePinItem(item);
-        if (!normalized || seen.has(normalized.symbol.toUpperCase())) continue;
-        seen.add(normalized.symbol.toUpperCase());
-        out.push(normalized);
-        if (out.length >= MAX_PINNED) break;
+        const symbol = String(item?.symbol || '').trim();
+        if (!symbol || out.has(symbol)) continue;
+        const { strike, expiry, opt } = extractOptionMeta(item, symbol);
+        out.set(symbol, {
+            symbol,
+            token: String(item.token ?? '').trim(),
+            exchange: String(item.exchange || '').trim().toUpperCase() || null,
+            exchangeType: item.exchangeType ?? null,
+            strike,
+            expiry,
+            optionType: opt
+        });
     }
-    return out;
+    return [...out.values()];
 }
 
-/** Read ticks, logged gaps, and recorded trade/exit events from a .jsonl recording. */
+/** The contracts a recording names in its first line; [] for the older files of one contract. */
+export async function readRecordingContracts(filePath) {
+    const file = await open(filePath, 'r');
+    try {
+        const { buffer, bytesRead } = await file.read(Buffer.alloc(FILE_HEAD_BYTES), 0, FILE_HEAD_BYTES, 0);
+        const line = buffer.toString('utf8', 0, bytesRead).split('\n')[0];
+        return line.startsWith('{"type":"META"') ? JSON.parse(line).contracts || [] : [];
+    } catch {
+        return [];
+    } finally {
+        await file.close();
+    }
+}
+
+/** Ticks and logged gaps of a .jsonl recording. */
 export async function readRecordingBundle(file) {
     const text = await readFile(file, 'utf8');
     const ticks = [];
     const gaps = [];
-    const trades = [];
     for (const raw of text.split(/\r?\n/)) {
         const line = raw.trim();
         if (!line) continue;
         try {
             const row = JSON.parse(line);
-            if (row?.type === 'GAP') {
-                gaps.push(row);
-            } else if (row?.type === 'TRADE' || row?.type === 'EXIT') {
-                trades.push(row);
-            } else if (Number(row?.ltp) > 0 && row.sym) {
-                ticks.push(row);
-            }
+            if (row?.type === 'GAP') gaps.push(row);
+            // Older files also hold trades (TRADE, EXIT): they are left out.
+            else if ((row?.type ?? 'TICK') === 'TICK' && Number(row?.ltp) > 0 && row.sym) ticks.push(row);
         } catch {
             // skip torn line
         }
     }
-    return { ticks, gaps, trades };
+    return { ticks, gaps };
 }
 
-/** Read only valid tick rows from a recorded .jsonl file (gaps/trades/bad lines skipped, never faked). */
+/** Read only valid tick rows from a recorded .jsonl file (gaps/bad lines skipped, never faked). */
 export async function readTickFile(file) {
     const { ticks } = await readRecordingBundle(file);
     return ticks;

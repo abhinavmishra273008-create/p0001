@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { apiGet, apiPost } from '../lib/api';
 
-export function ProfileSettings() {
+export function ProfileSettings({ onBalanceSaved = null }) {
     const [oldPassword, setOldPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [confirmPassword, setConfirmPassword] = useState('');
@@ -99,6 +99,7 @@ export function ProfileSettings() {
         try {
             const result = await apiPost('/api/paper/settings', { startingCoins: amount });
             setPaperCoins(Number(result.startingCoins));
+            await onBalanceSaved?.();
             setSuccess(`Paper trading balance updated to ₹${amount.toLocaleString('en-IN')}`);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to update paper trading balance');

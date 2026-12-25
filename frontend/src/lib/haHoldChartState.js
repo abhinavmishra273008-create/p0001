@@ -46,21 +46,21 @@ export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
             open.set(key, trade);
             trades.push(trade);
         } else if (isExitRow && open.has(key)) {
-            const exitTime = Number.isFinite(Number(row.candleTime)) && Number(row.candleTime) > 0
+            // A trade can be sold in parts: this may not be the last sale.
+            open.get(key).exitTime = Number.isFinite(Number(row.candleTime)) && Number(row.candleTime) > 0
                 ? Number(row.candleTime)
                 : minuteBucket(at);
-            open.get(key).exitTime = exitTime;
-            open.delete(key);
         }
     }
 
     for (const [key, trade] of open) {
         const entry = entries[trade.legKey] || entries[key];
-        if (entry && same(entry.symbol)) {
+        if (entry && same(entry.symbol) && (!entry.tradeId || !trade.tradeId || entry.tradeId === trade.tradeId)) {
+            trade.exitTime = null; // a part of it is still held
             const cost = Number(entry.initialPoint ?? entry.costPrice ?? entry.entryPrice);
             if (cost > 0) trade.buyPrice = cost;
             if (entry.side === 'SELL' || entry.side === 'BUY') trade.side = entry.side;
-        } else {
+        } else if (trade.exitTime == null) {
             // No closing row and no open position: drop unknown orphan.
             const idx = trades.indexOf(trade);
             if (idx >= 0) trades.splice(idx, 1);
@@ -98,18 +98,10 @@ export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
 }
 
 /**
- * Display-only bar colors for the Algo 2 Chart, strictly from Original Chart OHLC bars
- * (never alters OHLC prices, P&L, orders, or recorded data).
- *
- * Rules:
- *  - LONG ('BUY', default):
- *      - Price strictly ABOVE initial point (price > entry): GREEN (even if original candle is red).
- *      - Price AT or BELOW initial point (price <= entry): original candle colors (no override).
- *  - SHORT ('SELL'):
- *      - Because price above entry is a LOSS on a short, color is profit-consistent:
- *      - Price strictly BELOW initial point (price < entry): GREEN (in profit).
- *      - Price AT or ABOVE initial point (price >= entry): original candle colors (no override).
- *  - Re-evaluated on every tick via optional `liveLtp` for the latest forming candle.
+ * Display-only bar colours of the Algo 2 chart (they never change prices, P&L or orders). While a trade is
+ * open, a bar whose original close is on the winning side of the cost is GREEN and one on the losing side is
+ * RED, whatever its own direction. Exactly at the cost, and without a trade, a bar keeps its own colour. The
+ * forming bar follows `liveLtp` on every tick. For a short trade the winning side is below the cost.
  */
 export function evaluateHaHoldFromOriginal(originalBars, { trades = [], liveLtp = null } = {}) {
     const colorByTime = {};
@@ -156,15 +148,10 @@ export function evaluateHaHoldFromOriginal(originalBars, { trades = [], liveLtp 
         const evalPrice = (i === lastIdx && trade.exitTime == null && validLiveLtp != null)
             ? validLiveLtp
             : Number(bar.close);
-        const inProfit = trade.side === 'SELL'
-            ? evalPrice < trade.buyPrice
-            : evalPrice > trade.buyPrice;
-        if (inProfit) {
-            colorByTime[time] = 'green';
-        }
-        result = inProfit
-            ? { state: 'GREEN', entryLevel: trade.buyPrice, side: trade.side, basis: 'BUY_PRICE' }
-            : { state: 'NORMAL', entryLevel: trade.buyPrice, side: trade.side, basis: 'BUY_PRICE' };
+        const gain = (evalPrice - trade.buyPrice) * (trade.side === 'SELL' ? -1 : 1);
+        if (gain !== 0) colorByTime[time] = gain > 0 ? 'green' : 'red';
+        const state = gain > 0 ? 'GREEN' : gain < 0 ? 'RED' : 'AT_COST';
+        result = { state, entryLevel: trade.buyPrice, side: trade.side, basis: 'BUY_PRICE' };
     }
 
     // If a trade is still open, always expose its entryLevel & side so the dashed line stays visible.

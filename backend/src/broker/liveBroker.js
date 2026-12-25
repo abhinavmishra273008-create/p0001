@@ -1,4 +1,4 @@
-import { brokerCall } from './angelRateGate.js';
+import { angelRateGate, brokerCall, brokerRead, brokerReadList, BROKER_PRIORITY } from './angelRateGate.js';
 
 /**
  * Verified Angel One SmartAPI & SEBI Retail Algo Framework compliance parameters
@@ -19,6 +19,12 @@ export const ANGEL_ONE_COMPLIANCE = {
 };
 
 const FNO_EXCHANGES = new Set(['NFO', 'BFO', 'MCX', 'CDS']);
+
+// Angel allows about 400 requests a day for positions and for the order book. All parts of the app
+// share one answer; it is asked for again after this time, and at once after an order was filled.
+export const ACCOUNT_READ_EVERY_MS = 90_000;
+// An order that cannot be sent within this time (Angel's order limit is used up) is refused.
+const ORDER_MAX_WAIT_MS = 5_000;
 
 /**
  * LiveBroker wraps Angel One SmartAPI order and account calls.
@@ -108,15 +114,26 @@ export class LiveBroker {
         }
     }
 
-    async placeOrder(params, { isExit = false } = {}) {
-        this.assertLiveOrderAllowed('placeOrder');
-        // A stale feed blocks new exposure only. An exit reduces risk and must
-        // still go out, e.g. a stop-loss while SmartStream is reconnecting.
-        if (!isExit) this.assertFeedTradingAllowed('placeOrder');
-        this.validateOrderParams(params);
-        await this.sessionManager.getValidSession();
-        const sdk = this.sessionManager.getSdk();
-        return brokerCall('orderMutations', () => sdk.placeOrder(params), { retryable: false });
+    async placeOrder({ automated = false, ...params }, { isExit = false } = {}) {
+        // Once the order is sent, only an answer tells whether the exchange has it: a missing one
+        // is reported as `answerLost`. All other errors mean that nothing was placed.
+        let sent = false;
+        try {
+            this.assertLiveOrderAllowed('placeOrder');
+            // A stale feed blocks new exposure only. An exit reduces risk and must
+            // still go out, e.g. a stop-loss while SmartStream is reconnecting.
+            if (!isExit) this.assertFeedTradingAllowed('placeOrder');
+            this.validateOrderParams({ ...params, automated });
+            await this.sessionManager.getValidSession();
+            const sdk = this.sessionManager.getSdk();
+            return await brokerCall('orderMutations', () => {
+                sent = true;
+                return sdk.placeOrder(params);
+            }, { maxWaitMs: ORDER_MAX_WAIT_MS });
+        } catch (error) {
+            error.answerLost = sent && !error.rateLimited;
+            throw error;
+        }
     }
 
     async modifyOrder(params) {
@@ -125,21 +142,53 @@ export class LiveBroker {
         this.validateOrderParams(params);
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return brokerCall('orderMutations', () => sdk.modifyOrder(params), { retryable: false });
+        return brokerCall('orderMutations', () => sdk.modifyOrder(params), { maxWaitMs: ORDER_MAX_WAIT_MS });
     }
 
-    async cancelOrder(params) {
+    async cancelOrder({ variety = 'NORMAL', orderid }) {
         this.assertLiveOrderAllowed('cancelOrder');
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        return brokerCall('orderMutations', () => sdk.cancelOrder(params), { retryable: false });
+        return brokerCall('orderMutations', () => sdk.cancelOrder({ variety, orderid: String(orderid) }), { maxWaitMs: ORDER_MAX_WAIT_MS });
     }
 
-    async getOrderBook() {
+    // ---------------------------------------------------------------- reads
+
+    /** @param {{ maxAgeMs?: number, fresh?: boolean, retryable?: boolean }} [opts] maxAgeMs: how old the shared answer may be */
+    async read(name, bucket, method, { maxAgeMs = ACCOUNT_READ_EVERY_MS, fresh = false, retryable = true } = {}, call = brokerReadList) {
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
-        const key = `live:orderbook:${this.sessionManager?.credentials?.clientCode || 'primary'}`;
-        return brokerCall('getOrderBook', () => sdk.getOrderBook(), { retryable: true, dedupeKey: key, cacheTtlMs: 5_000 });
+        return call(bucket, () => sdk[method](), { dedupeKey: this.readKey(name), cacheTtlMs: maxAgeMs, fresh, retryable });
+    }
+
+    readKey(name) {
+        return `live:${name}:${this.sessionManager?.credentials?.clientCode || 'primary'}`;
+    }
+
+    getOrderBook(opts) {
+        return this.read('orderbook', 'getOrderBook', 'getOrderBook', opts);
+    }
+
+    getTradeBook(opts) {
+        return this.read('tradebook', 'getTradeBook', 'getTradeBook', opts);
+    }
+
+    getPositions(opts) {
+        return this.read('positions', 'getPosition', 'getPosition', opts);
+    }
+
+    /** Angel refuses holdings requests quickly, so a refused one is not repeated at once. */
+    getHoldings(opts) {
+        return this.read('holdings', 'getHolding', 'getHolding', { retryable: false, ...opts });
+    }
+
+    getFunds(opts) {
+        return this.read('rms', 'getRMS', 'getRMS', opts, brokerRead);
+    }
+
+    /** An order was filled: positions, funds and the order lists are out of date. */
+    accountChanged() {
+        for (const name of ['orderbook', 'tradebook', 'positions', 'rms']) angelRateGate.forget(this.readKey(name));
     }
 
     /** One order's status and average price (Angel "individual order details"), by unique order id. */
@@ -147,37 +196,13 @@ export class LiveBroker {
         await this.sessionManager.getValidSession();
         const sdk = this.sessionManager.getSdk();
         if (typeof sdk?.indOrderDetails !== 'function') return { status: false, message: 'Order details unavailable' };
-        return brokerCall('orderStatus', () => sdk.indOrderDetails(String(uniqueOrderId)), { retryable: true });
+        return brokerRead('orderStatus', () => sdk.indOrderDetails(String(uniqueOrderId)), { priority: BROKER_PRIORITY.order });
     }
 
-    async getTradeBook() {
-        await this.sessionManager.getValidSession();
-        const sdk = this.sessionManager.getSdk();
-        const key = `live:tradebook:${this.sessionManager?.credentials?.clientCode || 'primary'}`;
-        return brokerCall('getTradeBook', () => sdk.getTradeBook(), { retryable: true, dedupeKey: key, cacheTtlMs: 5_000 });
-    }
-
-    async getPositions() {
-        await this.sessionManager.getValidSession();
-        const sdk = this.sessionManager.getSdk();
-        const key = `live:positions:${this.sessionManager?.credentials?.clientCode || 'primary'}`;
-        return brokerCall('getPosition', () => sdk.getPosition(), { retryable: true, dedupeKey: key, cacheTtlMs: 5_000 });
-    }
-
-    async getAccountSummary() {
-        await this.sessionManager.getValidSession();
-        const sdk = this.sessionManager.getSdk();
-        const clientKey = this.sessionManager?.credentials?.clientCode || 'primary';
-        const rms = await brokerCall('getRMS', () => sdk.getRMS(), {
-            retryable: true,
-            dedupeKey: `live:rms:${clientKey}`,
-            cacheTtlMs: 5_000
-        }).catch(() => null);
-        const positions = await brokerCall('getPosition', () => sdk.getPosition(), {
-            retryable: true,
-            dedupeKey: `live:positions:${clientKey}`,
-            cacheTtlMs: 5_000
-        }).catch(() => null);
+    /** Funds and positions; a part the broker did not answer is null. */
+    async getAccountSummary(opts) {
+        const rms = await this.getFunds(opts).catch(() => null);
+        const positions = await this.getPositions(opts).catch(() => null);
         return { rms, positions };
     }
 }

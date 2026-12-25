@@ -187,6 +187,7 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
     };
 
     useImperativeHandle(ref, () => ({
+        isDirty: () => dirtyRef.current,
         saveIfDirty: () => (dirtyRef.current ? save({ silent: true }) : Promise.resolve())
     }));
 
@@ -194,8 +195,8 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
         setBusy(true);
         setMessage(null);
         try {
-            await apiPost(path, {});
-            setMessage({ type: 'ok', text: okText });
+            const res = await apiPost(path, {});
+            setMessage({ type: 'ok', text: res?.message || okText });
             await onChanged?.();
         } catch (err) {
             setMessage({ type: 'error', text: err instanceof Error ? err.message : failText });
@@ -207,7 +208,10 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
     const positions = Array.isArray(risk?.positions) ? risk.positions : [];
     const dayPnl = Number(risk?.dayPnl || 0);
     const remaining = maxLossRemaining(risk?.settings || {}, dayPnl);
-    const ctcLockTooHigh = Number(form.ctc_trigger_points) > 0 && Number(form.ctc_lock_points || 0) >= Number(form.ctc_trigger_points);
+    // The same rule as in the backend, which refuses to save such values.
+    const ctcTrigger = Number(form.ctc_trigger_points || 0);
+    const ctcLock = Number(form.ctc_lock_points || 0);
+    const ctcRefused = (form.ctc_enabled || ctcTrigger > 0 || ctcLock > 0) && ctcLock >= ctcTrigger;
 
     return (
         <div className="space-y-3 rounded-lg border border-cyan-500/30 bg-cyan-950/15 p-3 text-xs">
@@ -310,7 +314,7 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
                             <NumberField
                                 min={0}
                                 step="0.5"
-                                title="Price must move this many points in your favour before cost-to-cost starts (0 = off)"
+                                title="Price must move this many points in your favour before cost-to-cost starts "
                                 value={form.ctc_trigger_points}
                                 onChange={(v) => update('ctc_trigger_points', v)}
                                 className={inputClass}
@@ -327,8 +331,10 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
                             />
                         </label>
                     </div>
-                    {ctcLockTooHigh && (
-                        <div className="text-[10px] text-amber-300">"Move stop to" must be below "Activate at"; it will be capped at half the trigger.</div>
+                    {ctcRefused && (
+                        <div className="text-[10px] text-amber-300">
+                            {ctcTrigger > 0 ? '"Move stop to" must be below "Activate at".' : '"Activate at" must be more than 0.'} These values cannot be saved.
+                        </div>
                     )}
                 </div>
 
@@ -397,7 +403,7 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
                         </thead>
                         <tbody>
                             {positions.map((pos) => (
-                                <tr key={pos.symbol} className="border-b border-slate-900 last:border-0">
+                                <tr key={`${pos.accountId}|${pos.symbol}`} className="border-b border-slate-900 last:border-0">
                                     <td className="py-1 pr-2 font-bold text-slate-100">{pos.symbol}</td>
                                     <td className="py-1 pr-2 text-slate-300">{pos.side} · {pos.quantity}</td>
                                     <td className="py-1 pr-2 text-slate-300">₹{Number(pos.entryPrice || 0).toFixed(2)}</td>

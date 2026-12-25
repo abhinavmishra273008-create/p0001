@@ -48,11 +48,42 @@ export class ExecutionTimelineTracker {
         this.filePath = filePath;
         this.maxRecent = Math.max(50, Number(maxRecent) || MAX_IN_MEMORY);
         this.records = [];
-        this.byOrderId = new Map();
         this.buffer = [];
         this.timer = null;
         this.writing = Promise.resolve();
         this.dirReady = false;
+    }
+
+    /**
+     * Records an order. `sent` is the answer of MultiAccountManager.executeOrder() or executeExit().
+     * For an order that still waits this returns a function to call with its outcome, else null.
+     */
+    recordOrder(order, sent) {
+        // Refused before it was sent.
+        if (!sent.orderSentAt && !sent.pending) return null;
+        const write = (status, outcome) => this.record({
+            ...order,
+            status,
+            orderId: sent.orderId || outcome?.orderId,
+            error: outcome?.filledQty > 0 ? null : sent.error,
+            orderPrice: sent.orderPrice,
+            orderSentAt: sent.orderSentAt,
+            orderSentPerf: sent.orderSentPerf,
+            brokerAcceptedAt: sent.brokerAcceptedAt,
+            brokerAcceptedPerf: sent.brokerAcceptedPerf,
+            ...(outcome?.filledQty > 0 ? { fillPrice: outcome.avgPrice, fillAt: outcome.fillAt, fillPerf: sent.pending ? null : sent.brokerAcceptedPerf } : {})
+        });
+        const statusOf = (outcome) => (outcome.filledQty > 0 ? 'SUBMITTED' : outcome.status);
+        if (!sent.pending) {
+            write(sent.outcome ? statusOf(sent.outcome) : sent.status, sent.outcome);
+            return null;
+        }
+        // Without an order id (the answer got lost) there is nothing to show before the end.
+        const row = sent.orderId ? write('RESTING_LIMIT', null) : null;
+        return (outcome) => {
+            if (row) this.completeOrder(row, { ...outcome, status: statusOf(outcome) });
+            else write(statusOf(outcome), outcome);
+        };
     }
 
     record({
@@ -148,47 +179,32 @@ export class ExecutionTimelineTracker {
             orderToFillMs,
             totalTriggerToFillMs
         };
-        if (Number.isFinite(orderSentPerf)) Object.defineProperty(row, '_orderSentPerf', { value: orderSentPerf, enumerable: false });
-        if (Number.isFinite(tickReceivedPerf)) Object.defineProperty(row, '_tickReceivedPerf', { value: tickReceivedPerf, enumerable: false });
 
         this.records.push(row);
-        if (this.records.length > this.maxRecent) {
-            const dropped = this.records.shift();
-            if (dropped?.orderId) this.byOrderId.delete(dropped.orderId);
-        }
-        if (row.orderId) this.byOrderId.set(row.orderId, row);
+        if (this.records.length > this.maxRecent) this.records.shift();
 
         this.enqueuePersist(row);
         return row;
     }
 
-    /** Called when live OrderStreamClient or OrderFillTracker confirms the actual broker average fill price. */
-    confirmFill({ orderId, fillPrice, fillAt = Date.now(), fillPerf = null } = {}) {
-        if (!orderId) return null;
-        const row = this.byOrderId.get(String(orderId));
-        const fPx = Number(fillPrice);
-        if (!row || !(fPx > 0)) return null;
-
-        row.fillPrice = fPx;
-        row.fillAt = Number(fillAt);
-        row.fillIst = istStamp(row.fillAt);
-        if (row.triggerPrice != null) {
-            const isBuy = row.side === 'BUY';
-            row.slippagePts = round3(isBuy ? (fPx - row.triggerPrice) : (row.triggerPrice - fPx));
-            row.slippagePct = round3((row.slippagePts / row.triggerPrice) * 100);
+    /** An order that waited has ended: with a fill price, or without a fill. */
+    completeOrder(row, { status, filledQty, avgPrice, fillAt }) {
+        row.status = status;
+        if (filledQty > 0) {
+            const since = (start) => (start != null && fillAt >= start ? round3(fillAt - start) : null);
+            row.fillAt = fillAt;
+            row.fillIst = istStamp(fillAt);
+            row.orderToFillMs = since(row.orderSentAt);
+            row.totalTriggerToFillMs = since(row.tickReceivedAt);
         }
-        if (Number.isFinite(fillPerf) && Number.isFinite(row._orderSentPerf) && fillPerf >= row._orderSentPerf) {
-            row.orderToFillMs = round3(fillPerf - row._orderSentPerf);
-        } else if (row.orderSentAt != null && row.fillAt >= row.orderSentAt) {
-            row.orderToFillMs = round3(row.fillAt - row.orderSentAt);
+        if (filledQty > 0 && avgPrice > 0) {
+            row.fillPrice = avgPrice;
+            if (row.triggerPrice != null) {
+                row.slippagePts = round3(row.side === 'BUY' ? avgPrice - row.triggerPrice : row.triggerPrice - avgPrice);
+                row.slippagePct = round3((row.slippagePts / row.triggerPrice) * 100);
+            }
         }
-        if (Number.isFinite(fillPerf) && Number.isFinite(row._tickReceivedPerf) && fillPerf >= row._tickReceivedPerf) {
-            row.totalTriggerToFillMs = round3(fillPerf - row._tickReceivedPerf);
-        } else if (row.tickReceivedAt != null && row.fillAt >= row.tickReceivedAt) {
-            row.totalTriggerToFillMs = round3(row.fillAt - row.tickReceivedAt);
-        }
-        this.enqueuePersist({ ...row, event: 'FILL_CONFIRMED' });
-        return row;
+        this.enqueuePersist({ ...row, event: 'ORDER_ENDED' });
     }
 
     enqueuePersist(row) {

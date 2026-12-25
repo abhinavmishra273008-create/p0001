@@ -3,26 +3,17 @@ import { TONE_PANEL, TONE_TEXT, formatPct, formatSignedInr, liveTickOf, toneOf }
 
 function parseOptionDetails(position) {
     const symbol = String(position.tradingsymbol || position.symbolname || position.symbol || '').toUpperCase();
-    const optionType = position.optionType || (symbol.endsWith('CE') ? 'CE' : symbol.endsWith('PE') ? 'PE' : '-');
-    const strikePrice = position.strikePrice ?? position.strike ?? null;
-    const expiryDate = position.expiryDate || position.expiry || null;
-
-    let parsedStrike = strikePrice;
-    let parsedExpiry = expiryDate;
-    if (parsedStrike == null) {
-        const strikeMatch = symbol.match(/(?:^|[^0-9])(\d{3,6})(?=(?:CE|PE)$)/);
-        parsedStrike = strikeMatch ? Number(strikeMatch[1]) : null;
-    }
-    if (!parsedExpiry) {
-        const expiryMatch = symbol.match(/(?:[A-Z]+)(\d{2}[A-Z]{3}\d{2,4})/);
-        parsedExpiry = expiryMatch ? expiryMatch[1] : null;
-    }
+    const optionType = position.optionType || position.optiontype || (symbol.endsWith('CE') ? 'CE' : symbol.endsWith('PE') ? 'PE' : '-');
+    // From the symbol list (the backend adds them), else from a name like NIFTY12JAN2726000CE.
+    const [, nameExpiry, nameStrike] = /^.+?(\d{2}[A-Z]{3}\d{2})(\d+(?:\.\d+)?)(?:CE|PE)$/.exec(symbol) || [];
+    const strikePrice = Number(position.strikePrice ?? position.strikeprice ?? position.strike ?? 0) || Number(nameStrike) || null;
+    const expiryDate = position.expiryDate || position.expirydate || position.expiry || nameExpiry || null;
 
     return {
         stockName: position.stockName || position.symbolname || position.name || symbol,
         optionType,
-        strikePrice: parsedStrike,
-        expiryDate: parsedExpiry
+        strikePrice,
+        expiryDate
     };
 }
 
@@ -130,7 +121,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                                         <th className="py-2 px-3 text-right">Strike</th>
                                         <th className="py-2 px-3 text-center">Type</th>
                                         <th className="py-2 px-3">Expiry</th>
-                                        <th className="py-2 px-3 text-right">Buy Price</th>
+                                        <th className="py-2 px-3 text-right">Entry Price</th>
                                         <th className="py-2 px-3 text-right">Quantity</th>
                                         <th className="py-2 px-3 text-right">LTP</th>
                                         <th className="py-2 px-3 text-right">P&amp;L (₹)</th>
@@ -145,6 +136,7 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                                         const status = pos.status || 'Open';
                                         const isClosed = status.toLowerCase() === 'closed';
                                         const netQty = parseInt(pos.netqty || pos.quantity || '0', 10);
+                                        const isShort = !isClosed && netQty < 0;
                                         const buyPrice = parseFloat(pos.buyavgprice ?? pos.avgnetprice ?? pos.averageprice ?? '0');
                                         const sellPrice = parseFloat(pos.sellavgprice ?? pos.avgnetprice ?? pos.averageprice ?? '0');
                                         const snapLtp = parseFloat(pos.ltp ?? pos.lastprice ?? pos.averageprice ?? '0');
@@ -166,15 +158,21 @@ export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTra
                                                 <td className="py-2.5 px-3 text-right text-slate-300">{details.strikePrice ? details.strikePrice.toLocaleString('en-IN') : '-'}</td>
                                                 <td className="py-2.5 px-3 text-center"><span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-300">{details.optionType}</span></td>
                                                 <td className="py-2.5 px-3 text-slate-300">{details.expiryDate || '-'}</td>
-                                                <td className="py-2.5 px-3 text-right text-slate-300">₹{buyPrice.toFixed(2)}</td>
-                                                <td className="py-2.5 px-3 text-right font-medium text-slate-200">{Math.abs(netQty || parseInt(pos.quantity || '0', 10))}</td>
+                                                <td className="py-2.5 px-3 text-right text-slate-300">
+                                                    ₹{(isShort ? sellPrice : buyPrice).toFixed(2)}
+                                                    {isShort && <div className="text-[10px] text-rose-300">sold</div>}
+                                                </td>
+                                                <td className={`py-2.5 px-3 text-right font-medium ${isShort ? 'text-rose-300' : 'text-slate-200'}`}>{isShort ? netQty : Math.abs(netQty || parseInt(pos.quantity || '0', 10))}</td>
                                                 <td className="py-2.5 px-3 text-right text-cyan-300">₹{ltp.toFixed(2)}</td>
                                                 <td className={`py-2.5 px-3 text-right font-bold tabular-nums ${TONE_TEXT[toneOf(pnl)]}`}>{formatSignedInr(pnl)}</td>
-                                                <td className="py-2.5 px-3 text-center"><span className={`rounded px-2 py-0.5 text-[10px] font-bold ${isClosed ? 'bg-slate-700 text-slate-300' : 'bg-emerald-500/15 text-emerald-300'}`}>{status}</span></td>
+                                                <td className="py-2.5 px-3 text-center"><span className={`rounded px-2 py-0.5 text-[10px] font-bold ${isClosed ? 'bg-slate-700 text-slate-300' : isShort ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/15 text-emerald-300'}`}>{isShort ? 'Open · SHORT' : status}</span></td>
                                                 <td className="py-2.5 px-3 text-center">
                                                     {!isClosed && netQty !== 0 && onTradeSymbol && (
                                                         <button
-                                                            onClick={() => onTradeSymbol(sym, netQty > 0 ? 'SELL' : 'BUY', Math.abs(netQty))}
+                                                            onClick={() => {
+                                                                const side = netQty > 0 ? 'SELL' : 'BUY';
+                                                                if (window.confirm(`${side === 'SELL' ? 'Sell' : 'Buy back'} ${Math.abs(netQty)} ${sym} at the market price now?`)) onTradeSymbol(sym, side, Math.abs(netQty), pos.producttype);
+                                                            }}
                                                             className="rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 px-2 py-1 text-[11px] font-semibold"
                                                         >
                                                             Square Off

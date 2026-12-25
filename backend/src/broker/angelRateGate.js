@@ -20,6 +20,11 @@ const BUCKET_MAX_PAUSE_MS = { getCandleData: 30_000 };
 // A 403 counts toward escalation only if the previous one was recent; after a
 // quiet minute the endpoint starts again from the base delay.
 const STRIKE_DECAY_MS = 60_000;
+// Account reads (positions, funds, orders) give up after this long. When Angel's hourly or daily
+// limit is used up a request could wait for hours, and with it everything that waits for the answer.
+const READ_MAX_WAIT_MS = 10_000;
+// Orders and their status never wait for other reads.
+const TIME_CRITICAL_BUCKETS = new Set(['orderMutations', 'orderStatus']);
 
 /** Priorities for the shared queue: user-facing chart loads jump background polls. */
 export const BROKER_PRIORITY = {
@@ -39,8 +44,8 @@ export const BROKER_LIMITS = {
     getHolding: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getOrderBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     getTradeBook: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
-    // Individual order status, polled once a second per live entry until its fill is known.
-    orderStatus: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
+    // Status of one order, asked for until it is filled. Angel allows about 10 a second here.
+    orderStatus: { perSecond: 5, perMinute: 200, perHour: 900, perDay: 3000 },
     getCandleData: { perSecond: 1, perMinute: 15, perHour: 500, perDay: 1500 },
     optionGreek: { perSecond: 1, perMinute: 20, perHour: 200, perDay: 400 },
     quote: { perSecond: 1, perMinute: 50, perHour: 2000, perDay: 5000 },
@@ -84,6 +89,13 @@ export function isBrokerRateLimitPayload(value) {
     return false;
 }
 
+/** The answer would take longer than the caller can wait (see READ_MAX_WAIT_MS). */
+function limitUsedUpError(bucket, waitMs) {
+    const error = new Error(`BROKER_LIMIT_USED_UP: the next ${bucket} request to the broker is possible in ${Math.ceil(waitMs / 1000)} s.`);
+    error.retryAfterMs = waitMs;
+    return error;
+}
+
 export function retryDelayMs(error, attempt) {
     const header = error?.retryAfter ?? error?.response?.headers?.['retry-after'];
     const parsed = Number(header);
@@ -121,7 +133,7 @@ export class AngelRateGate {
     delayFor(bucket, now = this.now()) {
         const limits = BROKER_LIMITS[bucket] || BROKER_LIMITS.unspecifiedRead;
         const bucketPaused = this.pausedUntil.get(bucket) || 0;
-        const globalPaused = bucket !== 'orderMutations' ? this.globalReadPausedUntil : 0;
+        const globalPaused = TIME_CRITICAL_BUCKETS.has(bucket) ? 0 : this.globalReadPausedUntil;
         const paused = Math.max(bucketPaused, globalPaused);
         if (paused > now) return paused - now;
         const stamps = this.history.get(bucket) || [];
@@ -140,7 +152,7 @@ export class AngelRateGate {
         if (limits.perSecond <= 1 && last !== undefined && now - last < 1_100) {
             return 1_100 - (now - last);
         }
-        if (bucket !== 'orderMutations' && this.lastGlobalReadAt > 0 && now - this.lastGlobalReadAt < 500) {
+        if (!TIME_CRITICAL_BUCKETS.has(bucket) && this.lastGlobalReadAt > 0 && now - this.lastGlobalReadAt < 500) {
             return 500 - (now - this.lastGlobalReadAt);
         }
         return 0;
@@ -151,7 +163,7 @@ export class AngelRateGate {
         const kept = stamps.filter((stamp) => now - stamp < DAY);
         kept.push(now);
         this.history.set(bucket, kept);
-        if (bucket !== 'orderMutations') {
+        if (!TIME_CRITICAL_BUCKETS.has(bucket)) {
             this.lastGlobalReadAt = now;
         }
     }
@@ -185,23 +197,29 @@ export class AngelRateGate {
         return this.strikes.get(bucket) || 0;
     }
 
-    schedule({ bucket, run, dedupeKey = null, cacheTtlMs = 0, retryable = false, priority = 0 }) {
+    /**
+     * Requests with the same dedupeKey share one answer: the last one when it is younger than
+     * cacheTtlMs, else the one under way. fresh: the answer must be newer than this call.
+     * maxWaitMs: give up when the request cannot be sent within this time.
+     */
+    schedule({ bucket, run, dedupeKey = null, cacheTtlMs = 0, fresh = false, retryable = false, priority = 0, maxWaitMs = Infinity }) {
         if (!bucket || typeof run !== 'function') {
             return Promise.reject(new Error('broker schedule requires bucket and run'));
         }
         if (dedupeKey) {
             const cached = this.cache.get(dedupeKey);
-            if (cached && this.now() - cached.at < cached.ttl) return Promise.resolve(cached.value);
+            if (!fresh && cached && this.now() - cached.at < cacheTtlMs) return Promise.resolve(cached.value);
             const pending = this.inflight.get(dedupeKey);
-            if (pending) return pending;
+            if (pending && !(fresh && pending.item.sent)) return pending.promise;
         }
+        const wait = this.delayFor(bucket);
+        if (wait > maxWaitMs) return Promise.reject(limitUsedUpError(bucket, wait));
 
         let settle;
         const promise = new Promise((resolve, reject) => {
             settle = { resolve, reject };
         });
-        if (dedupeKey) this.inflight.set(dedupeKey, promise);
-        this.queue.push({
+        const item = {
             bucket,
             run,
             dedupeKey,
@@ -213,13 +231,22 @@ export class AngelRateGate {
             seq: this.seq += 1,
             attempt: 0,
             notBefore: 0,
+            expiresAt: this.now() + maxWaitMs,
+            sent: false,
             ...settle
-        });
+        };
+        if (dedupeKey) this.inflight.set(dedupeKey, { promise, item });
+        this.queue.push(item);
         if (this.pumping) this.wake();
         else void this.pump();
         return promise.finally(() => {
-            if (dedupeKey && this.inflight.get(dedupeKey) === promise) this.inflight.delete(dedupeKey);
+            if (dedupeKey && this.inflight.get(dedupeKey)?.promise === promise) this.inflight.delete(dedupeKey);
         });
+    }
+
+    /** The last answer is out of date (e.g. positions after a fill): the next reader asks again. */
+    forget(dedupeKey) {
+        this.cache.delete(dedupeKey);
     }
 
     async pump() {
@@ -228,6 +255,11 @@ export class AngelRateGate {
         try {
             while (this.queue.length > 0) {
                 const now = this.now();
+                for (const item of this.queue.filter((queued) => queued.expiresAt <= now)) {
+                    this.queue.splice(this.queue.indexOf(item), 1);
+                    item.reject(limitUsedUpError(item.bucket, this.delayFor(item.bucket, now)));
+                }
+                if (this.queue.length === 0) break;
                 // Highest priority ready item first (chart history beats background
                 // polling), FIFO inside the same priority.
                 let readyIndex = -1;
@@ -256,6 +288,7 @@ export class AngelRateGate {
                 }
                 const item = this.queue.splice(readyIndex, 1)[0];
                 this.mark(item.bucket, this.now());
+                item.sent = true;
                 void this.finish(item);
             }
         } finally {
@@ -276,7 +309,7 @@ export class AngelRateGate {
             }
             this.strikes.delete(item.bucket);
             if (item.dedupeKey && item.cacheTtlMs > 0) {
-                this.cache.set(item.dedupeKey, { at: this.now(), ttl: item.cacheTtlMs, value });
+                this.cache.set(item.dedupeKey, { at: this.now(), value });
             }
             item.resolve(value);
         } catch (error) {
@@ -285,6 +318,7 @@ export class AngelRateGate {
                 if (item.retryable && item.attempt < 2) {
                     item.attempt += 1;
                     item.notBefore = this.now() + delay;
+                    item.sent = false;
                     this.queue.push(item);
                     void this.pump();
                     return;
@@ -303,7 +337,32 @@ export function brokerCall(bucket, run, options = {}) {
         run,
         dedupeKey: options.dedupeKey || null,
         cacheTtlMs: options.cacheTtlMs || 0,
+        fresh: options.fresh === true,
         retryable: Boolean(options.retryable),
-        priority: options.priority || 0
+        priority: options.priority || 0,
+        maxWaitMs: options.maxWaitMs ?? Infinity
     });
+}
+
+/**
+ * A read whose answer can be trusted. The SDK never throws: a failed request comes back as {}, [],
+ * { status: 500 } or { status: false }. Taken as an answer that would mean "no positions" or
+ * "no orders", so here it is an error. No positions at all is { status: true, data: null }.
+ * askedAt tells how old a shared answer is.
+ */
+export function brokerRead(bucket, run, options = {}) {
+    return brokerCall(bucket, async () => {
+        const askedAt = Date.now();
+        const value = await run();
+        // The gate itself waits and asks again when Angel's rate limit refused the request.
+        if (isBrokerRateLimitPayload(value)) return value;
+        if (value?.status !== true) throw new Error(`${bucket}: ${value?.message || 'the broker did not answer'}`);
+        return { ...value, askedAt };
+    }, { retryable: true, maxWaitMs: READ_MAX_WAIT_MS, ...options });
+}
+
+/** Like brokerRead(), for a list: `data` is always an array. */
+export async function brokerReadList(bucket, run, options = {}) {
+    const value = await brokerRead(bucket, run, options);
+    return Array.isArray(value.data) ? value : { ...value, data: [] };
 }

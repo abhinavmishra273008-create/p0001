@@ -1,6 +1,8 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { CONFIRM_INDICATORS, FILTER_INDICATORS, VOLUME_INDICATORS } from './indicatorEvaluator.js';
+import { LATEST_END, LATEST_END_MCX, scheduleErrors, usableSchedule } from './ruleSchedule.js';
+import { writeFileAtomic } from '../services/atomicFile.js';
 import { sanitizeChartParams } from '../../../shared/indicators/chartTypes.js';
 
 // v4: candle entry/exit modes are back. `timeframe` is fixed to ONE_MINUTE so it
@@ -35,6 +37,9 @@ export function readsSpotCandles(rule) {
     return Boolean(rule?.strikeSelection?.enabled) && rule?.signalSource === 'SPOT';
 }
 
+/** MCX trades until late in the evening, everything else ends at 15:40. */
+const latestEndOf = ({ exchange }) => (String(exchange).toUpperCase() === 'MCX' ? LATEST_END_MCX : LATEST_END);
+
 export function usesConfirmMode(rule) {
     return rule?.entryTrigger?.mode === CONFIRM_MODE || rule?.exitTrigger?.mode === CONFIRM_MODE;
 }
@@ -45,7 +50,7 @@ export function usesConfirmMode(rule) {
  * fill gaps, so a wrong value is reported instead of being replaced.
  */
 export function validateRule(rule = {}) {
-    const errors = [];
+    const errors = scheduleErrors({ ...DEFAULT_ALGO_RULE.schedule, ...rule.schedule }, latestEndOf(rule));
     const indicator = rule.confirmIndicator;
     if (indicator !== undefined && indicator !== null && indicator !== '' && !CONFIRM_INDICATORS.includes(indicator)) {
         errors.push(['atr', 'volume'].includes(indicator)
@@ -165,6 +170,7 @@ export class AlgoRuleStore {
         normalized.symboltoken = String(normalized.symboltoken || '').trim();
         normalized.exchange = String(normalized.exchange || 'NSE').toUpperCase();
         normalized.tradingsymbol = String(normalized.tradingsymbol || '').trim().toUpperCase();
+        normalized.schedule = usableSchedule(normalized.schedule, DEFAULT_ALGO_RULE.schedule, latestEndOf(normalized));
         // No-wick rules act live now; older saved close versions move over.
         if (normalized.entryTrigger.mode === 'NOWICK_GREEN_CLOSE') normalized.entryTrigger.mode = 'NOWICK_GREEN_TICK';
         if (normalized.exitTrigger.mode === 'NOWICK_RED_CLOSE') normalized.exitTrigger.mode = 'NOWICK_RED_TICK';
@@ -236,17 +242,14 @@ export class AlgoRuleStore {
     }
 
     async persist() {
-        await mkdir(path.dirname(this.filePath), { recursive: true });
-        const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
-        await writeFile(tempPath, JSON.stringify({
+        await writeFileAtomic(this.filePath, JSON.stringify({
             version: STORE_VERSION,
             updatedAt: new Date().toISOString(),
             masterEnabled: this.masterEnabled,
             entriesPaused: this.entriesPaused,
             pauseReason: this.pauseReason,
             rules: this.rules
-        }, null, 2), { mode: 0o600 });
-        await rename(tempPath, this.filePath);
+        }, null, 2));
     }
 
     enqueuePersist() {
@@ -260,8 +263,9 @@ export class AlgoRuleStore {
         return this.rules;
     }
 
+    /** The new rule counts from the moment of this call; the promise waits for the disk. */
     async saveRule(rule) {
-        await this.load();
+        if (!this.loaded) await this.load();
         const errors = validateRule(rule);
         if (errors.length) {
             const error = new Error(errors.join(' '));
@@ -296,16 +300,8 @@ export class AlgoRuleStore {
         return this.entriesPaused;
     }
 
-    /** Sets every rule's own switch (used when the master is turned on with no rule switched on). */
-    async setEnabled(enabled) {
-        await this.load();
-        this.rules = this.rules.map((rule) => ({ ...rule, enabled: Boolean(enabled) }));
-        await this.enqueuePersist();
-        return this.rules;
-    }
-
     async deleteRule(id) {
-        await this.load();
+        if (!this.loaded) await this.load();
         this.rules = this.rules.filter((rule) => rule.id !== id);
         await this.enqueuePersist();
         return this.rules;

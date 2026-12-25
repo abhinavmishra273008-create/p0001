@@ -28,30 +28,34 @@ export function paperHoldingsFrom(positions = []) {
         });
 }
 
+/** Strike and expiry come from the symbol list: they cannot be read safely from every contract name. */
+function withContract(row, instrumentService) {
+    const contract = instrumentService?.getByExchangeToken?.(row.exchange, row.symboltoken) || instrumentService?.getBySymbol?.(row.tradingsymbol);
+    if (!(Number(contract?.strike) > 0)) return row;
+    return { ...row, strikePrice: Number(contract.strike), expiryDate: contract.expiry || null };
+}
+
 /** One paper account snapshot for both the REST route and the WebSocket push. */
-export async function buildPaperSnapshot(brokerRouter, fallbackCoins = 0) {
+export async function buildPaperSnapshot(brokerRouter, fallbackCoins = 0, instrumentService = null) {
     const [summaryRes, posRes, closedRes] = await Promise.all([
         brokerRouter.getAccountSummary().catch(() => null),
         brokerRouter.getPositions().catch(() => ({ data: [] })),
         brokerRouter.getClosedPositions ? brokerRouter.getClosedPositions().catch(() => ({ data: [] })) : { data: [] }
     ]);
     const data = summaryRes?.data || summaryRes || {};
-    const positions = Array.isArray(posRes?.data) ? posRes.data : [];
-    const closedPositions = Array.isArray(closedRes?.data) ? closedRes.data : [];
+    const rowsOf = (res) => (Array.isArray(res?.data) ? res.data : []).map((row) => withContract(row, instrumentService));
+    const positions = rowsOf(posRes);
+    const closedPositions = rowsOf(closedRes);
     const coins = Number(data.coins ?? fallbackCoins);
     const startingCoins = Number(data.startingCoins ?? fallbackCoins);
-    const usedMargin = positions.reduce((sum, p) => {
-        const net = Number(p.netqty || 0);
-        const avg = net > 0 ? Number(p.buyavgprice || 0) : Number(p.sellavgprice || 0);
-        return sum + Math.abs(net) * avg;
-    }, 0);
+    const usedMargin = Number(data.usedMargin ?? 0);
     return {
         isPaper: true,
         currency: 'INR',
         coins,
         startingCoins,
         margin: {
-            availableCash: round2(coins - usedMargin),
+            availableCash: round2(Number(data.availableFunds ?? coins - usedMargin)),
             netMargin: coins,
             collateral: 0,
             utilisedMargin: round2(usedMargin)

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { apiDelete, apiGet, apiPost } from '../lib/api';
+import { notesOf } from './AlgoAutomationPanel';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
 import { evaluateHaHoldFromOriginal, haHoldTradesForSymbol } from '../lib/haHoldChartState';
@@ -53,14 +54,15 @@ const DEFAULT_RULE = {
     schedule: { startTime: '09:15', noNewEntryAfter: '14:00', squareOffTime: '15:15', squareOffAtEndTime: false },
     entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0 },
     haHold: {
-        initialStopEnabled: false,
+        // null = not chosen yet: a rule is saved with a stop, or with a clear "no stop".
+        initialStopEnabled: null,
         stopBufferPts: '',
         targetPts: 0
     }
 };
 
 const DEFAULT_STRATEGY_RISK = {
-    ctc_enabled: false,
+    ctc_enabled: true,
     ctc_trigger_points: 0,
     ctc_lock_points: 0,
     universal_profit_mode: 'AMOUNT',
@@ -217,9 +219,13 @@ function Algo2ContractPane({
                         <span className="rounded-full border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
                             GREEN · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
-                    ) : haHoldEval.state === 'NORMAL' ? (
+                    ) : haHoldEval.state === 'RED' ? (
+                        <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-300">
+                            RED · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                        </span>
+                    ) : haHoldEval.state === 'AT_COST' ? (
                         <span className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-200">
-                            ORIGINAL · ≤ Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                            AT COST · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
                     ) : (
                         <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
@@ -230,7 +236,7 @@ function Algo2ContractPane({
                 </div>
                 <span className="inline-flex items-center gap-1.5 text-[10px] text-emerald-300">
                     <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
-                    {haHoldEval.side === 'SELL' ? 'Green = below entry price (short in profit)' : 'Green = above entry price'}
+                    {haHoldEval.side === 'SELL' ? 'Heikin-Ashi · green = below the cost (short in profit), red = above it' : 'Heikin-Ashi · green = above the cost, red = below it'}
                 </span>
             </div>
 
@@ -244,7 +250,7 @@ function Algo2ContractPane({
                         symbol={symbol}
                         notice={notice}
                         priceLines={priceLines}
-                        chartTypeOverride="candle"
+                        chartTypeOverride="heikin"
                         indicatorOverride={NO_INDICATORS_OVERRIDE}
                         barColorOverrides={haHoldEval.colorByTime}
                     />
@@ -357,6 +363,8 @@ export function HaHoldPanel({
     const [error, setError] = useState('');
     const [savedMsg, setSavedMsg] = useState('');
     const dirtyRef = useRef(false);
+    // Counts the edits: an answer of the backend must not replace what was typed after the question.
+    const editsRef = useRef(0);
     const settingsDirtyRef = useRef(false);
     const initializedRef = useRef(false);
 
@@ -374,7 +382,8 @@ export function HaHoldPanel({
             schedule: { ...DEFAULT_RULE.schedule, ...(stored.schedule || {}) },
             entryTrigger: { ...DEFAULT_RULE.entryTrigger, ...(stored.entryTrigger || {}) },
             haHold: {
-                initialStopEnabled: stored.haHold?.initialStopEnabled ?? (stored.haHold?.stopBufferPts != null),
+                // Saved without points and without a clear "no stop": still to be chosen.
+                initialStopEnabled: stored.haHold?.initialStopEnabled === false ? false : (stored.haHold?.stopBufferPts != null ? true : null),
                 stopBufferPts: stored.haHold?.stopBufferPts ?? '',
                 targetPts: stored.haHold?.targetPts ?? 0
             }
@@ -547,6 +556,7 @@ export function HaHoldPanel({
 
     const updateRule = (updater) => {
         dirtyRef.current = true;
+        editsRef.current += 1;
         setSavedMsg('');
         setRule(updater);
     };
@@ -576,14 +586,17 @@ export function HaHoldPanel({
                 await refresh(null);
             }
         } catch (err) {
+            if (silent) throw err; // the caller shows it and does not go on
             setError(err instanceof Error ? err.message : 'Failed to save HA Hold settings');
         } finally {
             setBusy(false);
         }
     };
 
+    // The switch in the list may have changed since the rule was opened here.
+    const savedRule = (status.rules || []).find((item) => item.id === rule.id);
     const buildRulePayload = (overrideEnabled = null) => {
-        const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean(rule.enabled);
+        const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean((savedRule || rule).enabled);
         const parseOptNum = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
         const initialStopEnabled = rule.haHold?.initialStopEnabled === true;
         const stopBufferPts = initialStopEnabled ? parseOptNum(rule.haHold?.stopBufferPts) : null;
@@ -616,17 +629,43 @@ export function HaHoldPanel({
             if ((ctcTrig > 0 || ctcLock > 0) && ctcLock >= ctcTrig) {
                 throw new Error(`C2C lock (${ctcLock}) must be strictly less than C2C trigger (${ctcTrig}).`);
             }
-            if (settingsDirtyRef.current) await saveStrategySettings(true);
             const payload = buildRulePayload(overrideEnabled);
+            if (rule.haHold?.initialStopEnabled == null || (payload.haHold.initialStopEnabled && payload.haHold.stopBufferPts == null)) {
+                throw new Error('Choose a stop: enter the points of the Initial Stop, or choose "No stop".');
+            }
+            if (settingsDirtyRef.current) await saveStrategySettings(true);
+            const edits = editsRef.current;
             const res = await apiPost('/api/ha-hold/rules', payload);
-            if (res?.rule) applyStoredRule(res.rule);
-            dirtyRef.current = false;
+            const formUnchanged = edits === editsRef.current;
+            if (formUnchanged) dirtyRef.current = false;
             initializedRef.current = true;
             const warnText = Array.isArray(res?.warnings) && res.warnings.length ? ` · Warning: ${res.warnings.join(' ')}` : '';
             setSavedMsg(`Algo 2 rule saved (${describeRule(res?.rule || rule)})${warnText}`);
-            await refresh(res?.rule?.id || rule.id);
+            await refresh(formUnchanged ? res?.rule?.id || rule.id : null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to save Algo 2 rule');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const requireSaved = (what) => {
+        if (!savedRule && (dirtyRef.current || (status.rules || []).length === 0)) throw new Error(`${what}: the rule on the screen is not saved yet. Save it first.`);
+        if (dirtyRef.current || settingsDirtyRef.current) {
+            throw new Error(`${what}: ${dirtyRef.current ? 'the rule on the screen has' : 'the C2C or Universal Profit settings have'} changes that are not saved. Save them first, or open the saved rule again to drop them.`);
+        }
+    };
+
+    const toggleRule = async (item) => {
+        setBusy(true);
+        setError('');
+        setSavedMsg('');
+        try {
+            await apiPost('/api/ha-hold/rules', { ...item, enabled: !item.enabled, chartType: 'candle' });
+            setSavedMsg(`${describeRule(item)} switched ${item.enabled ? 'OFF' : 'ON'}`);
+            await refresh(null);
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Failed to switch the rule');
         } finally {
             setBusy(false);
         }
@@ -638,14 +677,14 @@ export function HaHoldPanel({
         setError('');
         setSavedMsg('');
         try {
-            if (settingsDirtyRef.current) await saveStrategySettings(true);
-            if (nextEnabled && ((status.rules || []).length === 0 || dirtyRef.current)) {
-                await apiPost('/api/ha-hold/rules', buildRulePayload(true));
-                dirtyRef.current = false;
-            }
-            await apiPost('/api/ha-hold/master', { enabled: nextEnabled });
-            setSavedMsg(nextEnabled ? 'Algo 2 ON' : 'Algo 2 OFF');
-            await refresh(rule.id);
+            // The switch never saves anything: what is not finished must not start to trade.
+            if (nextEnabled) requireSaved('Algo 2 was not switched ON');
+            const res = await apiPost('/api/ha-hold/master', { enabled: nextEnabled });
+            const running = Number(res?.activeRuleCount ?? (status.rules || []).filter((item) => item.enabled).length);
+            setSavedMsg(!nextEnabled
+                ? 'Algo 2 OFF: no new entries. Open trades keep their exits.'
+                : running > 0 ? `Algo 2 ON: ${running} rule(s) running` : 'Algo 2 ON, but no rule is switched on. Switch a rule ON below.');
+            await refresh(null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Failed to toggle Algo 2');
         } finally {
@@ -672,16 +711,14 @@ export function HaHoldPanel({
         setError('');
         setSavedMsg('');
         try {
-            if (settingsDirtyRef.current) await saveStrategySettings(true);
-            if (dirtyRef.current || !(status.rules || []).some((r) => r.id === rule.id)) {
-                await apiPost('/api/ha-hold/rules', buildRulePayload(true));
-                dirtyRef.current = false;
-            }
+            requireSaved('Nothing was bought');
             const res = await apiPost('/api/ha-hold/manual-entry', {
                 ruleId: rule.id,
                 ...(optionType ? { optionType } : {})
             });
-            setSavedMsg(`Manual entry placed on ${optionType || describeRule(rule)} (Order ${res?.orderId || 'SUBMITTED'}). Initial point set to fill price.`);
+            setSavedMsg(res.status === 'WAITING'
+                ? `Buy order for ${res.quantity} ${res.symbol} sent; it is not filled yet.`
+                : `Bought ${res.quantity} ${res.symbol} at ₹${Number(res.price).toFixed(2)}${res.status === 'PARTIAL' ? ' (only a part of the order was filled)' : ''}. Initial point set to fill price.`);
             await refresh(rule.id);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Manual entry failed');
@@ -691,11 +728,15 @@ export function HaHoldPanel({
     };
 
     const manualExitTrade = async (legKey) => {
+        const { symbol, quantity } = status.activeEntries[legKey];
+        if (!window.confirm(`Sell ${quantity} ${symbol} at the market price now?`)) return;
         setBusy(true);
         setError('');
         try {
-            await apiPost('/api/ha-hold/manual-exit', { legKey });
-            setSavedMsg(`Exited ${legKey}. Trade moved to history.`);
+            const res = await apiPost('/api/ha-hold/manual-exit', { legKey });
+            const sold = `Sold ${res.quantity} ${res.symbol}${res.price > 0 ? ` at ₹${Number(res.price).toFixed(2)}` : ''}`;
+            if (res.status === 'WAITING') setSavedMsg(`Sell order for ${res.symbol} sent; it is not filled yet.`);
+            else setSavedMsg(res.status === 'PARTIAL' ? `${sold}; the rest is still open.` : `${sold}. Trade moved to history.`);
             await refresh(null);
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Manual exit failed');
@@ -705,6 +746,13 @@ export function HaHoldPanel({
     };
 
     const deleteRule = async (id) => {
+        const item = savedRules.find((r) => r.id === id);
+        setSavedMsg('');
+        if (Object.keys(status.activeEntries || {}).some((key) => key === id || key.startsWith(`${id}:`))) {
+            setError(`"${describeRule(item)}" has an open trade. Close the trade first, then delete the rule.`);
+            return;
+        }
+        if (!window.confirm(`Delete "${describeRule(item)}"? This cannot be undone.`)) return;
         setBusy(true);
         setError('');
         try {
@@ -816,8 +864,8 @@ export function HaHoldPanel({
             if (!isExit) {
                 entriesById.set(key, item);
             } else {
+                // The buy stays in the list: a trade can be sold in parts.
                 const openRow = entriesById.get(key) || null;
-                entriesById.delete(key);
                 rows.push({
                     tradeId: item.tradeId || key,
                     symbol: item.symbol || openRow?.symbol || '—',
@@ -844,15 +892,14 @@ export function HaHoldPanel({
                 <div>
                     <h2 className="text-sm font-bold text-slate-100">Algo 2 – Original Price Strategy</h2>
                     <p className="text-[11px] text-slate-400">
-                        Evaluates the contract&apos;s own original 1-min candle (never Heikin-Ashi). Initial point = actual fill price. Exits: Initial Stop, Profit Target, C2C, Universal Exit, Square-Off (first hit wins).
+                        Enters on the contract&apos;s own original 1-min candle. The chart draws Heikin-Ashi candles: green above the cost, red below it. Cost = actual fill price. Exits: Initial Stop, Profit Target, C2C, Universal Exit, Square-Off (first hit wins).
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                     <button
                         type="button"
                         onClick={() => {
-                            dirtyRef.current = true;
-                            setRule({ ...DEFAULT_RULE, id: makeRuleId(), tradingsymbol: '' });
+                            updateRule({ ...DEFAULT_RULE, id: makeRuleId(), tradingsymbol: '' });
                         }}
                         className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-2 text-xs font-bold text-cyan-300"
                     >
@@ -909,22 +956,27 @@ export function HaHoldPanel({
                             >
                                 <button
                                     type="button"
-                                    onClick={() => { dirtyRef.current = false; applyStoredRule(item); }}
+                                    onClick={() => {
+                                        dirtyRef.current = false;
+                                        settingsDirtyRef.current = false; // the saved C2C and Universal Profit come back too
+                                        applyStoredRule(item);
+                                        void refresh(null);
+                                    }}
                                     className="min-w-0 flex-1 text-left"
                                 >
                                     <div className="truncate font-bold text-slate-100">{describeRule(item)}</div>
                                     <div className="mt-0.5 truncate text-[10px] text-slate-400">
                                         1m HA Hold · Lots: {item.lots || 1}
                                     </div>
+                                    {item.enabled && notesOf(status.legNotes, item.id).map((text) => (
+                                        <div key={text} className="mt-0.5 text-[10px] text-amber-300">{text}</div>
+                                    ))}
                                 </button>
                                 <div className="flex items-center gap-1">
                                     <button
                                         type="button"
                                         disabled={busy}
-                                        onClick={async () => {
-                                            await apiPost('/api/ha-hold/rules', { ...item, enabled: !item.enabled, chartType: 'candle' });
-                                            await refresh(null);
-                                        }}
+                                        onClick={() => void toggleRule(item)}
                                         className={`rounded px-2 py-1 text-[10px] font-bold ${item.enabled ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-400'}`}
                                     >
                                         {item.enabled ? 'ON' : 'OFF'}
@@ -1501,14 +1553,17 @@ export function HaHoldPanel({
                         />
                     </label>
                     <div className="block text-[11px] text-slate-400">
-                        <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
-                            <input
-                                type="checkbox"
-                                checked={Boolean(rule.haHold?.initialStopEnabled)}
-                                onChange={(e) => updateHaHold({ initialStopEnabled: e.target.checked })}
-                                className="accent-cyan-500"
-                            />
-                            Initial Stop (optional)
+                        <label className="block text-[11px] text-slate-400">
+                            Initial Stop <span className="text-rose-400">*</span>
+                            <select
+                                value={rule.haHold?.initialStopEnabled == null ? '' : rule.haHold.initialStopEnabled ? 'STOP' : 'NONE'}
+                                onChange={(e) => updateHaHold({ initialStopEnabled: { '': null, STOP: true, NONE: false }[e.target.value] })}
+                                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                            >
+                                <option value="">Choose…</option>
+                                <option value="STOP">Stop below the cost</option>
+                                <option value="NONE">No stop</option>
+                            </select>
                         </label>
                         {rule.haHold?.initialStopEnabled ? (
                             <>
@@ -1526,9 +1581,9 @@ export function HaHoldPanel({
                                     <span className="mt-0.5 block text-[10px] text-amber-300">Warning: buffer 0 puts stop right at fill price.</span>
                                 )}
                             </>
-                        ) : (
-                            <span className="mt-1 block text-[10px] text-slate-500">
-                                Off: if C2C is off, falling below entry changes chart color only.
+                        ) : rule.haHold?.initialStopEnabled === false && (
+                            <span className="mt-1 block text-[10px] text-amber-300">
+                                A price that only falls has no limit: the trade stays open until the square-off.
                             </span>
                         )}
                     </div>
@@ -1581,7 +1636,7 @@ export function HaHoldPanel({
                             C2C (Cost-to-Cost)
                         </label>
                         <div className="grid grid-cols-2 gap-1.5">
-                            <label className="block text-[10px] text-slate-400">Trigger (0=any profit)
+                            <label className="block text-[10px] text-slate-400" title="Once the price was above the cost, coming back to the cost closes the trade. After this many points of profit, the trade closes at cost + Lock instead.">Trigger for Lock (0=off)
                                 <input
                                     type="number" min="0" step="0.5"
                                     value={strategySettings.risk?.ctc_trigger_points ?? 0}
@@ -1589,7 +1644,7 @@ export function HaHoldPanel({
                                     className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
                                 />
                             </label>
-                            <label className="block text-[10px] text-slate-400">Lock (0=entry)
+                            <label className="block text-[10px] text-slate-400">Lock (0=cost)
                                 <input
                                     type="number" min="0" step="0.5"
                                     value={strategySettings.risk?.ctc_lock_points ?? 0}

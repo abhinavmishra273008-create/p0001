@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { logError, logInfo, logWarn } from '../logger.js';
 import { brokerCall, BROKER_PRIORITY, isBrokerRateLimit } from '../broker/angelRateGate.js';
 import { angelHeaders } from '../broker/angelHttp.js';
+import { getBucketTimestamp, isBucketStart } from '../stream/candleAggregator.js';
 
 const HISTORY_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../.cache/candle-history');
 const ANGEL_CANDLE_URL = 'https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData';
@@ -100,6 +101,9 @@ const COOLDOWN_BASE_MS = 5_000;
 const COOLDOWN_MAX_MS = 30_000;
 // Escalation resets after a quiet minute (see AngelRateGate STRIKE_DECAY_MS).
 const COOLDOWN_DECAY_MS = 60_000;
+// Candles that miss ticks are completed with the broker's: this long after the minute is over, and so often.
+const REPAIR_DELAY_MS = 4_000;
+const REPAIR_ATTEMPTS = 5;
 const INTERVAL_SECONDS = {
     ONE_MINUTE: 60,
     TWO_MINUTE: 120,
@@ -189,10 +193,50 @@ export class HistoricalCandleService {
     rateLimitStrikes = 0;
     lastRateLimitAt = 0;
     todayRefreshAt = new Map();
+    // Contracts a chart or a rule reads: symbol -> { exchange, symboltoken }
+    wanted = new Map();
+    // Contracts whose incomplete candles wait for the broker's: symbol -> timer
+    repairs = new Map();
 
     constructor(sessionManager, candleAggregator = null) {
         this.sessionManager = sessionManager;
         this.candleAggregator = candleAggregator;
+        candleAggregator?.on?.('candle:partial', ({ symbol }) => this.planRepair(symbol));
+    }
+
+    /**
+     * A contract whose ticks started in the middle of a minute has candles that miss their beginning. One
+     * request for its 1-minute candles, right after that minute, completes those of every timeframe.
+     */
+    planRepair(symbol, attempt = 1) {
+        if (!this.wanted.has(symbol) || this.repairs.has(symbol) || attempt > REPAIR_ATTEMPTS) return;
+        const now = Date.now();
+        const due = (Math.floor(now / 60_000) + 1) * 60_000 + REPAIR_DELAY_MS;
+        const timer = setTimeout(async () => {
+            await this.repairCandles(symbol).catch((error) => logWarn('Incomplete candles could not be completed yet', { symbol, attempt, error: error?.message }));
+            this.repairs.delete(symbol);
+            if (this.candleAggregator.partialIntervals(symbol).length > 0) this.planRepair(symbol, attempt + 1);
+        }, Math.max(due, this.rateLimitedUntil) - now);
+        timer.unref?.();
+        this.repairs.set(symbol, timer);
+    }
+
+    async repairCandles(symbol) {
+        const { exchange, symboltoken } = this.wanted.get(symbol);
+        const chunk = historyChunks('ONE_MINUTE')[0];
+        const intervals = this.candleAggregator.partialIntervals(symbol);
+        if (!chunk || intervals.length === 0) return;
+        await this.sessionManager.getValidSession();
+        const fetchedAt = Date.now();
+        const today = formatIstDate(new Date(istMidnightMs() + (9 * 60 + 15) * 60_000));
+        const response = await brokerCall('getCandleData', () => fetchAngelCandles(this.sessionManager.getSdk(), {
+            exchange, symboltoken, interval: 'ONE_MINUTE', fromdate: today, todate: chunk.todate
+        }), { retryable: true, priority: BROKER_PRIORITY.chart, dedupeKey: `repair:${exchange}:${symboltoken}:${fetchedAt}` });
+        const minutes = this.normalizeBrokerCandles(response?.data);
+        for (const interval of intervals) {
+            this.candleAggregator.completeFromBroker(symbol, interval, aggregateCandles(minutes, interval), fetchedAt);
+        }
+        logInfo('Candles that missed ticks were completed with the candles of the broker', { symbol, intervals });
     }
 
     remember(symbol, interval, symbolRef) {
@@ -214,6 +258,10 @@ export class HistoricalCandleService {
         const normalizedInterval = interval || 'ONE_MINUTE';
         if (symbol && exchange && symboltoken) {
             this.remember(symbol, normalizedInterval, { exchange, token: symboltoken });
+            if (allowBroker) {
+                this.wanted.set(symbol, { exchange: String(exchange).toUpperCase(), symboltoken: String(symboltoken) });
+                if (this.candleAggregator?.partialIntervals?.(symbol).length > 0) this.planRepair(symbol);
+            }
         }
 
         // 2m bars are built from the 1m history: one broker call serves both timeframes.
@@ -332,6 +380,8 @@ export class HistoricalCandleService {
             const failedAt = { ...(existing?.brokerDay === today ? (existing?.failedAt || {}) : {}) };
             let brokerSucceeded = false;
             let candles = mergeCandles(existing?.candles || [], fallback);
+            const fetchedAt = Date.now();
+            let brokerCandles = [];
             let lastError = null;
             let rateLimited = false;
 
@@ -359,7 +409,9 @@ export class HistoricalCandleService {
                         priority: BROKER_PRIORITY.chart,
                         dedupeKey: `candle:${key}:${chunk.id}`
                     });
-                    candles = mergeCandles(candles, this.normalizeBrokerCandles(response?.data, interval));
+                    const rows = this.normalizeBrokerCandles(response?.data, interval);
+                    brokerCandles = brokerCandles.concat(rows);
+                    candles = mergeCandles(candles, rows);
                     fetchedDays.add(chunk.id);
                     failedDays.delete(chunk.id);
                     delete failedAt[chunk.id];
@@ -426,6 +478,7 @@ export class HistoricalCandleService {
             if (candles.length > 0) {
                 await this.writeCache(key, record);
                 if (this.candleAggregator && symbol) {
+                    this.candleAggregator.completeFromBroker(symbol, interval, brokerCandles, fetchedAt);
                     this.candleAggregator.reconcileWithBroker(symbol, interval, candles);
                     this.candleAggregator.seedFromHistory(symbol, interval, candles);
                 }
@@ -550,6 +603,8 @@ export class HistoricalCandleService {
         try {
             const parsed = JSON.parse(await readFile(this.diskPath(key), 'utf8'));
             if (!Array.isArray(parsed?.candles)) return null;
+            // Older versions started the 2, 10 and 30 minute candles at other times.
+            if (parsed.interval) parsed.candles = parsed.candles.filter((bar) => isBucketStart(bar.time, parsed.interval));
             this.memory.set(key, parsed);
             if (parsed.symbol && parsed.interval) {
                 this.symbolIndex.set(`${String(parsed.symbol).toUpperCase()}:${parsed.interval}`, {
@@ -627,19 +682,10 @@ function brokerInterval(interval) {
 }
 
 export function aggregateCandles(rows, interval) {
-    const seconds = {
-        TWO_MINUTE: 120,
-        THREE_MINUTE: 180,
-        FIVE_MINUTE: 300,
-        TEN_MINUTE: 600,
-        FIFTEEN_MINUTE: 900,
-        THIRTY_MINUTE: 1800,
-        ONE_HOUR: 3600
-    }[interval];
-    if (!seconds) return mergeCandles(rows);
+    if (!INTERVAL_SECONDS[interval] || interval === 'ONE_MINUTE') return mergeCandles(rows);
     const buckets = new Map();
     for (const candle of mergeCandles(rows)) {
-        const time = Math.floor(candle.time / seconds) * seconds;
+        const time = getBucketTimestamp(candle.time * 1000, interval);
         const current = buckets.get(time);
         if (!current) {
             buckets.set(time, { ...candle, time, status: 'finalized' });
