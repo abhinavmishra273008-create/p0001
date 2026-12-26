@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { apiDelete, apiGet, apiPost } from '../lib/api';
+import { useApi } from '../lib/apiContext';
 import { notesOf } from './AlgoAutomationPanel';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
@@ -38,7 +38,6 @@ const DEFAULT_RULE = {
     timeframe: 'ONE_MINUTE',
     maxEntriesPerDay: '',
     allowSameCandleReentry: false,
-    reentryDelaySec: '',
     entryFilters: [],
     filterBar: 'auto',
     strikeSelection: {
@@ -328,6 +327,7 @@ export function HaHoldPanel({
     unsubscribeChart,
     addCandleListener
 }) {
+    const { apiDelete, apiGet, apiPost } = useApi();
     const [status, setStatus] = useState({
         strategyId: 'haHold',
         enabled: false,
@@ -377,7 +377,6 @@ export function HaHoldPanel({
             chartType: 'candle',
             timeframe: 'ONE_MINUTE',
             maxEntriesPerDay: stored.maxEntriesPerDay ?? '',
-            reentryDelaySec: stored.reentryDelaySec ?? '',
             strikeSelection: { ...DEFAULT_RULE.strikeSelection, ...(stored.strikeSelection || {}) },
             schedule: { ...DEFAULT_RULE.schedule, ...(stored.schedule || {}) },
             entryTrigger: { ...DEFAULT_RULE.entryTrigger, ...(stored.entryTrigger || {}) },
@@ -602,14 +601,12 @@ export function HaHoldPanel({
         const stopBufferPts = initialStopEnabled ? parseOptNum(rule.haHold?.stopBufferPts) : null;
         const targetPts = parseOptNum(rule.haHold?.targetPts) ?? 0;
         const maxEntriesPerDay = parseOptNum(rule.maxEntriesPerDay);
-        const reentryDelaySec = parseOptNum(rule.reentryDelaySec);
         return {
             ...rule,
             enabled: shouldEnable,
             signalSource: 'CONTRACT',
             chartType: 'candle',
             maxEntriesPerDay: maxEntriesPerDay == null ? null : Math.floor(maxEntriesPerDay),
-            reentryDelaySec: reentryDelaySec == null ? null : Math.floor(reentryDelaySec),
             haHold: {
                 initialStopEnabled,
                 stopBufferPts,
@@ -1542,7 +1539,7 @@ export function HaHoldPanel({
                     </label>
                 </div>
 
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                     <label className="block text-[11px] text-slate-400">Lots
                         <input
                             type="number"
@@ -1606,19 +1603,6 @@ export function HaHoldPanel({
                             placeholder="Required (>=1)"
                             value={rule.maxEntriesPerDay ?? ''}
                             onChange={(e) => updateRule((c) => ({ ...c, maxEntriesPerDay: e.target.value === '' ? '' : Math.max(1, parseInt(e.target.value, 10) || 1) }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </label>
-                    <label className="block text-[11px] text-slate-400">
-                        Re-entry Delay (s) <span className="text-rose-400">*</span>
-                        <input
-                            type="number"
-                            min="0"
-                            max="3600"
-                            required
-                            placeholder="Required (>=0)"
-                            value={rule.reentryDelaySec ?? ''}
-                            onChange={(e) => updateRule((c) => ({ ...c, reentryDelaySec: e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0) }))}
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                         />
                     </label>

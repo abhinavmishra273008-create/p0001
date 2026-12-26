@@ -33,9 +33,10 @@ import { DurableOrderStore } from './services/durableOrderStore.js';
 import { BrokerReconciliationService } from './services/brokerReconciliationService.js';
 import { isCorsOriginAllowed, isMutatingOriginAllowed } from './auth/requestSecurity.js';
 import { authenticateWebSocket } from './auth/wsAuth.js';
-import { AlgoRuleStore } from './accounts/algoRuleStore.js';
+import { AlgoRuleStore, readsSpotCandles } from './accounts/algoRuleStore.js';
 import { buildPaperSnapshot } from './services/paperSnapshot.js';
 import { AutomationPipeline } from './automation/automationPipeline.js';
+import { RecordingSession } from './automation/recordingSession.js';
 import { TickRecorder, isWithinIstMarketHours } from './stream/tickRecorder.js';
 import { OrderFillTracker, unwrapOrderUpdate } from './services/orderFillTracker.js';
 import { ExecutionTimelineTracker } from './services/executionTimelineTracker.js';
@@ -309,6 +310,40 @@ const automationPipeline = new AutomationPipeline({
     riskService: riskManagementService,
     tickRecorder
 }).start();
+
+/** The saved rules and settings, for a recording to start with. Both algos are off there until the user switches them on. */
+function readLiveConfig() {
+    return {
+        capital: paperBroker.startingBalance,
+        limits: { maxQty: env.MAX_ORDER_QTY, maxValue: env.MAX_ORDER_VALUE, ...riskManagementService.getSlippageLimits() },
+        settings: indicatorSettingsStore.getSettings().settings,
+        chargeRates: riskManagementService.getChargeRates(),
+        algo1: {
+            // A recording has no index candles: a rule that reads them is off until it reads the contract.
+            rules: algoRuleStore.rules.map((rule) => ({ ...rule, accountId: null, enabled: rule.enabled && !readsSpotCandles(rule) })),
+            masterEnabled: false
+        },
+        haHold: {
+            rules: haHoldRuleStore.rules.map((rule) => ({ ...rule, accountId: null })),
+            masterEnabled: false,
+            settings: haHoldRuleStore.getSettings()
+        }
+    };
+}
+
+// Recording mode: the Algo 1 and Algo 2 tabs on a recording. It has nothing in common with the live engine above.
+const recordingSession = new RecordingSession({
+    dir: tickRecorder.dir,
+    instrumentService,
+    historicalCandleService,
+    readLiveConfig,
+    onMessage: (message) => {
+        const payload = JSON.stringify({ type: 'recording', ...message });
+        for (const client of wsClients) {
+            if (client.readyState === 1) client.send(payload);
+        }
+    }
+});
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const dashboardSessions = createDashboardSessionStore({
     ttlMs: SESSION_TTL_MS,
@@ -352,8 +387,7 @@ const streamClient = new SmartStreamClient(sessionManager, {
 const orderStreamClient = new OrderStreamClient(sessionManager, {
     onStatus: (state) => logInfo('Angel order stream state', { state }),
     onUpdate: (update) => {
-        // The fill tracker books what was filled. Angel nests the order under `orderData`; the
-        // order store reads it flat.
+       
         orderFillTracker.handleOrderUpdate(update);
         const intent = durableOrderStore.applyOrderUpdate(unwrapOrderUpdate(update) || update);
         if (!intent) return;
@@ -941,6 +975,7 @@ async function bootstrap() {
         haHoldManager,
         haHoldRuleStore,
         tickRecorder,
+        recordingSession,
         keepAwake,
         algo2Contracts,
         keepChainLive,
@@ -1003,6 +1038,7 @@ async function bootstrap() {
                 ticks: getLatestTickRecord(),
                 ...(brokerRouter.isPaperMode() ? {} : { accountSnapshot: accountService.getSnapshot() })
             }));
+            socket.send(JSON.stringify({ type: 'recording', ...recordingSession.snapshot() }));
         },
         onMessage: (text) => handleClientMessage(socket, text),
         onClose: () => {
@@ -1139,6 +1175,7 @@ async function bootstrap() {
         orderStreamClient.stop();
         orderFillTracker.stop();
         automationPipeline.stop();
+        await recordingSession.stop();
         await Promise.all([
             riskManagementService.save(),
             signalManager.trades.save(),
@@ -1160,6 +1197,12 @@ async function bootstrap() {
 async function handleClientMessage(socket, raw) {
     try {
         const message = JSON.parse(raw);
+
+        // A chart of the recording that is open
+        if (message.type === 'recording:subscribe') {
+            recordingSession.subscribeChart(String(message.symbol || ''), String(message.interval || 'ONE_MINUTE'));
+            return;
+        }
 
         // Chart Subscription Room
         if (message.type === 'chart:subscribe') {

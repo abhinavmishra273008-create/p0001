@@ -1,7 +1,7 @@
 # Progress
 
-State saved: 26 Dec 2026, after the Start / Stop recording was built. Branch `audit/phases-1-6`, last commit `52dd156`. There is no SPEC.md.
-**Nothing of this work is committed.** It waits for the user's yes.
+State saved: 27 Dec 2026, after Recording mode was built. Branch `audit/phases-1-6`. There is no SPEC.md.
+Everything up to Recording mode and the removal of the Algo 2 re-entry delay is committed.
 
 ## Done
 
@@ -32,6 +32,18 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 - Code: `backend/src/stream/tickRecorder.js`, `backend/src/automation/recordingBacktest.js`, `frontend/src/components/ReplayDashboard.jsx`.
 - Tests: `e2e/session.mjs`, `sessionday.mjs`, `dayreplay.mjs`, `chainlive.mjs`, `again.mjs`. Evidence: `evidence2` (`session`, `sessionopen`, `sessionend`, `dayreplay2`, `chainlive`, `again2`).
 - The recording checks in `ROUND2.md` (C5, C6, L8) describe the automatic recording from before this change.
+
+## Recording mode (27 Dec 2026, asked for by the user)
+
+- **Recording** stands beside Paper and Real. With an open recording the normal Algo 1 and Algo 2 tabs run on its prices: open, set the conditions, switch the algo on, press Play.
+- It runs in its own worker thread with its own clock, paper account and a copy of the rules and settings. Both master switches are off at the start. The live engine goes on.
+- "From the start" keeps the conditions and clears the trades. Leaving Recording closes the session and drops the copy.
+- A recording has no index price: ATM / ITM / OTM / delta mean the recorded CE and PE, an exact strike must be in the recording, and a rule that reads index candles is refused.
+- Loading a recording in the Replay Lab no longer runs the algos by itself. Its button still does.
+- Code: `backend/src/automation/recordingSession.js`, `recordingSessionWorker.js`, `frontend/src/components/RecordingBar.jsx`, `frontend/src/lib/apiContext.js`.
+- Algo 2 has no re-entry delay any more (field, check and saved value are removed). "Allow same-candle re-entry" stays; when it is off, the next buy waits for the next minute. Algo 1 keeps its delay.
+- The older checks in `e2e/` still expect that delay for Algo 2 (`checks/algo2.mjs`). They were not changed.
+- Not tested: the user runs the algos on recordings personally and wants no tests made for it. Only the build was checked.
 
 ## Real trading (26 Dec 2026, asked for by the user)
 
@@ -64,7 +76,7 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 ## Next steps
 
 1. The user tries the app in paper mode.
-2. Commit, only when the user says yes.
+2. Commit further changes only when the user says yes.
 
 ## Test files
 

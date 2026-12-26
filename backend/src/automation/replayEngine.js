@@ -29,15 +29,15 @@ import { AutomationPipeline } from './automationPipeline.js';
 import { cloneDefaultIndicatorSettings } from '../../../shared/indicators/defaults.js';
 import { candleDirection } from '../../../shared/indicators/candleColor.js';
 
-const CLOSE_CLOCK_MS = 100; // server.js: candleAggregator.startCloseClock()
-const SCHEDULE_CLOCK_MS = 1_000; // server.js: signalManager.startScheduleClock(1000)
+export const CLOSE_CLOCK_MS = 100; // server.js: candleAggregator.startCloseClock()
+export const SCHEDULE_CLOCK_MS = 1_000; // server.js: signalManager.startScheduleClock(1000)
 
 /** HH:MM:SS.mmm in IST for an epoch-ms time. */
 export function istClock(ms) {
     return new Date(Number(ms) + 19_800_000).toISOString().slice(11, 23);
 }
 
-function installSimClock(startMs) {
+export function installSimClock(startMs) {
     const RealDate = globalThis.Date;
     let now = Number(startMs);
     class SimDate extends RealDate {
@@ -58,7 +58,21 @@ function installSimClock(startMs) {
     };
 }
 
-function buildInstrumentMaster(ticks, rules, instruments = []) {
+/** A recorded tick in the form of the live feed. */
+export function rawTickOf(t) {
+    const raw = { ltp: Number(t.ltp) };
+    if (t.bid != null) raw.bid = Number(t.bid);
+    if (t.ask != null) raw.ask = Number(t.ask);
+    if (t.oi != null) raw.openInterest = Number(t.oi);
+    if (t.et != null) raw.exchangeTimestamp = t.et;
+    if (t.lt != null) raw.lastTradedTimestamp = t.lt;
+    if (t.v != null) raw.volume = Number(t.v);
+    if (t.q != null) raw.lastTradedQty = Number(t.q);
+    if (t.seq != null) raw.sequenceNumber = t.seq;
+    return raw;
+}
+
+export function buildInstrumentMaster(ticks, rules, instruments = []) {
     const master = new InstrumentMasterService();
     const seen = new Map();
     // Real instrument rows first (lot size, type): orders are sized from them.
@@ -269,16 +283,7 @@ export async function runReplay({
             if (t.rt > end) break; // simulated time ends at untilMs
             await advanceTo(t.rt);
             const ref = master.getBySymbol(t.sym) || { symbol: t.sym, token: String(t.tok || ''), exchange: t.ex || 'NSE', exchangeType: t.xt ?? 1 };
-            const raw = { ltp: Number(t.ltp) };
-            if (t.bid != null) raw.bid = Number(t.bid);
-            if (t.ask != null) raw.ask = Number(t.ask);
-            if (t.oi != null) raw.openInterest = Number(t.oi);
-            if (t.et != null) raw.exchangeTimestamp = t.et;
-            if (t.lt != null) raw.lastTradedTimestamp = t.lt;
-            if (t.v != null) raw.volume = Number(t.v);
-            if (t.q != null) raw.lastTradedQty = Number(t.q);
-            if (t.seq != null) raw.sequenceNumber = t.seq;
-            pipeline.ingestTick(ref, raw, t.rt);
+            pipeline.ingestTick(ref, rawTickOf(t), t.rt);
             await settle();
         }
         await advanceTo(end);

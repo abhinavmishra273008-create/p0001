@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiDelete, apiGet, apiPost, setAuthToken } from './lib/api';
+import { ApiProvider, RECORDING_API } from './lib/apiContext';
 import { useBackendSocket } from './hooks/useBackendSocket';
 import { useLiveCandles } from './hooks/useLiveCandles';
 import { useTradeOverlay } from './hooks/useTradeOverlay';
@@ -15,6 +16,7 @@ import { MultiAccountPanel } from './components/MultiAccountPanel';
 import { ProfileSettings } from './components/ProfileSettings';
 import { AlgoAutomationPanel } from './components/AlgoAutomationPanel';
 import { HaHoldPanel } from './components/HaHoldPanel';
+import { RecordingBar } from './components/RecordingBar';
 import { ReplayDashboard } from './components/ReplayDashboard';
 
 const NAV_TABS = [
@@ -29,6 +31,9 @@ const NAV_TABS = [
     { id: 'profile', label: 'Settings', icon: '⚙' }
 ];
 const NAV_IDS = NAV_TABS.map((tab) => tab.id);
+// With a recording only the two algos run on its prices. The other pages belong to the live market.
+const RECORDING_NAV_IDS = ['automation', 'ha-hold', 'replay'];
+const RECORDING_MODE_KEY = 'recordingMode';
 const SELECTED_SYMBOL_KEY = 'selectedSymbol';
 const HEALTH_POLL_MS = 30_000;
 
@@ -76,6 +81,7 @@ export default function App() {
     const [modeError, setModeError] = useState(null);
     const [navHistory, setNavHistory] = useState([]);
     const [automationPreset, setAutomationPreset] = useState(null);
+    const [recordingMode, setRecordingMode] = useState(() => readStorage(RECORDING_MODE_KEY) === 'on');
 
     const {
         connectionState,
@@ -87,8 +93,18 @@ export default function App() {
         send,
         subscribeChart,
         unsubscribeChart,
-        addCandleListener
+        addCandleListener,
+        recordingSession,
+        recordingTicks,
+        subscribeRecordingChart,
+        unsubscribeRecordingChart,
+        addRecordingListener
     } = useBackendSocket(authenticated);
+
+    useEffect(() => {
+        writeStorage(RECORDING_MODE_KEY, recordingMode ? 'on' : 'off');
+        if (recordingMode && !RECORDING_NAV_IDS.includes(activeNav)) setActiveNav('automation');
+    }, [recordingMode, activeNav]);
 
     // Sync account snapshot from real-time WebSocket broadcast (eliminates polling broker REST APIs)
     useEffect(() => {
@@ -191,8 +207,23 @@ export default function App() {
         setAuthenticated(false);
     };
 
+    /** Paper or Real was chosen: the recording is closed, with its trades and its copy of the rules. */
+    const leaveRecording = async () => {
+        await apiPost('/api/recording/close', {});
+        setRecordingMode(false);
+    };
+
     const handleToggleMode = async (targetMode) => {
         setModeError(null);
+        if (recordingMode) {
+            try {
+                await leaveRecording();
+            } catch (err) {
+                setModeError(errorText(err, 'The recording could not be closed'));
+                return;
+            }
+            if (targetMode === brokerMode) return;
+        }
         if (targetMode === 'LIVE') {
             setShowLiveConfirmModal(true);
             return;
@@ -323,6 +354,15 @@ export default function App() {
         return <LoginScreen onAuthenticated={() => setAuthenticated(true)} />;
     }
 
+    // What the two algo tabs get instead of the live feed while a recording is open.
+    const recordingFeed = {
+        feedState: { state: recordingSession?.playing ? 'RECORDING' : 'RECORDING_PAUSED', lastTickTime: recordingSession?.now },
+        ticks: recordingTicks,
+        subscribeChart: subscribeRecordingChart,
+        unsubscribeChart: unsubscribeRecordingChart,
+        addCandleListener: addRecordingListener
+    };
+
     const dayPnl = computeLiveDayPnl(accountSnapshot, ticks);
     const dayTone = toneOf(dayPnl);
 
@@ -347,23 +387,32 @@ export default function App() {
                                 <button
                                     type="button"
                                     onClick={() => handleToggleMode('PAPER')}
-                                    aria-pressed={brokerMode === 'PAPER'}
-                                    className={`segmented-item ${brokerMode === 'PAPER' ? 'bg-amber-400 text-slate-950 shadow-md shadow-amber-500/20 hover:text-slate-950' : ''}`}
+                                    aria-pressed={!recordingMode && brokerMode === 'PAPER'}
+                                    className={`segmented-item ${!recordingMode && brokerMode === 'PAPER' ? 'bg-amber-400 text-slate-950 shadow-md shadow-amber-500/20 hover:text-slate-950' : ''}`}
                                 >
                                     📝 Paper
                                 </button>
                                 <button
                                     type="button"
                                     onClick={() => handleToggleMode('LIVE')}
-                                    aria-pressed={brokerMode === 'LIVE'}
-                                    className={`segmented-item ${brokerMode === 'LIVE' ? 'bg-emerald-400 text-slate-950 shadow-md shadow-emerald-500/20 hover:text-slate-950' : ''}`}
+                                    aria-pressed={!recordingMode && brokerMode === 'LIVE'}
+                                    className={`segmented-item ${!recordingMode && brokerMode === 'LIVE' ? 'bg-emerald-400 text-slate-950 shadow-md shadow-emerald-500/20 hover:text-slate-950' : ''}`}
                                 >
                                     🟢 Real
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setRecordingMode(true)}
+                                    aria-pressed={recordingMode}
+                                    className={`segmented-item ${recordingMode ? 'bg-cyan-400 text-slate-950 shadow-md shadow-cyan-500/20 hover:text-slate-950' : ''}`}
+                                    title="Run Algo 1 and Algo 2 on a recording"
+                                >
+                                    ⏺ Recording
                                 </button>
                             </div>
 
                             <span className={`badge border tabular-nums ${TONE_PANEL[dayTone]} ${TONE_TEXT[dayTone]}`} title="Day P&L (live)">
-                                <span className="font-medium text-slate-400">P&amp;L</span>
+                                <span className="font-medium text-slate-400">{recordingMode ? `${brokerMode === 'LIVE' ? 'Real' : 'Paper'} ` : ''}P&amp;L</span>
                                 {formatSignedInr(dayPnl)}
                             </span>
 
@@ -425,8 +474,10 @@ export default function App() {
                                 key={tab.id}
                                 type="button"
                                 onClick={() => navigateTo(tab.id)}
+                                disabled={recordingMode && !RECORDING_NAV_IDS.includes(tab.id)}
+                                title={recordingMode && !RECORDING_NAV_IDS.includes(tab.id) ? 'Not used with a recording. Choose Paper or Real to open it.' : undefined}
                                 aria-current={activeNav === tab.id ? 'page' : undefined}
-                                className={`nav-tab ${activeNav === tab.id ? 'nav-tab-active' : ''}`}
+                                className={`nav-tab disabled:cursor-not-allowed disabled:opacity-40 ${activeNav === tab.id ? 'nav-tab-active' : ''}`}
                             >
                                 <span aria-hidden="true" className="text-sm leading-none opacity-80">{tab.icon}</span>
                                 {tab.label}
@@ -437,11 +488,15 @@ export default function App() {
             </header>
 
             <main className="mx-auto max-w-7xl space-y-4 px-4 py-4 sm:px-6">
-                <ModeBanner
-                    brokerMode={brokerMode}
-                    balance={accountSnapshot?.coins ?? accountSnapshot?.startingCoins ?? 0}
-                    onSwitch={handleToggleMode}
-                />
+                {recordingMode ? (
+                    <RecordingBar session={recordingSession} brokerMode={brokerMode} />
+                ) : (
+                    <ModeBanner
+                        brokerMode={brokerMode}
+                        balance={accountSnapshot?.coins ?? accountSnapshot?.startingCoins ?? 0}
+                        onSwitch={handleToggleMode}
+                    />
+                )}
 
                 {modeError && !showLiveConfirmModal && (
                     <div role="alert" className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-2 text-xs text-rose-200">
@@ -550,7 +605,15 @@ export default function App() {
 
                     {activeNav === 'profile' && <ProfileSettings onBalanceSaved={fetchAccount} />}
 
-                    {activeNav === 'automation' && (
+                    {recordingMode && ['automation', 'ha-hold'].includes(activeNav) && (recordingSession ? (
+                        <ApiProvider key={recordingSession.id} value={RECORDING_API}>
+                            {activeNav === 'automation' ? <AlgoAutomationPanel {...recordingFeed} /> : <HaHoldPanel {...recordingFeed} />}
+                        </ApiProvider>
+                    ) : (
+                        <p className="panel text-center text-xs text-slate-400">Choose a recording above and press Open.</p>
+                    ))}
+
+                    {!recordingMode && activeNav === 'automation' && (
                         <AlgoAutomationPanel
                             selectedSymbol={selectedSymbol || ''}
                             preset={automationPreset}
@@ -562,7 +625,7 @@ export default function App() {
                         />
                     )}
 
-                    {activeNav === 'ha-hold' && (
+                    {!recordingMode && activeNav === 'ha-hold' && (
                         <HaHoldPanel
                             selectedSymbol={selectedSymbol || ''}
                             feedState={feedState}
@@ -579,7 +642,7 @@ export default function App() {
                 </div>
 
                 <footer className="flex items-center justify-between border-t border-slate-800/70 pt-3 text-[11px] text-slate-600">
-                    <span>{brokerMode === 'PAPER' ? 'Paper trading · virtual funds' : 'Real trading · Angel One'}</span>
+                    <span>{recordingMode ? 'Recording · pretend orders' : brokerMode === 'PAPER' ? 'Paper trading · virtual funds' : 'Real trading · Angel One'}</span>
                     <span>v10.0.0</span>
                 </footer>
             </main>

@@ -48,6 +48,11 @@ export function useBackendSocket(enabled) {
     const [watchlist, setWatchlist] = useState([]);
     const [ticks, setTicks] = useState({});
     const [accountSnapshot, setAccountSnapshot] = useState(null);
+    // Recording mode: the open recording, its prices and its charts, apart from the live ones.
+    const [recordingSession, setRecordingSession] = useState(null);
+    const [recordingTicks, setRecordingTicks] = useState({});
+    const recordingListenersRef = useRef(new Set());
+    const recordingChartsRef = useRef(new Map()); // `${symbol}:${interval}` -> { symbol, interval, count }
     const wsRef = useRef(null);
     const candleListenersRef = useRef(new Set());
     const chartSubsRef = useRef(new Map());
@@ -86,6 +91,9 @@ export function useBackendSocket(enabled) {
                 for (const sub of chartSubsRef.current.values()) {
                     socket.send(JSON.stringify({ type: 'chart:subscribe', ...sub }));
                 }
+                for (const { symbol, interval } of recordingChartsRef.current.values()) {
+                    socket.send(JSON.stringify({ type: 'recording:subscribe', symbol, interval }));
+                }
             };
 
             socket.onclose = () => {
@@ -100,6 +108,16 @@ export function useBackendSocket(enabled) {
             socket.onmessage = (event) => {
                 try {
                     const payload = JSON.parse(event.data);
+
+                    if (payload.type === 'recording') {
+                        if (payload.state !== undefined) setRecordingSession(payload.state);
+                        if (payload.state === null) setRecordingTicks({});
+                        else if (payload.ticks) setRecordingTicks((prev) => mergeTicks(prev, payload.ticks));
+                        if (payload.event) {
+                            for (const listener of recordingListenersRef.current) listener(payload.event);
+                        }
+                        return;
+                    }
 
                     if (payload.streamState) {
                         setConnectionState((prev) => (prev === payload.streamState ? prev : payload.streamState));
@@ -206,6 +224,31 @@ export function useBackendSocket(enabled) {
         };
     }, []);
 
+    const subscribeRecordingChart = useCallback((symbol, interval = 'ONE_MINUTE') => {
+        if (!symbol) return;
+        const key = `${symbol}:${interval}`;
+        const count = (recordingChartsRef.current.get(key)?.count || 0) + 1;
+        recordingChartsRef.current.set(key, { symbol, interval, count });
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+            wsRef.current.send(JSON.stringify({ type: 'recording:subscribe', symbol, interval }));
+        }
+    }, []);
+
+    const unsubscribeRecordingChart = useCallback((symbol, interval = 'ONE_MINUTE') => {
+        const key = `${symbol}:${interval}`;
+        const chart = recordingChartsRef.current.get(key);
+        if (!chart) return;
+        if (chart.count > 1) recordingChartsRef.current.set(key, { ...chart, count: chart.count - 1 });
+        else recordingChartsRef.current.delete(key);
+    }, []);
+
+    const addRecordingListener = useCallback((callback) => {
+        recordingListenersRef.current.add(callback);
+        return () => {
+            recordingListenersRef.current.delete(callback);
+        };
+    }, []);
+
     const sortedWatchlist = useMemo(() => {
         return [...watchlist].sort((a, b) => a.symbol.localeCompare(b.symbol));
     }, [watchlist]);
@@ -220,6 +263,11 @@ export function useBackendSocket(enabled) {
         send,
         subscribeChart,
         unsubscribeChart,
-        addCandleListener
+        addCandleListener,
+        recordingSession,
+        recordingTicks,
+        subscribeRecordingChart,
+        unsubscribeRecordingChart,
+        addRecordingListener
     };
 }

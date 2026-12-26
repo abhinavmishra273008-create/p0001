@@ -50,11 +50,10 @@ export const DEFAULT_HA_HOLD_RULE = {
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
     accountId: null,
-    // Required before Algo 2 starts: the user must set maxEntriesPerDay (>= 1), reentryDelaySec (>= 0), and
+    // Required before Algo 2 starts: the user must set maxEntriesPerDay (>= 1) and
     // either haHold.stopBufferPts (>= 0; warn if 0) or haHold.initialStopEnabled: false.
     maxEntriesPerDay: null,
     allowSameCandleReentry: false,
-    reentryDelaySec: null,
     entryFilters: [],
     filterBar: 'auto',
     strikeSelection: {
@@ -136,7 +135,7 @@ export function getHaHoldWarnings(rule = {}) {
 
 /**
  * What is wrong with an Algo 2 rule, in words for the screen. A rule that is switched on must have a stop (or a
- * clear "no stop"), a maximum of trades and a re-entry delay; one that is off may still miss them.
+ * clear "no stop") and a maximum of trades; one that is off may still miss them.
  */
 export function validateHaHoldRule(rule = {}) {
     // The market this strategy is made for ends at 15:40.
@@ -163,15 +162,6 @@ export function validateHaHoldRule(rule = {}) {
         const m = Number(rule.maxEntriesPerDay);
         if (!Number.isInteger(m) || m < 1) {
             errors.push('Max Trades / Day must be a whole number, 1 or more.');
-        }
-    }
-
-    if (isMissingNumber(rule.reentryDelaySec)) {
-        if (on) errors.push('Enter the Re-entry Delay (0 or more seconds) before you switch the rule on.');
-    } else {
-        const d = Number(rule.reentryDelaySec);
-        if (!Number.isFinite(d) || d < 0 || d > 3600) {
-            errors.push('The Re-entry Delay must be between 0 and 3600 seconds.');
         }
     }
 
@@ -238,9 +228,8 @@ export class HaHoldRuleStore {
             ? null
             : Math.max(1, Math.floor(Number(rule.maxEntriesPerDay)));
         normalized.allowSameCandleReentry = rule.allowSameCandleReentry === true;
-        normalized.reentryDelaySec = isMissingNumber(rule.reentryDelaySec)
-            ? null
-            : Math.min(3600, Math.max(0, Math.floor(Number(rule.reentryDelaySec))));
+        // Algo 2 has no re-entry delay; rules saved earlier may still hold one.
+        delete normalized.reentryDelaySec;
 
         // Strictly contract's own original 1-min candle (never SPOT, never Heikin-Ashi).
         normalized.signalSource = 'CONTRACT';

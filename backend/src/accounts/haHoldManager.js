@@ -252,7 +252,7 @@ export class HaHoldManager extends AlgoManager {
     }
 
     /**
-     * Buys at once instead of waiting for a green candle. All limits of the rule count, except the re-entry delay.
+     * Buys at once instead of waiting for a green or a new candle. All other limits of the rule count.
      * Resolves to { status: 'FILLED' | 'PARTIAL' | 'WAITING' | 'REJECTED', symbol, quantity, price, orderId, error }.
      */
     async manualStartEntry(ruleId, { optionType = null } = {}) {

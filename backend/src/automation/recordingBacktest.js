@@ -260,20 +260,29 @@ export function runReplayInWorker(job, { timeoutMs = WORKER_TIMEOUT_MS } = {}) {
 }
 
 /**
- * Replay one recording through each chosen algo (each alone, in parallel).
- * `recording`: from loadRecordingForReplay; a leg can have `seedBars`, 1-minute candles from before the recording.
- * `algo1Rule` / `haHoldRule`: a saved rule (or a default one), or null to skip that algo.
+ * Past 1-minute candles before the recording (from the disk cache only, no broker call), so that indicators and
+ * Heikin-Ashi start from the same bars the chart had.
  */
-export async function runRecordingBacktest({
-    recording,
-    algo1Rule = null,
-    haHoldRule = null,
-    settings = {},
-    haHoldSettings = null,
-    capital = null,
-    timeoutMs = WORKER_TIMEOUT_MS,
-    run = runReplayInWorker
-}) {
+export async function addSeedBars(recording, historicalCandleService) {
+    for (const leg of recording.legs) {
+        if (!leg.token || !historicalCandleService?.getCandles) continue;
+        try {
+            const res = await historicalCandleService.getCandles({
+                exchange: leg.exchange,
+                symboltoken: leg.token,
+                interval: 'ONE_MINUTE',
+                symbol: leg.symbol,
+                allowBroker: false
+            });
+            leg.seedBars = Array.isArray(res) ? res : (res?.candles || []);
+        } catch {
+            // played without earlier candles
+        }
+    }
+}
+
+/** The contracts of a recording, and the candles from before it. */
+export function replayInstruments(recording) {
     const seedHistory = {};
     const instruments = recording.legs.map(({ symbol, opt, token, exchange, exchangeType, instrument, ticks, seedBars = [] }) => {
         const firstBucket = Math.floor(tickMs(ticks[0]) / 60_000) * 60;
@@ -292,6 +301,25 @@ export async function runRecordingBacktest({
             strike: instrument?.strike ?? null
         };
     });
+    return { instruments, seedHistory };
+}
+
+/**
+ * Replay one recording through each chosen algo (each alone, in parallel).
+ * `recording`: from loadRecordingForReplay; a leg can have `seedBars`, 1-minute candles from before the recording.
+ * `algo1Rule` / `haHoldRule`: a saved rule (or a default one), or null to skip that algo.
+ */
+export async function runRecordingBacktest({
+    recording,
+    algo1Rule = null,
+    haHoldRule = null,
+    settings = {},
+    haHoldSettings = null,
+    capital = null,
+    timeoutMs = WORKER_TIMEOUT_MS,
+    run = runReplayInWorker
+}) {
+    const { instruments, seedHistory } = replayInstruments(recording);
     const usableCapital = Number(capital) > 0 ? Number(capital) : null;
     const test = async (algo, rule, extra = {}) => {
         if (!rule) return null;

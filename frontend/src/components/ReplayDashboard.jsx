@@ -397,27 +397,23 @@ export function ReplayDashboard({ recorderState = null }) {
     }, []);
 
     /** Run the real Algo 1 / Algo 2 engines over a recording (paper, on the recorded times). */
-    const runBacktest = async (file = loaded, picks = {}) => {
-        if (!file) return;
-        const use1 = picks.applyAlgo1 ?? applyAlgo1;
-        const use2 = picks.applyAlgo2 ?? applyAlgo2;
-        const id1 = picks.algo1Id ?? selectedAlgo1Id;
-        const id2 = picks.algo2Id ?? selectedAlgo2Id;
-        const symbols = picks.symbols ?? shownSymbols;
-        if (!use1 && !use2) {
+    const runBacktest = async () => {
+        if (!loaded) return;
+        const symbols = shownSymbols;
+        if (!applyAlgo1 && !applyAlgo2) {
             setBt({ running: false, result: null, error: 'Tick Algo 1 and/or Algo 2 to test them on this recording.', key: '' });
             return;
         }
-        const key = `${file.name}|${symbols}|${use1 ? id1 : '-'}|${use2 ? id2 : '-'}`;
+        const key = `${loaded.name}|${symbols}|${applyAlgo1 ? selectedAlgo1Id : '-'}|${applyAlgo2 ? selectedAlgo2Id : '-'}`;
         const seq = btSeqRef.current + 1;
         btSeqRef.current = seq;
         setBt((prev) => ({ ...prev, running: true, error: '' }));
         try {
             const res = await apiPost('/api/recorder/backtest', {
-                name: file.name,
+                name: loaded.name,
                 symbols,
-                algo1RuleId: use1 ? id1 : null,
-                haHoldRuleId: use2 ? id2 : null
+                algo1RuleId: applyAlgo1 ? selectedAlgo1Id : null,
+                haHoldRuleId: applyAlgo2 ? selectedAlgo2Id : null
             });
             if (btSeqRef.current !== seq) return;
             setBt({ running: false, result: res, error: '', key });
@@ -449,12 +445,12 @@ export function ReplayDashboard({ recorderState = null }) {
             }).filter(Boolean);
             const symbols = (pair.length > 0 ? pair : all.slice(0, 1)).map((leg) => leg.symbol);
             const file = { name, legs: all };
+            btSeqRef.current += 1; // a run on the recording before this one no longer counts
             setLoaded(file);
             setShownSymbols(symbols);
             setBt({ running: false, result: null, error: '', key: '' });
             setCursor(20);
-            setMsg(`Loaded ${symbols.join(' + ')}. Testing your algos on it…`);
-            void runBacktest(file, { symbols });
+            setMsg(`Loaded ${symbols.join(' + ')}.`);
         } catch (e) {
             setErr(e instanceof Error ? e.message : 'Failed to load recording');
         } finally {
@@ -573,15 +569,6 @@ export function ReplayDashboard({ recorderState = null }) {
     const pickContract = (side, symbol) => {
         const symbols = shownSymbols.map((shown) => (loaded.legs.find((leg) => leg.symbol === shown)?.opt === side ? symbol : shown));
         setShownSymbols(symbols);
-        void runBacktest(loaded, { symbols });
-    };
-    const pickAlgo1 = (id) => {
-        setSelectedAlgo1Id(id);
-        if (loaded) void runBacktest(loaded, { algo1Id: id });
-    };
-    const pickAlgo2 = (id) => {
-        setSelectedAlgo2Id(id);
-        if (loaded) void runBacktest(loaded, { algo2Id: id });
     };
 
     return (
@@ -851,7 +838,7 @@ export function ReplayDashboard({ recorderState = null }) {
                         <button
                             type="button"
                             disabled={bt.running}
-                            onClick={() => void runBacktest(loaded)}
+                            onClick={() => void runBacktest()}
                             className="rounded bg-emerald-500 hover:bg-emerald-400 px-3 py-1.5 text-xs font-bold text-slate-950 disabled:opacity-50"
                         >
                             {bt.running ? 'Running…' : '▶ Test my algos on this recording'}
@@ -873,7 +860,7 @@ export function ReplayDashboard({ recorderState = null }) {
                                 </label>
                                 <select
                                     value={selectedAlgo1Id}
-                                    onChange={(e) => pickAlgo1(e.target.value)}
+                                    onChange={(e) => setSelectedAlgo1Id(e.target.value)}
                                     disabled={!applyAlgo1 || bt.running}
                                     className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 disabled:opacity-50"
                                 >
@@ -903,7 +890,7 @@ export function ReplayDashboard({ recorderState = null }) {
                                 </label>
                                 <select
                                     value={selectedAlgo2Id}
-                                    onChange={(e) => pickAlgo2(e.target.value)}
+                                    onChange={(e) => setSelectedAlgo2Id(e.target.value)}
                                     disabled={!applyAlgo2 || bt.running}
                                     className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-100 disabled:opacity-50"
                                 >

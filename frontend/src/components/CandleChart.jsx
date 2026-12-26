@@ -773,6 +773,10 @@ function CandleChartView({
         switch (state) {
             case 'LIVE':
                 return { text: 'LIVE FEED', bg: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' };
+            case 'RECORDING':
+                return { text: 'RECORDING', bg: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' };
+            case 'RECORDING_PAUSED':
+                return { text: 'RECORDING PAUSED', bg: 'bg-slate-500/20 text-slate-300 border-slate-500/30' };
             case 'STALE':
                 return { text: 'FEED STALE (>10s)', bg: 'bg-amber-500/20 text-amber-300 border-amber-500/30' };
             case 'RECONNECTING':

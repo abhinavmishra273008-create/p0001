@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { apiDelete, apiGet, apiPost } from '../lib/api';
+import { useApi } from '../lib/apiContext';
 import { AutomationChart } from './AutomationChart';
 import { UNDERLYING_KEY } from './OptionChain';
 import { sameSymbol } from '../lib/symbols';
@@ -288,6 +288,7 @@ export function AlgoAutomationPanel({
     unsubscribeChart,
     addCandleListener
 }) {
+    const { apiDelete, apiGet, apiPost } = useApi();
     const [status, setStatus] = useState({ enabled: false, masterEnabled: false, activeRuleCount: 0, stopAll: false, ruleStates: {}, legContracts: {}, entriesToday: {}, risk: null, rules: [] });
     const [statusLoaded, setStatusLoaded] = useState(false);
     const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });

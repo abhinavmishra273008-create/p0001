@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { apiPost } from '../lib/api';
+import { useApi } from '../lib/apiContext';
 import { NumberField } from './NumberField';
 
 // Mirrors shared/indicators/defaults.js (risk block). Every amount accepts 0 = that limit is off.
@@ -146,6 +146,7 @@ function Toggle({ checked, onChange, children }) {
  * that relies on a stop loss.
  */
 export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ risk = null, onChanged = null, onFormChange = null }, ref) {
+    const { apiPost } = useApi();
     const [form, setForm] = useState(DEFAULT_RISK);
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState(null);

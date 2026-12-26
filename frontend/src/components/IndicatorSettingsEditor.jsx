@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { apiGet, apiPut } from '../lib/api';
+import { useApi } from '../lib/apiContext';
 import { NumberField } from './NumberField';
 
 // Settings the automation uses when an entry/exit rule is "Configured Indicator Signal".
@@ -239,6 +239,7 @@ export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEdit
     { conditions = [], indicators = [], onSaved = null },
     ref
 ) {
+    const { apiGet, apiPut } = useApi();
     const keys = useMemo(
         () => [...new Set([...conditions.map(indicatorKeyForCondition), ...indicators].filter(Boolean))],
         [conditions.join('|'), indicators.join('|')] // eslint-disable-line react-hooks/exhaustive-deps

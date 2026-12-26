@@ -1,0 +1,201 @@
+// Recording mode: a recording takes the place of the live market for the Algo 1 and the Algo 2 tab.
+//
+// The session runs in its own worker thread (recordingSessionWorker.js) with its own clock, rules, risk state and paper
+// account. The tabs talk to it through /api/recording/session/..., which hands the request on to the same routes the live
+// tabs use. There is no broker in the worker, and nothing of it is written to the files of the live app.
+import { Worker } from 'node:worker_threads';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { logError, logInfo } from '../logger.js';
+import { addSeedBars, loadRecordingForReplay, replayInstruments } from './recordingBacktest.js';
+
+const ANSWER_MS = 30_000;
+const OPTION_SYMBOL = /^([A-Z&-]+?)(\d{2}[A-Z]{3})(\d{2})(\d+(?:\.\d+)?)(CE|PE)$/;
+
+// What the two tabs may ask the session. Everything else belongs to the live app.
+const SESSION_ROUTES = [
+    /^\/api\/algo\/(status|master|rules|resolve-strike|resume)$/,
+    /^\/api\/algo\/rules\/[^/]+$/,
+    /^\/api\/ha-hold\/(status|master|rules|settings|resume|manual-entry|manual-exit)$/,
+    /^\/api\/ha-hold\/rules\/[^/]+$/,
+    /^\/api\/risk\/(status|settings|reset-day|exit-all)$/,
+    /^\/api\/indicators\/(settings|reset)$/,
+    /^\/api\/options\/(underlyings|expiries|chain)$/,
+    /^\/api\/instruments\/search$/,
+    /^\/api\/trading\/stop-all$/
+];
+
+const problem = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+export const isSessionRoute = (url) => SESSION_ROUTES.some((route) => route.test(String(url).split('?')[0]));
+
+/**
+ * The contract of a recording. One that has expired is no longer in the broker's list: its name says what it is, and its
+ * lot size is taken from the listed contracts of the same underlying.
+ */
+function recordedInstrument(instrumentService, symbol) {
+    const listed = instrumentService.getBySymbol(symbol);
+    if (listed) return listed;
+    const match = OPTION_SYMBOL.exec(symbol);
+    if (!match) return null;
+    const [, name, dayMonth, year, strike] = match;
+    const [sibling] = instrumentService.options.get(name)?.values().next().value || [];
+    return {
+        symbol,
+        name,
+        expiry: `${dayMonth}20${year}`,
+        strike: Number(strike),
+        lotSize: sibling?.lotSize || 1,
+        instrumentType: sibling?.instrumentType || 'OPTIDX'
+    };
+}
+
+export class RecordingSession {
+    /**
+     * @param {() => object} opts.readLiveConfig the saved rules and settings of the live app; a new session starts with a copy
+     * @param {(message: object) => void} opts.onMessage { state }, { ticks } or { event } for the browsers
+     */
+    constructor({ dir, instrumentService, historicalCandleService, readLiveConfig, onMessage }) {
+        Object.assign(this, { dir, instrumentService, historicalCandleService, readLiveConfig, onMessage });
+        this.worker = null;
+        this.workDir = null;
+        this.name = null;
+        this.state = null;
+        this.ticks = {};
+        this.waiting = new Map(); // request id -> { resolve, reject, timer }
+        this.lastId = 0;
+        this.queue = Promise.resolve();
+    }
+
+    /** One start or stop after the other. */
+    inTurn(task) {
+        const turn = this.queue.then(task);
+        this.queue = turn.catch(() => {});
+        return turn;
+    }
+
+    /** What a browser gets when it connects. */
+    snapshot() {
+        return { state: this.state, ticks: this.ticks };
+    }
+
+    /** Opens a recording, paused at its first price. The conditions set in an open session are kept, its trades are not. */
+    open(name) {
+        return this.inTurn(async () => {
+            const recording = await loadRecordingForReplay({
+                filePath: path.join(this.dir, name),
+                instrumentFor: (symbol) => recordedInstrument(this.instrumentService, symbol)
+            }).catch((error) => { throw problem(404, error?.code === 'ENOENT' ? 'Recording not found' : error.message); });
+            await addSeedBars(recording, this.historicalCandleService);
+            const config = this.worker ? await this.ask({ type: 'export' }) : this.readLiveConfig();
+            await this.close();
+            await this.start(name, recording, config);
+            return this.state;
+        });
+    }
+
+    async start(name, recording, config) {
+        this.workDir = await mkdtemp(path.join(os.tmpdir(), 'recording-session-'));
+        const id = Date.now().toString(36);
+        const { instruments, seedHistory } = replayInstruments(recording);
+        const worker = new Worker(new URL('./recordingSessionWorker.js', import.meta.url), {
+            workerData: { id, name, day: recording.day, ticks: recording.ticks, instruments, seedHistory, config, workDir: this.workDir }
+        });
+        this.worker = worker;
+        this.name = name;
+        try {
+            await new Promise((resolve, reject) => {
+                worker.on('message', (text) => {
+                    if (worker !== this.worker) return;
+                    const message = JSON.parse(text);
+                    if (message.type === 'ready') resolve();
+                    else if (message.type === 'failed') reject(new Error(message.error));
+                    else this.receive(message);
+                });
+                worker.once('error', reject);
+                worker.once('exit', () => reject(new Error('The recording could not be opened.')));
+            });
+        } catch (error) {
+            await this.close();
+            throw error;
+        }
+        const ended = (error) => {
+            if (worker !== this.worker) return;
+            logError('The recording session stopped unexpectedly', { error: error?.stack || error?.message || String(error) });
+            void this.close();
+        };
+        worker.once('error', ended);
+        worker.once('exit', ended);
+        logInfo('Recording opened for Algo 1 and Algo 2', { file: name });
+    }
+
+    receive(message) {
+        if (message.type === 'answer') {
+            const waiting = this.waiting.get(message.id);
+            if (!waiting) return;
+            this.waiting.delete(message.id);
+            clearTimeout(waiting.timer);
+            waiting.resolve(message.answer);
+            return;
+        }
+        if (message.state) this.state = message.state;
+        if (message.ticks) Object.assign(this.ticks, message.ticks);
+        this.onMessage(message);
+    }
+
+    /** Sends a question to the worker and resolves to its answer. */
+    ask(question) {
+        if (!this.worker) return Promise.reject(problem(409, 'No recording is open. Choose one first.'));
+        this.lastId += 1;
+        const id = this.lastId;
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.waiting.delete(id);
+                reject(problem(504, 'The recording did not answer in time. Try again.'));
+            }, ANSWER_MS);
+            this.waiting.set(id, { resolve, reject, timer });
+            this.worker.postMessage({ ...question, id });
+        });
+    }
+
+    /** A request of the Algo 1 or the Algo 2 tab. Resolves to { statusCode, body }. */
+    request({ method, url, body }) {
+        if (!isSessionRoute(url)) return Promise.reject(problem(404, 'This is not possible with a recording.'));
+        return this.ask({ type: 'request', method, url, body });
+    }
+
+    /** Play, pause or change the speed. */
+    control({ action, speed }) {
+        return this.ask({ type: 'control', action, speed });
+    }
+
+    /** The same recording from its beginning. */
+    restart() {
+        if (!this.name) return Promise.reject(problem(409, 'No recording is open. Choose one first.'));
+        return this.open(this.name);
+    }
+
+    subscribeChart(symbol, interval) {
+        this.worker?.postMessage({ type: 'subscribe', symbol, interval });
+    }
+
+    stop() {
+        return this.inTurn(() => this.close());
+    }
+
+    async close() {
+        const { worker, workDir } = this;
+        Object.assign(this, { worker: null, workDir: null, name: null, state: null, ticks: {} });
+        for (const { reject, timer } of this.waiting.values()) {
+            clearTimeout(timer);
+            reject(problem(409, 'The recording was closed.'));
+        }
+        this.waiting.clear();
+        if (!worker) return;
+        // Told at once: after the waiting below another recording may be open already.
+        this.onMessage({ state: null });
+        await worker.terminate();
+        await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    }
+}

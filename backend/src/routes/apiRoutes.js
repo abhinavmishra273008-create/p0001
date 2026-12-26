@@ -10,7 +10,7 @@ import { extractOptionMeta, parseRecordingMeta, readRecordingBundle, readRecordi
 import { waitAtMost } from '../accounts/algoManager.js';
 import { DEFAULT_ALGO_RULE } from '../accounts/algoRuleStore.js';
 import { DEFAULT_HA_HOLD_RULE, getHaHoldWarnings } from '../accounts/haHoldRuleStore.js';
-import { loadRecordingForReplay, minuteCandles, recordingLegs, runRecordingBacktest } from '../automation/recordingBacktest.js';
+import { addSeedBars, loadRecordingForReplay, minuteCandles, recordingLegs, runRecordingBacktest } from '../automation/recordingBacktest.js';
 
 const candleSchema = z.object({
     exchange: z.string().optional(),
@@ -1123,7 +1123,6 @@ export async function registerApiRoutes(app, deps) {
             accountId: z.string().nullable().optional(),
             lots: z.number().int().min(1).optional(),
             maxEntriesPerDay: z.number().int().min(1).nullable().optional(),
-            reentryDelaySec: z.number().int().min(0).max(3600).nullable().optional(),
             allowSameCandleReentry: z.boolean().optional(),
             filterBar: z.enum(['auto', 'forming', 'closed']).optional(),
             signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
@@ -1374,7 +1373,6 @@ export async function registerApiRoutes(app, deps) {
             const haHoldRule = await pickRule(body.haHoldRuleId, deps.haHoldRuleStore, {
                 ...DEFAULT_HA_HOLD_RULE,
                 maxEntriesPerDay: 20,
-                reentryDelaySec: 0,
                 haHold: { initialStopEnabled: false, stopBufferPts: null, targetPts: 10 }
             });
             const instrumentFor = (symbol) => deps.instrumentService?.getBySymbol?.(symbol) || null;
@@ -1384,23 +1382,7 @@ export async function registerApiRoutes(app, deps) {
             } catch (error) {
                 return reply.status(404).send({ ok: false, error: error instanceof Error ? error.message : 'Recording not found' });
             }
-            // Past 1-minute candles before the recording (from the disk cache only, no broker
-            // call) so indicators and Heikin-Ashi start from the same bars the chart had.
-            for (const leg of recording.legs) {
-                if (!leg.token || !deps.historicalCandleService?.getCandles) continue;
-                try {
-                    const res = await deps.historicalCandleService.getCandles({
-                        exchange: leg.exchange,
-                        symboltoken: leg.token,
-                        interval: 'ONE_MINUTE',
-                        symbol: leg.symbol,
-                        allowBroker: false
-                    });
-                    leg.seedBars = Array.isArray(res) ? res : (res?.candles || []);
-                } catch {
-                    // tested without earlier candles
-                }
-            }
+            await addSeedBars(recording, deps.historicalCandleService);
             const settings = deps.indicatorSettingsStore?.getSettings?.('default', 'default')?.settings || {};
             // The account's capital, so "% of capital" profit targets mean the same as live.
             let capital = null;
@@ -1448,6 +1430,48 @@ export async function registerApiRoutes(app, deps) {
             backtestRunning = false;
         }
     });
+
+    // ---- Recording mode: Algo 1 and Algo 2 on a recording instead of the live market ----
+    if (deps.recordingSession) {
+        const { recordingSession } = deps;
+        const answer = (work) => async (request, reply) => {
+            try {
+                return await work(request, reply);
+            } catch (error) {
+                if (error instanceof z.ZodError) throw error; // answered in words by the error handler of the app
+                const status = error?.statusCode || 500;
+                if (status >= 500) logError('Recording mode failed', { error: error?.stack || error?.message });
+                return reply.status(status).send({ ok: false, error: error?.message || 'The recording could not be used.' });
+            }
+        };
+
+        app.post('/api/recording/open', answer(async (request, reply) => {
+            const { name } = z.object({ name: z.string().min(1) }).parse(request.body);
+            if (!safeFileName(name)) return reply.status(400).send({ ok: false, error: 'Invalid recording path' });
+            return { ok: true, state: await recordingSession.open(name) };
+        }));
+        app.post('/api/recording/control', answer(async (request) => {
+            const body = z.object({ action: z.enum(['play', 'pause']).optional(), speed: z.number().optional() }).parse(request.body || {});
+            return recordingSession.control(body);
+        }));
+        app.post('/api/recording/restart', answer(async () => ({ ok: true, state: await recordingSession.restart() })));
+        app.post('/api/recording/close', answer(async () => {
+            await recordingSession.stop();
+            return { ok: true };
+        }));
+
+        // The requests of the two tabs.
+        app.route({
+            method: ['GET', 'POST', 'PUT', 'DELETE'],
+            url: '/api/recording/session/*',
+            handler: answer(async (request, reply) => {
+                const { statusCode, body } = await recordingSession.request({
+                    method: request.method, url: request.url.slice('/api/recording/session'.length), body: request.body
+                });
+                return reply.status(statusCode).send(body);
+            })
+        });
+    }
 
     app.get('/api/recorder/file/ticks/:name', async (request, reply) => {
         const name = safeFileName(request.params?.name);
