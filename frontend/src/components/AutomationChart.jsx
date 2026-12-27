@@ -4,6 +4,7 @@ import { useLiveCandles } from '../hooks/useLiveCandles';
 import { bucketTime } from '../lib/indicators';
 import { sameSymbol } from '../lib/symbols';
 import { riskPriceLines } from '../lib/tradeMarks';
+import { LtpNote } from './LtpNote';
 
 const EXIT_REASON_TEXT = {
     SL_HIT: 'SL',
@@ -109,7 +110,7 @@ function joinExits(a, b) {
     const quantity = a.quantity + b.quantity;
     const price = a.price > 0 && b.price > 0 ? ((a.price * a.quantity) + (b.price * b.quantity)) / quantity : null;
     const sum = (key) => (a[key] == null || b[key] == null ? null : a[key] + b[key]);
-    return { ...b, quantity, price, fillPrice: price ?? 'UNKNOWN', pnl: sum('pnl'), grossPnl: sum('grossPnl'), charges: sum('charges'), netPnl: sum('netPnl') };
+    return { ...b, quantity, filledAtLtp: Boolean(a.filledAtLtp || b.filledAtLtp), price, fillPrice: price ?? 'UNKNOWN', pnl: sum('pnl'), grossPnl: sum('grossPnl'), charges: sum('charges'), netPnl: sum('netPnl') };
 }
 
 const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
@@ -362,11 +363,13 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
                                         <td className="py-1 pr-2 text-slate-500">{idx + 1}</td>
                                         <td className="py-1 pr-2 font-mono">
                                             {trip.entry ? `${formatTime(trip.entry.time)} @ ₹${Number(trip.entry.price).toFixed(2)}` : '—'}
+                                            <LtpNote show={trip.entry?.filledAtLtp} />
                                         </td>
                                         <td className="py-1 pr-2 font-mono">
                                             {trip.exit
                                                 ? `${formatTime(trip.exit.time)} ${exitPx ? `@ ₹${exitPx.toFixed(2)}` : '(price not known)'}`
                                                 : <span className="font-sans font-semibold text-emerald-400">OPEN{ltp > 0 ? ` (₹${ltp.toFixed(2)})` : ''}</span>}
+                                            <LtpNote show={trip.exit?.filledAtLtp} />
                                         </td>
                                         <td className={`py-1 pr-2 font-mono font-semibold ${movePts == null ? 'text-slate-500' : movePts >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                                             {movePts == null ? '—' : `${movePts >= 0 ? '+' : ''}${movePts.toFixed(2)}`}

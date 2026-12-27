@@ -1,6 +1,6 @@
 # Progress
 
-State saved: 27 Dec 2026, after Recording mode was built. Branch `audit/phases-1-6`. There is no SPEC.md.
+State saved: 27 Dec 2026, after Recording mode was built. Branch `feat/recording-index-ltp-strike-speed` (from `audit/phases-1-6`). There is no SPEC.md.
 Everything up to Recording mode and the removal of the Algo 2 re-entry delay is committed.
 
 ## Done
@@ -38,12 +38,23 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 - **Recording** stands beside Paper and Real. With an open recording the normal Algo 1 and Algo 2 tabs run on its prices: open, set the conditions, switch the algo on, press Play.
 - It runs in its own worker thread with its own clock, paper account and a copy of the rules and settings. Both master switches are off at the start. The live engine goes on.
 - "From the start" keeps the conditions and clears the trades. Leaving Recording closes the session and drops the copy.
-- A recording has no index price: ATM / ITM / OTM / delta mean the recorded CE and PE, an exact strike must be in the recording, and a rule that reads index candles is refused.
+- A strike that was not recorded shows "Not recorded" (see the next part). A rule that reads index candles is refused when the recording has no index price.
 - Loading a recording in the Replay Lab no longer runs the algos by itself. Its button still does.
 - Code: `backend/src/automation/recordingSession.js`, `recordingSessionWorker.js`, `frontend/src/components/RecordingBar.jsx`, `frontend/src/lib/apiContext.js`.
 - Algo 2 has no re-entry delay any more (field, check and saved value are removed). "Allow same-candle re-entry" stays; when it is off, the next buy waits for the next minute. Algo 1 keeps its delay.
 - The older checks in `e2e/` still expect that delay for Algo 2 (`checks/algo2.mjs`). They were not changed.
 - Not tested: the user runs the algos on recordings personally and wants no tests made for it. Only the build was checked.
+
+## Index price, LTP note, strikes, 20x (27 Dec 2026, asked for by the user)
+
+- The recording still starts only with the Start button (the user's decision).
+- It also saves the price of the index of Algo 2 (lines of type INDEX), with its gaps.
+- ATM / ITM / OTM / delta are worked out from the recorded index price. When that contract was not recorded the rule shows "Not recorded" and does not buy. Recordings without an index price can only be used with an exact strike.
+- Delta is worked out with a formula there, because Angel's Greeks are not recorded. It can differ from the live choice.
+- Paper and recording fills without a bid or ask take the LTP and say "LTP, no bid/ask" in the trade lists. The bid or ask of an older tick is no longer used.
+- Speeds: 1x, 5x, 10x, 20x, 30x, 60x.
+- Checked with made-up ticks through the recorder, the recording session and the paper broker, and with a frontend build. Not checked: the look in a browser, and a recording of the live market.
+- Backup of `.data` and `.cache` from before: `../backups/pre-recording-20261227`.
 
 ## Real trading (26 Dec 2026, asked for by the user)
 

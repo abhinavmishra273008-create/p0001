@@ -17,6 +17,8 @@ import { PaperBroker } from '../broker/paperBroker.js';
 import { registerApiRoutes } from '../routes/apiRoutes.js';
 import { chartCandleLimit } from '../services/historicalCandleService.js';
 import { IndicatorSettingsStore } from '../services/indicatorSettingsStore.js';
+import { parseExpiryTimestamp } from '../services/instrumentMasterService.js';
+import { findAtmStrike, resolveOptionContract, resolveOptionContractByDelta } from '../services/optionStrikeService.js';
 import { OrderFillTracker } from '../services/orderFillTracker.js';
 import { RiskManagementService } from '../services/riskManagementService.js';
 import { CandleAggregator, getBucketTimestamp, SUPPORTED_INTERVALS, toEpochMs } from '../stream/candleAggregator.js';
@@ -28,9 +30,9 @@ const MAX_STEP_MS = 250; // after a delay the player goes on slower instead of j
 const SEND_MS = 150; // how often the browsers get new prices, as in server.js
 const STALE_MS = 10_000;
 const AFTER_END_MS = 61_000; // the last candle closes too
-const SPEEDS = [1, 5, 10, 30, 60];
+const SPEEDS = [1, 5, 10, 20, 30, 60];
 
-const { id: sessionId, name, day, ticks, instruments, seedHistory, config, workDir } = workerData;
+const { id: sessionId, name, day, ticks, instruments, strikes: listedStrikes, seedHistory, config, workDir } = workerData;
 
 // Entries and exits of a recording do not belong into the log of the live app.
 console.log = () => {};
@@ -107,9 +109,17 @@ const sideOf = (symbol) => /(CE|PE)$/.exec(symbol)?.[1] || null;
 const isOption = ({ symbol, strike }) => sideOf(symbol) && strike > 0;
 const options = instrumentService.symbols.filter(isOption);
 
+const strikesOf = (underlying, expiry) => listedStrikes[`${underlying}|${expiry}`] || [];
+
+/** The index price at this moment of the recording. Before Play it is the first one, so that the strikes can be shown. */
+function indexPrice(symbol) {
+    const price = Number(latestTicks[symbol]?.tick?.ltp) || 0;
+    return price > 0 || position > 0 ? price : Number(ticks.find((tick) => tick.sym === symbol)?.ltp) || 0;
+}
+
 /**
- * The index price is not recorded, so ATM, ITM, OTM and delta mean the CE or PE that was recorded. When the strike changed
- * during the recording, it is the one recorded last at that time. A rule with an exact strike gets that strike or none.
+ * The strike a rule picks is worked out from the recorded index price, as in the live app. When that contract was not
+ * recorded, the rule gets none: another one never takes its place. A delta is worked out here, Angel's Greeks are not recorded.
  */
 async function resolveRecordedContract(selection, optionType) {
     // 'NO_SPOT' lets a rule be saved that waits for its contract, as in the live app.
@@ -119,23 +129,43 @@ async function resolveRecordedContract(selection, optionType) {
     if (ofUnderlying.length === 0) return none(`This recording has no options of ${underlying}.`);
     const found = ofUnderlying.filter(({ symbol }) => sideOf(symbol) === optionType);
     if (found.length === 0) return none(`This recording has no ${optionType}.`);
-    const startOf = ({ symbol }) => firstTickAt.get(symbol);
-    found.sort((a, b) => startOf(a) - startOf(b));
-    let contract = found.findLast((option) => startOf(option) <= Date.now()) || found[0];
-    if (selection.mode === 'EXACT_STRIKE') {
-        contract = found.find(({ strike }) => strike === Number(selection.strikePrice));
-        if (!contract) return none(`The strike ${selection.strikePrice} ${optionType} is not in this recording. Recorded: ${found.map(({ strike }) => strike).join(', ')}.`);
+    const expiries = [...new Set(found.map((option) => option.expiry))].sort((a, b) => parseExpiryTimestamp(a) - parseExpiryTimestamp(b));
+    const expiry = String(selection.expiry || '').trim().toUpperCase() || expiries[0];
+    const recorded = found.filter((option) => option.expiry === expiry);
+    if (recorded.length === 0) return none(`Not recorded: the expiry ${expiry}. Recorded: ${expiries.join(', ')}.`);
+    const recordedText = `Recorded: ${recorded.map(({ strike }) => strike).sort((a, b) => a - b).join(', ')} ${optionType}.`;
+
+    let picked = { strike: Number(selection.strikePrice), moneyness: null, atmStrike: 0 };
+    let wish = 'the strike';
+    if (selection.mode !== 'EXACT_STRIKE') {
+        wish = selection.mode === 'DELTA' ? `delta ${selection.targetDelta} is now` : `${selection.moneyness} is now`;
+        const index = signalManager.getSpotInstrumentForUnderlying(underlying)?.symbol;
+        if (!firstTickAt.has(index)) return none(`Not recorded: the index price, so this strike cannot be worked out. Choose an exact strike. ${recordedText}`);
+        const spotPrice = indexPrice(index);
+        if (!(spotPrice > 0)) return none('The recording has no index price yet at this time.');
+        const strikes = strikesOf(underlying, expiry);
+        if (strikes.length === 0) return none(`The strikes of ${underlying} are not known, so this strike cannot be worked out. Choose an exact strike. ${recordedText}`);
+        const contracts = [...new Set([...strikes, ...recorded.map(({ strike }) => strike)])].sort((a, b) => a - b)
+            .map((strike) => ({ strike, symbol: `${strike}${optionType}` }));
+        const wanted = { instrumentService: { getOptionsByUnderlyingAndExpiry: () => contracts }, underlying, expiry, optionType, spotPrice };
+        const answer = selection.mode === 'DELTA'
+            ? await resolveOptionContractByDelta({ ...wanted, targetDelta: selection.targetDelta })
+            : resolveOptionContract({ ...wanted, selection: selection.moneyness });
+        if (!answer.ok) return none(answer.error);
+        picked = answer.contract;
     }
-    const { symbol, token, strike, lotSize, exchange, exchangeType, expiry } = contract;
-    return { ok: true, contract: { symbol, token, strike, lotSize, exchange, exchangeType, expiry, optionType, moneyness: null, atmStrike: 0 } };
+    const contract = recorded.find(({ strike }) => strike === picked.strike);
+    if (!contract) return none(`Not recorded: ${wish} ${picked.strike} ${optionType}. ${recordedText}`);
+    const { symbol, token, strike, lotSize, exchange, exchangeType } = contract;
+    return { ok: true, contract: { symbol, token, strike, lotSize, exchange, exchangeType, expiry, optionType, moneyness: picked.moneyness, atmStrike: picked.atmStrike } };
 }
 for (const manager of managers) manager.contracts.resolve = resolveRecordedContract;
 
-// The index is not in the recording either: a rule that reads its candles would wait for ever.
+// Older recordings have no index price: a rule that reads its candles would wait for ever.
 const saveAlgo1Rule = signalManager.saveRule.bind(signalManager);
 signalManager.saveRule = async (rule) => {
     if (rule.enabled && readsSpotCandles(rule) && !signalManager.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying)) {
-        throw requestError(400, 'This rule reads the index candles, and a recording has only the CE and the PE. Choose the option contract as its signal source to use it here.');
+        throw requestError(400, 'This rule reads the index candles, and this recording has no index price. Choose the option contract as its signal source to use it here.');
     }
     return saveAlgo1Rule(rule);
 };
@@ -153,7 +183,11 @@ async function getOptionChain(underlying) {
         rows.set(option.strike, row);
     }
     const strikes = Array.from(rows.values()).sort((a, b) => a.strikePrice - b.strikePrice);
-    return { ok: true, underlying, spotPrice: 0, atmStrike: 0, strikes };
+    const name = String(underlying).toUpperCase();
+    const spotPrice = indexPrice(signalManager.getSpotInstrumentForUnderlying(name)?.symbol);
+    const expiry = options.find((option) => option.name === name)?.expiry;
+    const atmStrike = findAtmStrike([...strikesOf(name, expiry)].sort((a, b) => a - b), spotPrice)?.atmStrike || 0;
+    return { ok: true, underlying, spotPrice, atmStrike, strikes };
 }
 
 // ---------------------------------------------------------------- the way of a price

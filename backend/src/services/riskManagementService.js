@@ -459,7 +459,7 @@ export class RiskManagementService extends EventEmitter {
      * from the others. price null: not known (closed outside this app).
      * silent: the strategy itself books this exit, so it gets no event.
      */
-    reducePosition(positionId, { strategyId = null, legId = null, quantity, price = null, reason, at = Date.now(), silent = false }) {
+    reducePosition(positionId, { strategyId = null, legId = null, quantity, price = null, filledAtLtp = false, reason, at = Date.now(), silent = false }) {
         const key = upper(positionId);
         const position = this.positions.get(key);
         if (!position) return;
@@ -513,6 +513,7 @@ export class RiskManagementService extends EventEmitter {
                 legId: part.strategyId === strategyId ? legId : null,
                 quantity: part.quantity,
                 exitPrice: Number(price) > 0 ? Number(price) : null,
+                filledAtLtp,
                 reason,
                 closedAt: at,
                 accountId: position.accountId
@@ -860,7 +861,7 @@ export class RiskManagementService extends EventEmitter {
     finishExit(exit, outcome) {
         const { strategyId, legId, quantity, reason, silent } = exit;
         const key = keyOf(exit);
-        const { filledQty, avgPrice, fillAt } = outcome;
+        const { filledQty, avgPrice, fillAt, filledAtLtp } = outcome;
         this.releaseExit(key, exit.owner);
         // Market closed: the rest stays open and is sold at the next price of this contract.
         const goesOn = outcome.reason === 'MARKET_CLOSED' || outcome.reason === 'FAILED';
@@ -868,7 +869,7 @@ export class RiskManagementService extends EventEmitter {
         if (!goesOn) this.pendingExits.delete(pendingKey(exit));
         else if (pending) pending.retryAt = Date.now() + EXIT_START_AGAIN_MS;
         const part = { strategyId, legId, reason, at: fillAt, silent };
-        if (filledQty > 0) this.reducePosition(key, { ...part, quantity: filledQty, price: avgPrice > 0 ? avgPrice : null });
+        if (filledQty > 0) this.reducePosition(key, { ...part, quantity: filledQty, price: avgPrice > 0 ? avgPrice : null, filledAtLtp });
         if (filledQty < quantity && outcome.reason === 'NOTHING_LEFT_TO_CLOSE') {
             // Somebody else closed the rest, e.g. in the broker's own app.
             this.reducePosition(key, { ...part, quantity: quantity - filledQty, price: null });

@@ -7,7 +7,7 @@
 // paper mode, with the rule moved onto the recorded contracts. A worker has its own Date, so the
 // simulated time never reaches the live engine running in the server's thread.
 import { Worker } from 'node:worker_threads';
-import { extractOptionMeta, readTickFile } from '../stream/tickRecorder.js';
+import { extractOptionMeta, readRecordingBundle } from '../stream/tickRecorder.js';
 import { toEpochMs } from '../stream/candleAggregator.js';
 import { calculateOrderCharges, calculateRoundTripPnl } from '../../../shared/charges.js';
 
@@ -87,29 +87,33 @@ export function minuteCandles(ticks) {
     return Array.from(bars.values()).sort((a, b) => a.time - b.time);
 }
 
+/** All ticks of these legs in order of arrival. */
+export const ticksInOrder = (legs) => legs.flatMap((leg) => leg.ticks).sort((a, b) => tickMs(a) - tickMs(b));
+
 /**
  * The part of a recording to replay: the chosen contracts, or all of them.
- * Returns { day, ticks, legs: [{ symbol, opt, strike, token, exchange, exchangeType, instrument, ticks }] }.
+ * Returns { day, ticks, legs: [{ symbol, opt, strike, token, exchange, exchangeType, instrument, ticks }], indexLegs }.
+ * `indexLegs` has the recorded index prices in the same form; they are in neither `ticks` nor `legs`.
  */
 export async function loadRecordingForReplay({ filePath, instrumentFor = () => null, symbols = null }) {
-    const legs = recordingLegs(await readTickFile(filePath))
-        .filter((leg) => !symbols || symbols.includes(leg.symbol))
-        .map(({ symbol, ticks }) => {
-            const [first] = ticks;
-            const instrument = instrumentFor(symbol);
-            return {
-                symbol,
-                ...extractOptionMeta(first, symbol),
-                token: String(first.tok || instrument?.token || ''),
-                exchange: first.ex || instrument?.exchange || 'NSE',
-                exchangeType: first.xt ?? instrument?.exchangeType ?? 1,
-                instrument,
-                ticks
-            };
-        });
+    const bundle = await readRecordingBundle(filePath);
+    const describe = ({ symbol, ticks }) => {
+        const [first] = ticks;
+        const instrument = instrumentFor(symbol);
+        return {
+            symbol,
+            ...extractOptionMeta(first, symbol),
+            token: String(first.tok || instrument?.token || ''),
+            exchange: first.ex || instrument?.exchange || 'NSE',
+            exchangeType: first.xt ?? instrument?.exchangeType ?? 1,
+            instrument,
+            ticks
+        };
+    };
+    const legs = recordingLegs(bundle.ticks).filter((leg) => !symbols || symbols.includes(leg.symbol)).map(describe);
     if (legs.length === 0) throw new Error('This recording has no ticks.');
-    const ticks = legs.flatMap((leg) => leg.ticks).sort((a, b) => tickMs(a) - tickMs(b));
-    return { day: istDayOfMs(tickMs(ticks[0])), ticks, legs };
+    const ticks = ticksInOrder(legs);
+    return { day: istDayOfMs(tickMs(ticks[0])), ticks, legs, indexLegs: recordingLegs(bundle.indexTicks).map(describe) };
 }
 
 /**
@@ -264,7 +268,7 @@ export function runReplayInWorker(job, { timeoutMs = WORKER_TIMEOUT_MS } = {}) {
  * Heikin-Ashi start from the same bars the chart had.
  */
 export async function addSeedBars(recording, historicalCandleService) {
-    for (const leg of recording.legs) {
+    for (const leg of [...recording.legs, ...recording.indexLegs]) {
         if (!leg.token || !historicalCandleService?.getCandles) continue;
         try {
             const res = await historicalCandleService.getCandles({

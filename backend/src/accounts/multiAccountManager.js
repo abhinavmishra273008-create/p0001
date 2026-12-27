@@ -470,6 +470,7 @@ export class MultiAccountManager extends EventEmitter {
             value: 0,
             priceKnown: true,
             fillAt: null,
+            filledAtLtp: false,
             orders: 0,
             waitedForPrice: false,
             brokerHolds: null,
@@ -505,6 +506,7 @@ export class MultiAccountManager extends EventEmitter {
                     exit.value += part.filledQty * part.avgPrice;
                     if (part.filledQty > 0) {
                         exit.fillAt = part.fillAt;
+                        if (part.filledAtLtp) exit.filledAtLtp = true;
                         if (!(part.avgPrice > 0)) exit.priceKnown = false;
                     }
                     if (exit.sold >= exit.quantity) return this.endExit(exit, 'FILLED');
@@ -533,6 +535,7 @@ export class MultiAccountManager extends EventEmitter {
             filledQty: sold,
             avgPrice: sold > 0 && exit.priceKnown ? Number((exit.value / sold).toFixed(4)) : 0,
             fillAt: exit.fillAt || Date.now(),
+            filledAtLtp: exit.filledAtLtp,
             orders: exit.orders,
             reason
         };
@@ -732,6 +735,7 @@ export class MultiAccountManager extends EventEmitter {
             filledQty: Number(data.filledShares || sent.params.quantity),
             avgPrice: Number(data.fillPrice),
             fillAt: sent.brokerAcceptedAt,
+            filledAtLtp: data.filledAtLtp === true,
             waitedMs: 0,
             reason: '',
             text: ''

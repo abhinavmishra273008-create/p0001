@@ -14,10 +14,11 @@ const round2 = (value) => Math.round((Number(value) || 0) * 100) / 100;
 const rupees = (value) => `₹${round2(value).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 /** Number of the current day in India: it changes at midnight IST. */
 const istDayNumber = (now = Date.now()) => Math.floor((Number(now) + IST_OFFSET_MS) / DAY_MS);
+const bestPrice = (side, quote) => Number(side === 'BUY' ? quote?.ask : quote?.bid) || 0;
 /** Price a market order would get now: a BUY takes the ask, a SELL the bid (the last price without depth). */
 const marketPrice = (side, quote) => {
     if (!quote) return 0;
-    const best = side === 'BUY' ? Number(quote.ask) : Number(quote.bid);
+    const best = bestPrice(side, quote);
     return best > 0 ? best : Number(quote.ltp) || 0;
 };
 
@@ -177,8 +178,9 @@ export class PaperBroker extends EventEmitter {
         const extracted = extractBidAskFromTick(quoteOrTick);
         const ltp = Number(quoteOrTick.ltp);
         const nextLtp = Number.isFinite(ltp) && ltp > 0 ? ltp : prev.ltp;
-        const nextBid = extracted.bid > 0 ? extracted.bid : (quoteOrTick.bid === 0 ? 0 : prev.bid);
-        const nextAsk = extracted.ask > 0 ? extracted.ask : (quoteOrTick.ask === 0 ? 0 : prev.ask);
+        // Every tick carries its own bid and ask. Without them the last price counts, never the bid or ask of an older tick.
+        const nextBid = Math.max(0, extracted.bid);
+        const nextAsk = Math.max(0, extracted.ask);
         const next = { ltp: nextLtp, bid: nextBid, ask: nextAsk, updatedAt: Date.now() };
         this.quotes.set(target, next);
 
@@ -215,7 +217,7 @@ export class PaperBroker extends EventEmitter {
             const side = order.transactiontype;
             const market = marketPrice(side, quote);
             if (order.ordertype === 'MARKET') {
-                this.fillOrder(order, market, order.unfilledshares);
+                this.fillOrder(order, market, order.unfilledshares, { atLtp: !(bestPrice(side, quote) > 0) });
                 continue;
             }
             if (order.ordertype !== 'LIMIT') continue;
@@ -226,7 +228,7 @@ export class PaperBroker extends EventEmitter {
             // exchange (best available price); after that the order rests at its own limit.
             const newArrival = order.waitsForQuote === true;
             order.waitsForQuote = false;
-            if (reached) this.fillOrder(order, newArrival ? market : limitPrice, order.unfilledshares);
+            if (reached) this.fillOrder(order, newArrival ? market : limitPrice, order.unfilledshares, { atLtp: newArrival && !(bestPrice(side, quote) > 0) });
         }
     }
 
@@ -342,6 +344,7 @@ export class PaperBroker extends EventEmitter {
         const producttype = params.producttype || 'INTRADAY';
         const quote = this.resolveQuoteFor(symbol, options?.marketQuote || null);
         const quoteExecPx = marketPrice(side, quote);
+        const atLtp = !(bestPrice(side, quote) > 0);
         const limitPrice = Number(params.price || 0);
         const knownPrice = Number(this.quotes.get(symbol)?.ltp || 0) || extractBidAskFromTick(options?.marketQuote).ask || Number(options?.marketQuote?.ltp || 0);
 
@@ -410,7 +413,7 @@ export class PaperBroker extends EventEmitter {
         this.waitingOrders.set(orderid, order);
 
         if (fillsNow && delayMs === 0) {
-            this.fillOrder(order, quoteExecPx, fillQty);
+            this.fillOrder(order, quoteExecPx, fillQty, { atLtp });
             return {
                 status: true,
                 data: {
@@ -418,6 +421,7 @@ export class PaperBroker extends EventEmitter {
                     uniqueorderid: orderid,
                     pending: order.unfilledshares > 0,
                     fillPrice: quoteExecPx,
+                    filledAtLtp: atLtp,
                     filledShares: fillQty,
                     unfilledShares: order.unfilledshares,
                     status: order.status
@@ -431,7 +435,7 @@ export class PaperBroker extends EventEmitter {
             order.status = 'open';
             const timer = setTimeout(() => {
                 this.pendingTimers.delete(timer);
-                if (this.waitingOrders.has(orderid)) this.fillOrder(order, quoteExecPx, fillQty);
+                if (this.waitingOrders.has(orderid)) this.fillOrder(order, quoteExecPx, fillQty, { atLtp });
             }, delayMs);
             timer.unref?.();
             this.pendingTimers.add(timer);
@@ -448,8 +452,11 @@ export class PaperBroker extends EventEmitter {
         };
     }
 
-    /** Fill `quantity` of a waiting order at `price`; the rest (if any) keeps waiting. */
-    fillOrder(order, price, quantity) {
+    /**
+     * Fill `quantity` of a waiting order at `price`; the rest (if any) keeps waiting.
+     * atLtp: there was no bid or ask, so `price` is the last price. The order says so (`filledAtLtp`).
+     */
+    fillOrder(order, price, quantity, { atLtp = false } = {}) {
         const qty = Math.min(Number(quantity) || 0, Number(order.unfilledshares) || 0);
         if (!(price > 0) || qty <= 0) return;
         const filledBefore = Number(order.filledshares || 0);
@@ -458,6 +465,7 @@ export class PaperBroker extends EventEmitter {
         order.filledshares = filledBefore + qty;
         order.unfilledshares = Number(order.quantity) - order.filledshares;
         order.waitsForQuote = false;
+        if (atLtp) order.filledAtLtp = true;
         order.updatedAt = Date.now();
         if (order.unfilledshares > 0) {
             order.status = 'partially filled';

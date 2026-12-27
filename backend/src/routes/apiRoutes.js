@@ -1297,11 +1297,11 @@ export async function registerApiRoutes(app, deps) {
     // The contracts the Start button would record now.
     const contractsToRecord = async () => {
         try {
-            const { contracts, problem } = await deps.algo2Contracts();
+            const { contracts, indexes, problem } = await deps.algo2Contracts();
             const symbols = [...new Set(contracts.map((c) => c.symbol))];
-            return { contracts: symbols.map((symbol) => ({ symbol, opt: extractOptionMeta({}, symbol).opt })), problem };
+            return { contracts: symbols.map((symbol) => ({ symbol, opt: extractOptionMeta({}, symbol).opt })), indexes: [...new Set(indexes.map((i) => i.symbol))], problem };
         } catch (error) {
-            return { contracts: [], problem: error?.message || 'The contracts of Algo 2 could not be read.' };
+            return { contracts: [], indexes: [], problem: error?.message || 'The contracts of Algo 2 could not be read.' };
         }
     };
 

@@ -264,7 +264,7 @@ export class LegTrades {
             tradeId, strategyId: this.strategyId, ruleId: rule.id, legKey, symbol, side: 'BUY', quantity, reason, orderType: params.ordertype, triggerPrice, ...timing
         }, executed);
 
-        const book = ({ filledQty, avgPrice, fillAt }) => {
+        const book = ({ filledQty, avgPrice, fillAt, filledAtLtp = false }) => {
             if (!(avgPrice > 0)) this.onAlert('ENTRY_PRICE_UNKNOWN', `${symbol}: the broker filled the order but gave no price. The trade counts with ${triggerPrice}, the price of the signal.`, { legKey, symbol, tradeId });
             if (filledQty < quantity) this.onAlert('PARTIAL_FILL', `${symbol}: only ${filledQty} of ${quantity} were bought.`, { legKey, symbol, tradeId, filledQty, quantity });
             const fillPrice = avgPrice > 0 ? avgPrice : triggerPrice;
@@ -282,6 +282,7 @@ export class LegTrades {
                 quantity: filledQty,
                 entryPrice: fillPrice,
                 fillPrice,
+                filledAtLtp,
                 triggerPrice,
                 triggerAt: timing.tickReceivedAt,
                 orderSentAt: executed.orderSentAt,
@@ -345,9 +346,9 @@ export class LegTrades {
         });
         if (!exit) return null;
         const ended = exit.ended.then((outcome) => {
-            const { filledQty, avgPrice, fillAt } = outcome;
+            const { filledQty, avgPrice, fillAt, filledAtLtp } = outcome;
             const sale = {
-                reason, triggerPrice: price, triggerAt: timing.tickReceivedAt, orderSentAt: exit.sent.orderSentAt, fillAt,
+                reason, triggerPrice: price, triggerAt: timing.tickReceivedAt, orderSentAt: exit.sent.orderSentAt, fillAt, filledAtLtp,
                 // An order that waited may have been filled in a later candle than the one that started it.
                 candleTime: exit.sent.pending ? Math.max(candleTime || 0, this.candleTimeOf(legKey) || 0) : candleTime
             };
@@ -362,9 +363,10 @@ export class LegTrades {
 
     /**
      * The only place where contracts leave a leg. price 0: not known, so there is no P&L for them.
+     * filledAtLtp: a paper sale at the last price, because there was no bid.
      * Fewer contracts than the leg holds: the rest stays open.
      */
-    close(legKey, { quantity, price = 0, reason, candleTime = null, triggerPrice = null, triggerAt = null, orderSentAt = null, fillAt = Date.now() }) {
+    close(legKey, { quantity, price = 0, reason, candleTime = null, triggerPrice = null, triggerAt = null, orderSentAt = null, fillAt = Date.now(), filledAtLtp = false }) {
         const entry = this.open.get(legKey);
         const closed = Math.min(quantity, entry?.quantity || 0);
         if (!(closed > 0)) return;
@@ -399,6 +401,7 @@ export class LegTrades {
             orderSentAt,
             fillAt,
             fillPrice: known ? price : 'UNKNOWN',
+            filledAtLtp,
             // Positive: filled at a worse price than the one that triggered the order.
             slippage: known && triggerPrice > 0 ? round2(isLong ? triggerPrice - price : price - triggerPrice) : null,
             ...pnl,
@@ -409,9 +412,9 @@ export class LegTrades {
     }
 
     /** One line of the trade list. */
-    addRow({ tradeId, strategyId, ruleId, legKey, symbol, side, quantity, triggerPrice, triggerAt, orderSentAt, fillAt, fillPrice, slippage, pnl = null, grossPnl = null, charges = null, netPnl = null, reason, exitReason = null, candleTime }) {
+    addRow({ tradeId, strategyId, ruleId, legKey, symbol, side, quantity, triggerPrice, triggerAt, orderSentAt, fillAt, fillPrice, filledAtLtp = false, slippage, pnl = null, grossPnl = null, charges = null, netPnl = null, reason, exitReason = null, candleTime }) {
         const row = {
-            tradeId, strategyId, ruleId, legKey, symbol, side, quantity, triggerPrice, triggerAt, orderSentAt, fillAt, fillPrice, slippage,
+            tradeId, strategyId, ruleId, legKey, symbol, side, quantity, triggerPrice, triggerAt, orderSentAt, fillAt, fillPrice, filledAtLtp, slippage,
             price: fillPrice === 'UNKNOWN' ? null : fillPrice,
             pnl, grossPnl, charges, netPnl, reason, exitReason, candleTime,
             time: fillAt
@@ -426,7 +429,7 @@ export class LegTrades {
      * Contracts of this algo were sold by something else: a stop of the risk rules, Exit All, a sale by hand
      * (event 'risk:exit'). Books them on the legs that held them and returns those legs.
      */
-    bookRiskExit({ symbol, accountId, legId, quantity, exitPrice, reason, closedAt }) {
+    bookRiskExit({ symbol, accountId, legId, quantity, exitPrice, filledAtLtp, reason, closedAt }) {
         const key = positionKey(symbol, accountId);
         const legKeys = [...this.open].filter(([, trade]) => positionKey(trade.symbol, trade.accountId) === key).map(([legKey]) => legKey);
         const touched = [];
@@ -435,7 +438,7 @@ export class LegTrades {
             if (!(contracts > 0)) return;
             touched.push(legKey);
             left -= contracts;
-            this.close(legKey, { quantity: contracts, price: exitPrice || 0, reason, fillAt: closedAt, triggerAt: closedAt });
+            this.close(legKey, { quantity: contracts, price: exitPrice || 0, reason, fillAt: closedAt, triggerAt: closedAt, filledAtLtp });
         };
         if (legKeys.includes(legId)) take(legId, Math.min(left, this.open.get(legId).quantity));
         // Contracts bought by hand can belong to the same position. Those go first: the legs keep what is still held.

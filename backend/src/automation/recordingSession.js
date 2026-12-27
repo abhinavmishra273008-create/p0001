@@ -8,7 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { logError, logInfo } from '../logger.js';
-import { addSeedBars, loadRecordingForReplay, replayInstruments } from './recordingBacktest.js';
+import { addSeedBars, loadRecordingForReplay, replayInstruments, ticksInOrder } from './recordingBacktest.js';
 
 const ANSWER_MS = 30_000;
 const OPTION_SYMBOL = /^([A-Z&-]+?)(\d{2}[A-Z]{3})(\d{2})(\d+(?:\.\d+)?)(CE|PE)$/;
@@ -49,6 +49,23 @@ function recordedInstrument(instrumentService, symbol) {
         lotSize: sibling?.lotSize || 1,
         instrumentType: sibling?.instrumentType || 'OPTIDX'
     };
+}
+
+/**
+ * The strikes the exchange lists for each recorded expiry ('NIFTY|29DEC2026' -> strikes), to work out which one is at the
+ * money. For an expiry that is over they are those of the next listed one.
+ */
+function listedStrikes(instrumentService, instruments) {
+    const strikes = {};
+    for (const { name, expiry, strike } of instruments) {
+        const key = `${name}|${expiry}`;
+        if (!(strike > 0) || !expiry || strikes[key]) continue;
+        const own = instrumentService.getOptionsByUnderlyingAndExpiry(name, expiry);
+        const [next] = own.length > 0 ? [] : instrumentService.getOptionExpiries(name);
+        const listed = next ? instrumentService.getOptionsByUnderlyingAndExpiry(name, next) : own;
+        strikes[key] = [...new Set(listed.map((option) => option.strike))].filter((value) => value > 0);
+    }
+    return strikes;
 }
 
 export class RecordingSession {
@@ -98,9 +115,13 @@ export class RecordingSession {
     async start(name, recording, config) {
         this.workDir = await mkdtemp(path.join(os.tmpdir(), 'recording-session-'));
         const id = Date.now().toString(36);
-        const { instruments, seedHistory } = replayInstruments(recording);
+        // The index first: at the same millisecond its price is known before those of the options.
+        const legs = [...recording.indexLegs, ...recording.legs];
+        const { instruments, seedHistory } = replayInstruments({ legs });
         const worker = new Worker(new URL('./recordingSessionWorker.js', import.meta.url), {
-            workerData: { id, name, day: recording.day, ticks: recording.ticks, instruments, seedHistory, config, workDir: this.workDir }
+            workerData: {
+                id, name, day: recording.day, ticks: ticksInOrder(legs), instruments, strikes: listedStrikes(this.instrumentService, instruments), seedHistory, config, workDir: this.workDir
+            }
         });
         this.worker = worker;
         this.name = name;

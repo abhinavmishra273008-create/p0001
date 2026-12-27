@@ -77,7 +77,8 @@ export class OrderFillTracker {
      * Follow an accepted order until it is finished.
      * waitMs: cancel it when it is not filled by then (null: it may wait as long as the broker lets it).
      * onFill({ quantity, price }): called for each part as it is filled (price 0: the broker did not say).
-     * Resolves to { orderId, status: 'FILLED' | 'PARTIAL' | 'NOT_FILLED', filledQty, avgPrice, fillAt, reason, text }.
+     * Resolves to { orderId, status: 'FILLED' | 'PARTIAL' | 'NOT_FILLED', filledQty, avgPrice, fillAt, filledAtLtp, reason, text }.
+     * filledAtLtp: a paper order that had no bid or ask, so it got the last price.
      */
     follow({ orderId, uniqueOrderId = null, filledQty = 0, avgPrice = 0, ...order }) {
         const entry = this.add(order);
@@ -130,6 +131,7 @@ export class OrderFillTracker {
             filledQty: 0,
             avgPrice: 0,
             fillAt: null,
+            filledAtLtp: false,
             asks: 0,
             asking: false,
             nextAskAt: paper ? Infinity : now + ASK_DELAYS_MS[0],
@@ -333,6 +335,7 @@ export class OrderFillTracker {
     applyRow(entry, row) {
         if (!this.orders.has(entry.key)) return;
         if (row.averageprice > 0) entry.avgPrice = row.averageprice;
+        if (row.filledAtLtp) entry.filledAtLtp = true;
         const filled = row.status === 'complete' ? (row.filledshares || entry.quantity) : row.filledshares;
         if (filled > entry.filledQty) {
             entry.filledQty = filled;
@@ -371,6 +374,7 @@ export class OrderFillTracker {
             filledQty: entry.filledQty,
             avgPrice: entry.avgPrice,
             fillAt: entry.fillAt || Date.now(),
+            filledAtLtp: entry.filledAtLtp,
             waitedMs: Date.now() - entry.startedAt,
             reason,
             text

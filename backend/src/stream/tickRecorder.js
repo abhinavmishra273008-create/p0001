@@ -1,11 +1,12 @@
 // Records the live prices of the CE and PE that Algo 2 runs on, from the Start button to the Stop button of the
-// Replay Lab (at the latest until 15:40 IST). Nothing starts by itself. Trades are not recorded.
+// Replay Lab (at the latest until 15:40 IST), and the price of their index. Nothing starts by itself. Trades are not recorded.
 //
 // The backend records, so a closed browser does not matter. After a restart of the app the recording goes on.
 //
 // One recording is one file, .data/ticks/Algo2-<IST date>-<time>.jsonl, with one JSON line per event:
-//   META:  { type:'META', startedAt, ist, contracts:[{ symbol, token, exchange, exchangeType, strike, expiry, optionType }] }
+//   META:  { type:'META', startedAt, ist, contracts:[{ symbol, token, exchange, exchangeType, strike, expiry, optionType }], indexes:[...] }
 //   TICK:  { type:'TICK', rt, ist, et, lt, ltp, bid, ask, oi, v, q, seq, sym, tok, ex, xt, strike, expiry, opt }
+//   INDEX: { type:'INDEX', rt, ist, et, ltp, seq, sym, tok, ex, xt }
 //   GAP:   { type:'GAP', rt, ist, sym, fromMs, toMs, durationMs, reason }   (never fake data!)
 import { appendFile, mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -87,15 +88,15 @@ const numOrNull = (value) => {
 export class TickRecorder {
     /**
      * @param {object} opts
-     * @param {Function} [opts.getContracts] - the CE and PE Algo 2 runs on now: { contracts, problem }, `problem` is
-     *   the text for the screen when there is nothing to record
+     * @param {Function} [opts.getContracts] - the CE and PE Algo 2 runs on now and their indexes: { contracts, indexes, problem },
+     *   `problem` is the text for the screen when there is nothing to record
      * @param {Function} [opts.onContractsChange] - the recorded contracts changed: their prices must be subscribed
      */
     constructor({
         dir = path.join(process.cwd(), '.data', 'ticks'),
         gapThresholdMs = DEFAULT_GAP_THRESHOLD_MS,
         stateFile = null,
-        getContracts = async () => ({ contracts: [], problem: null }),
+        getContracts = async () => ({ contracts: [], indexes: [], problem: null }),
         onStatusChange = null,
         onContractsChange = null
     } = {}) {
@@ -105,7 +106,7 @@ export class TickRecorder {
         this.getContracts = getContracts;
         this.onStatusChange = onStatusChange;
         this.onContractsChange = onContractsChange;
-        // The running recording: { file, startedAt, endAt, contracts, ticks, gaps }, null while nothing is recorded.
+        // The running recording: { file, startedAt, endAt, contracts, indexes, ticks, gaps }, null while nothing is recorded.
         this.session = null;
         this.lastStop = null; // { file, at, reason, ticks } of the last recording
         this.lastSavedAt = null;
@@ -140,7 +141,7 @@ export class TickRecorder {
         if (closed) throw refused(closed);
         this.starting = true;
         try {
-            const { contracts: found, problem } = await this.getContracts();
+            const { contracts: found, indexes, problem } = await this.getContracts();
             if (problem) throw refused(problem);
             const contracts = normalizeContracts(found);
             const now = Date.now();
@@ -152,6 +153,7 @@ export class TickRecorder {
                 startedAt: now,
                 endAt: recordingEndMs(now),
                 contracts,
+                indexes: normalizeContracts(indexes),
                 ticks: 0,
                 gaps: 0
             };
@@ -200,11 +202,14 @@ export class TickRecorder {
         this.lastContractCheck = nowMs;
         const { session } = this;
         try {
-            const known = new Set(session.contracts.map((c) => c.symbol));
-            const added = normalizeContracts((await this.getContracts()).contracts).filter((c) => !known.has(c.symbol));
-            if (added.length === 0 || this.session !== session) return;
-            session.contracts = [...session.contracts, ...added];
-            logInfo('Recording: contracts added', { contracts: added.map((c) => c.symbol) });
+            const found = await this.getContracts();
+            const newOf = (list, known) => normalizeContracts(list).filter((c) => !known.some(({ symbol }) => symbol === c.symbol));
+            const contracts = newOf(found.contracts, session.contracts);
+            const indexes = newOf(found.indexes, session.indexes);
+            if (contracts.length + indexes.length === 0 || this.session !== session) return;
+            session.contracts = [...session.contracts, ...contracts];
+            session.indexes = [...session.indexes, ...indexes];
+            logInfo('Recording: contracts added', { contracts: [...contracts, ...indexes].map((c) => c.symbol) });
             // Before the first price the file does not exist yet; its first line then names all contracts.
             if (session.ticks > 0) this.writeHeader();
             void this.persistState();
@@ -215,9 +220,9 @@ export class TickRecorder {
         }
     }
 
-    /** Contracts whose prices must keep coming while the recording runs, also with the browser closed. */
+    /** Contracts and indexes whose prices must keep coming while the recording runs, also with the browser closed. */
     getRecordedInstruments(nowMs = Date.now()) {
-        return this.isActiveAt(nowMs) ? this.session.contracts.slice() : [];
+        return this.isActiveAt(nowMs) ? [...this.session.contracts, ...this.session.indexes] : [];
     }
 
     // ---------------------------------------------------------------- status
@@ -237,6 +242,7 @@ export class TickRecorder {
             file: session?.file || null,
             startedAt: session?.startedAt || null,
             contracts: session?.contracts.map(({ symbol, optionType, strike }) => ({ symbol, opt: optionType || null, strike: strike ?? null })) || [],
+            indexes: session?.indexes.map(({ symbol }) => symbol) || [],
             recordedTicks: session?.ticks || 0,
             gapsLogged: session?.gaps || 0,
             lastStop: this.lastStop,
@@ -272,7 +278,7 @@ export class TickRecorder {
             this.lastStop = saved?.lastStop || null;
             const session = saved?.session;
             if (session?.file && Date.now() < Number(session.endAt)) {
-                this.session = { ...session, contracts: normalizeContracts(session.contracts) };
+                this.session = { ...session, contracts: normalizeContracts(session.contracts), indexes: normalizeContracts(session.indexes) };
                 await this.loadLastTicks();
                 logInfo('Recording goes on after a restart', { file: session.file });
             } else if (session?.file) {
@@ -297,7 +303,7 @@ export class TickRecorder {
                 if (length > 0 && buffer[length - 1] !== 10) await file.write('\n', size);
                 for (const line of buffer.toString('utf8').split('\n')) {
                     // The first line of the piece and the last one of a crash may be cut.
-                    if (!line.startsWith('{"type":"TICK"') || !line.trimEnd().endsWith('}')) continue;
+                    if (!/^{"type":"(TICK|INDEX)"/.test(line) || !line.trimEnd().endsWith('}')) continue;
                     const { sym, rt } = JSON.parse(line);
                     this.lastTickBeforeStart.set(sym, rt);
                 }
@@ -332,8 +338,8 @@ export class TickRecorder {
 
     /** The first line of a recording: which contracts it holds. Written again when one is added. */
     writeHeader() {
-        const { file, startedAt, contracts } = this.session;
-        this.enqueueLine(file, { type: 'META', startedAt, ist: istTimestamp(startedAt), contracts });
+        const { file, startedAt, contracts, indexes } = this.session;
+        this.enqueueLine(file, { type: 'META', startedAt, ist: istTimestamp(startedAt), contracts, indexes });
     }
 
     enqueueLine(file, payload) {
@@ -370,7 +376,7 @@ export class TickRecorder {
             const downSince = this.disconnectStartedAt;
             this.disconnectStartedAt = null;
             if (this.isActiveAt(nowMs) && this.session.ticks > 0) {
-                for (const { symbol } of this.session.contracts) {
+                for (const { symbol } of [...this.session.contracts, ...this.session.indexes]) {
                     const before = this.lastTickBeforeStart.get(symbol);
                     const last = before || this.lastTickBySymbol.get(symbol);
                     if (last) this.writeGap(symbol, Math.min(last, downSince), nowMs, before ? 'APP_RESTART' : 'FEED_DISCONNECT');
@@ -380,19 +386,23 @@ export class TickRecorder {
         if (next !== prev) this.notifyStatusChange(nowMs);
     }
 
-    /** One live price. Only those of the recorded contracts are kept, from Start to Stop. */
+    /** One live price. Only those of the recorded contracts and their index are kept, from Start to Stop. */
     record(symbolRef, tick, receivedAt = Date.now()) {
         const rt = Number(receivedAt);
         if (!tick || !this.isActiveAt(rt) || rt < this.session.startedAt) return;
-        const contract = this.session.contracts.find((c) => c.symbol === symbolRef?.symbol);
-        if (!contract) return;
+        const { contracts, indexes } = this.session;
+        const named = (c) => c.symbol === symbolRef?.symbol;
+        const contract = contracts.find(named);
+        // The first line of the file names the contracts, so the index waits until they are known.
+        const index = contract || contracts.length === 0 ? null : indexes.find(named);
+        if (!contract && !index) return;
         try {
             // The first message after a subscription can carry the last price of an earlier day.
             const exchangeMs = toEpochMs(numOrNull(tick.exchangeTimestamp));
             if (exchangeMs && istDate(exchangeMs) !== istDate(rt)) return;
             if (this.session.ticks === 0) this.writeHeader();
 
-            const sym = contract.symbol;
+            const sym = symbolRef.symbol;
             const before = this.lastTickBeforeStart.get(sym);
             const last = before || this.lastTickBySymbol.get(sym);
             if (last && rt - last > this.gapThresholdMs) this.writeGap(sym, last, rt, before ? 'APP_RESTART' : 'TICK_GAP');
@@ -400,6 +410,21 @@ export class TickRecorder {
             this.lastTickBySymbol.set(sym, rt);
 
             this.session.ticks += 1;
+            if (index) {
+                this.enqueueLine(this.session.file, {
+                    type: 'INDEX',
+                    rt,
+                    ist: istTimestamp(rt),
+                    et: numOrNull(tick.exchangeTimestamp),
+                    ltp: numOrNull(tick.ltp),
+                    seq: numOrNull(tick.sequenceNumber),
+                    sym,
+                    tok: String(symbolRef.token ?? ''),
+                    ex: symbolRef.exchange || null,
+                    xt: symbolRef.exchangeType ?? null
+                });
+                return;
+            }
             const { bid, ask } = extractBidAskFromTick(tick);
             const { strike, expiry, opt } = extractOptionMeta(contract, sym);
             this.enqueueLine(this.session.file, {
@@ -520,10 +545,11 @@ export async function readRecordingContracts(filePath) {
     }
 }
 
-/** Ticks and logged gaps of a .jsonl recording. */
+/** Ticks of the contracts, prices of the index and logged gaps of a .jsonl recording. */
 export async function readRecordingBundle(file) {
     const text = await readFile(file, 'utf8');
     const ticks = [];
+    const indexTicks = [];
     const gaps = [];
     for (const raw of text.split(/\r?\n/)) {
         const line = raw.trim();
@@ -531,13 +557,14 @@ export async function readRecordingBundle(file) {
         try {
             const row = JSON.parse(line);
             if (row?.type === 'GAP') gaps.push(row);
+            else if (row?.type === 'INDEX' && Number(row.ltp) > 0 && row.sym) indexTicks.push(row);
             // Older files also hold trades (TRADE, EXIT): they are left out.
             else if ((row?.type ?? 'TICK') === 'TICK' && Number(row?.ltp) > 0 && row.sym) ticks.push(row);
         } catch {
             // skip torn line
         }
     }
-    return { ticks, gaps };
+    return { ticks, indexTicks, gaps };
 }
 
 /** Read only valid tick rows from a recorded .jsonl file (gaps/bad lines skipped, never faked). */

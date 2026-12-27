@@ -269,25 +269,31 @@ function broadcastRecorderStatus(state = null) {
     }
 }
 
-/** What the Replay Lab records: the CE and PE of the Algo 2 rules that are on, or of the saved ones while none is on. */
+/** What the Replay Lab records: the CE and PE of the Algo 2 rules that are on, or of the saved ones while none is on, and their index. */
 async function algo2Contracts() {
     const { rules } = haHoldRuleStore;
     const active = rules.filter((rule) => haHoldManager.isRuleActive(rule));
     const contracts = [];
+    const indexes = [];
     let strikeRules = 0;
     for (const rule of active.length > 0 ? active : rules) {
         if (rule.strikeSelection?.enabled) {
             strikeRules += 1;
             const { CE, PE } = await haHoldManager.contractsFor(rule);
             contracts.push(CE, PE);
-        } else contracts.push(haHoldManager.resolveInstrument(rule));
+            indexes.push(haHoldManager.getSpotInstrumentForUnderlying(rule.strikeSelection.underlying));
+        } else {
+            const instrument = haHoldManager.resolveInstrument(rule);
+            contracts.push(instrument);
+            if (instrument?.strike > 0) indexes.push(haHoldManager.getSpotInstrumentForUnderlying(instrument.name));
+        }
         // A trade stays on its contract when the strike moves on.
         for (const legKey of haHoldManager.getLegKeys(rule)) contracts.push(haHoldManager.trades.open.get(legKey));
     }
     const found = contracts.filter(Boolean);
     // The strike can be unknown before the first index price: the recording then takes it when it is known.
     const problem = found.length === 0 && strikeRules === 0 ? 'Algo 2 has no strike yet. Choose the strike in Algo 2, save the rule, then start the recording.' : null;
-    return { contracts: found, problem };
+    return { contracts: found, indexes: indexes.filter(Boolean), problem };
 }
 
 // The Start / Stop recording of the Replay Lab. It goes on with the browser closed and after a restart.

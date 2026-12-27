@@ -612,13 +612,13 @@ export function ReplayDashboard({ recorderState = null }) {
 
             {recStatus.recording ? (
                 <div className="rounded-lg border border-rose-500/30 bg-rose-950/20 px-3 py-2 text-[11px] text-rose-100">
-                    Status: <strong>{displayStatus}</strong> since {formatIstMs(recStatus.startedAt)} IST · {recStatus.contracts?.length ? recStatus.contracts.map((c) => c.symbol).join(' + ') : 'waiting for the strike of Algo 2 (no index price yet)'} · {Number(recStatus.recordedTicks || 0).toLocaleString('en-IN')} prices saved
+                    Status: <strong>{displayStatus}</strong> since {formatIstMs(recStatus.startedAt)} IST · {recStatus.contracts?.length ? [...recStatus.contracts.map((c) => c.symbol), ...(recStatus.indexes || [])].join(' + ') : 'waiting for the strike of Algo 2 (no index price yet)'} · {Number(recStatus.recordedTicks || 0).toLocaleString('en-IN')} prices saved
                     {Number(recStatus.gapsLogged) > 0 ? ` · ${recStatus.gapsLogged} gap(s) logged (no fake data)` : ''}
                 </div>
             ) : recStatus.toRecord && (
                 <p className="text-[11px] text-slate-400">
                     {recStatus.toRecord.problem
-                        || `Start will record: ${recStatus.toRecord.contracts.map((c) => c.symbol).join(' + ') || 'the CE and PE of Algo 2, as soon as the index price is known'}`}
+                        || `Start will record: ${(recStatus.toRecord.contracts.length > 0 ? [...recStatus.toRecord.contracts.map((c) => c.symbol), ...(recStatus.toRecord.indexes || [])].join(' + ') : '') || 'the CE and PE of Algo 2, as soon as the index price is known'}`}
                 </p>
             )}
 

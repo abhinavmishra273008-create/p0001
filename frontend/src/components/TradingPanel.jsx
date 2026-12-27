@@ -6,6 +6,7 @@ import { LivePrice } from './LivePrice';
 import { NumberField } from './NumberField';
 import { riskSummary } from './RiskManagementPanel';
 import { computeOrderPnl, fillPrice } from '../lib/orderPnl';
+import { LtpNote } from './LtpNote';
 
 const formatOrderTime = (ord) => {
     if (ord.createdAt) {
@@ -482,7 +483,7 @@ export function TradingPanel({
                                 </div>
                                 <div className="mt-1 flex items-center justify-between text-slate-400 text-[11px]">
                                     <span>
-                                        {ord.transactiontype || ord.side} {ord.quantity} @ ₹{fillPrice(ord) || 'MKT'}
+                                        {ord.transactiontype || ord.side} {ord.quantity} @ ₹{fillPrice(ord) || 'MKT'}<LtpNote show={ord.filledAtLtp} />
                                     </span>
                                     <span>{ord.ordertype} | {ord.producttype}</span>
                                 </div>

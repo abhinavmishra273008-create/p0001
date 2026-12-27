@@ -3,6 +3,7 @@ import { useApi } from '../lib/apiContext';
 import { notesOf } from './AlgoAutomationPanel';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
+import { LtpNote } from './LtpNote';
 import { evaluateHaHoldFromOriginal, haHoldTradesForSymbol } from '../lib/haHoldChartState';
 
 const NO_INDICATORS_OVERRIDE = {
@@ -870,6 +871,8 @@ export function HaHoldPanel({
                     quantity: Number(item.quantity ?? openRow?.quantity ?? 0),
                     entryAt: openRow ? Number(openRow.fillAt ?? openRow.time) : null,
                     entryPrice: openRow ? Number(openRow.fillPrice ?? openRow.price ?? 0) : null,
+                    entryAtLtp: openRow?.filledAtLtp,
+                    exitAtLtp: item.filledAtLtp,
                     exitAt: Number(item.fillAt ?? item.time),
                     exitPrice: item.fillPrice === 'UNKNOWN' ? null : Number(item.fillPrice ?? item.price ?? 0),
                     grossPnl: item.grossPnl ?? null,
@@ -1119,7 +1122,7 @@ export function HaHoldPanel({
                                     {activeEntryList.map((t) => (
                                         <tr key={t.legKey} className="border-b border-slate-800/60 text-slate-200">
                                             <td className="py-1.5 pr-2 font-mono font-semibold">{t.symbol}</td>
-                                            <td className="py-1.5 pr-2 font-mono text-emerald-300">₹{t.entryPx.toFixed(2)}</td>
+                                            <td className="py-1.5 pr-2 font-mono text-emerald-300">₹{t.entryPx.toFixed(2)}<LtpNote show={t.filledAtLtp} /></td>
                                             <td className="py-1.5 pr-2 font-mono">₹{t.liveLtp.toFixed(2)}</td>
                                             <td className="py-1.5 pr-2 font-mono">{t.quantity}</td>
                                             <td className={`py-1.5 pr-2 font-mono font-bold ${t.livePnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
@@ -1174,7 +1177,7 @@ export function HaHoldPanel({
                                                 <div className="text-[9px] text-slate-500">{h.entryAt ? formatTime(h.entryAt) : '—'} → {formatTime(h.exitAt)}</div>
                                             </td>
                                             <td className="py-1 pr-2 font-mono">
-                                                {h.entryPrice != null ? `₹${h.entryPrice.toFixed(2)}` : '—'} → {h.exitPrice != null ? `₹${h.exitPrice.toFixed(2)}` : 'UNKNOWN'}
+                                                {h.entryPrice != null ? `₹${h.entryPrice.toFixed(2)}` : '—'}<LtpNote show={h.entryAtLtp} /> → {h.exitPrice != null ? `₹${h.exitPrice.toFixed(2)}` : 'UNKNOWN'}<LtpNote show={h.exitAtLtp} />
                                             </td>
                                             <td className="py-1 pr-2 font-mono">{h.quantity}</td>
                                             <td className={`py-1 pr-2 font-mono font-bold ${Number(h.netPnl || 0) >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
