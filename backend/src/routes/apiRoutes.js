@@ -7,6 +7,7 @@ import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
 import { brokerCall } from '../broker/angelRateGate.js';
 import { buildPaperSnapshot } from '../services/paperSnapshot.js';
+import { isMarketOpen } from '../services/historicalCandleService.js';
 import { marketableLimitPrice } from '../services/limitPrice.js';
 import { extractOptionMeta, parseRecordingMeta, readRecordingBundle, readRecordingContracts } from '../stream/tickRecorder.js';
 import { waitAtMost } from '../accounts/algoManager.js';
@@ -442,8 +443,7 @@ export async function registerApiRoutes(app, deps) {
             });
         }
 
-        const marketHours = computeMarketHoursIst();
-        const variety = body.variety || (marketHours.open ? 'NORMAL' : 'AMO');
+        const variety = body.variety || (isMarketOpen(symbolRef.exchange) ? 'NORMAL' : 'AMO');
 
         if (isPaperMode && !(estPrice > 0)) {
             // Never invent a fill price: a paper fill must reflect a real quote.
@@ -903,8 +903,11 @@ export async function registerApiRoutes(app, deps) {
         deps.accountManager?.setKillSwitch?.(body.stop);
         deps.haHoldManager?.setStopAll?.(body.stop);
         const stopAll = deps.signalManager.setStopAll(body.stop);
+        // Kept for the next start of the backend. A recording has nothing to keep.
+        const saved = deps.saveStopAll?.();
         // Buying is blocked first, then everything that is open is sold at once.
         const sold = stopAll ? await deps.riskManagementService?.exitAll('STOP_ALL_EXIT') : null;
+        await saved;
         return { ok: true, stopAll, closed: sold?.closed || [], waiting: sold?.waiting || [], cancelled: sold?.cancelled || 0 };
     });
 
@@ -1550,7 +1553,6 @@ function computeMarketHoursIst() {
     const formatter = new Intl.DateTimeFormat('en-IN', {
         timeZone: 'Asia/Kolkata',
         hour12: false,
-        weekday: 'short',
         hour: 'numeric',
         minute: 'numeric',
         second: 'numeric',
@@ -1562,17 +1564,8 @@ function computeMarketHoursIst() {
     const parts = formatter.formatToParts(new Date());
     const partMap = Object.fromEntries(parts.map(p => [p.type, p.value]));
 
-    const weekday = partMap.weekday; // 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'
-    const hours = parseInt(partMap.hour, 10);
-    const minutes = parseInt(partMap.minute, 10);
-    const totalMinutes = hours * 60 + minutes;
-
-    const isWeekday = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'].includes(weekday);
-    // Market runs 09:15 to 15:30 IST
-    const open = isWeekday && totalMinutes >= (9 * 60 + 15) && totalMinutes <= (15 * 60 + 30);
-
     return {
-        open,
+        open: isMarketOpen(),
         nowIst: `${partMap.year}-${partMap.month}-${partMap.day} ${partMap.hour}:${partMap.minute}:${partMap.second} IST`
     };
 }

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { logError, logInfo, logWarn } from '../logger.js';
 import { brokerCall, BROKER_PRIORITY, isBrokerRateLimit } from '../broker/angelRateGate.js';
 import { angelHeaders } from '../broker/angelHttp.js';
+import { LATEST_END, LATEST_END_MCX, minutesOf } from '../accounts/ruleSchedule.js';
 import { getBucketTimestamp, isBucketStart } from '../stream/candleAggregator.js';
 
 const HISTORY_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../.cache/candle-history');
@@ -123,8 +124,8 @@ export function isMarketOpen(exchange = 'NSE', now = new Date()) {
     if (day === 0 || day === 6) return false;
     const minutes = ist.getUTCHours() * 60 + ist.getUTCMinutes();
     const ex = String(exchange || '').toUpperCase();
-    if (ex === 'MCX' || ex === 'NCDEX') return minutes >= 9 * 60 && minutes <= 23 * 60 + 55;
-    return minutes >= 9 * 60 + 15 && minutes <= 15 * 60 + 30;
+    if (ex === 'MCX' || ex === 'NCDEX') return minutes >= 9 * 60 && minutes < minutesOf(LATEST_END_MCX);
+    return minutes >= 9 * 60 + 15 && minutes < minutesOf(LATEST_END);
 }
 
 function isNoDataError(message) {

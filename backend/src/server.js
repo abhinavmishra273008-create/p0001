@@ -16,6 +16,7 @@ import { OrderStreamClient } from './stream/orderStreamClient.js';
 import { registerApiRoutes, registerHealthRoutes } from './routes/apiRoutes.js';
 import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
+import { StateFile } from './services/atomicFile.js';
 import { HistoricalCandleService, chartCandleLimit, isMarketOpen } from './services/historicalCandleService.js';
 import { FeedHealthManager } from './stream/feedHealthManager.js';
 import { IndicatorSettingsStore } from './services/indicatorSettingsStore.js';
@@ -846,6 +847,9 @@ async function handleModeChanged(accountId, router) {
     scheduleSubscriptionSync();
 }
 
+const STOP_ALL_FILE = 'stop-all.json';
+const stopAllFile = new StateFile(path.join(process.cwd(), '.data', STOP_ALL_FILE), () => ({ stopAll: signalManager.stopAll }));
+
 async function readSavedSettings(fileName) {
     try {
         return JSON.parse(await readFile(path.join(process.cwd(), '.data', fileName), 'utf8'));
@@ -897,6 +901,13 @@ async function bootstrap() {
     if (execSettings) {
         accountManager.setSlippageLimits(execSettings);
         riskManagementService.setSlippageLimits(execSettings);
+    }
+    // STOP ALL stays on until somebody presses Resume.
+    if ((await readSavedSettings(STOP_ALL_FILE))?.stopAll === true) {
+        accountManager.setKillSwitch(true);
+        signalManager.setStopAll(true);
+        haHoldManager.setStopAll(true);
+        logInfo('STOP ALL is still on from the last run. Nothing is bought until Resume.');
     }
     await paperStateStore.load();
     if (!paperStateStore.attach('PRIMARY', paperBroker)) {
@@ -1009,6 +1020,7 @@ async function bootstrap() {
         algo2Contracts,
         keepChainLive,
         riskManagementService,
+        saveStopAll: () => stopAllFile.save(),
         durableOrderStore,
         executionTimelineTracker,
         clockSyncMonitor,

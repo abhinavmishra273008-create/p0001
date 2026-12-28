@@ -18,7 +18,7 @@ Everything up to Recording mode and the removal of the Algo 2 re-entry delay is 
 The 3 "not tested" have nothing to test any more: a late fill no longer leaves a short position by mistake (the look of a real one is proven by M17), no resting order was left to cancel,
 and the P&L column now says "before charges".
 
-Function checks (`e2e/checks/`): risk 24/24, algo1 34/34, algo2 33/33 and live 1/1, reconcile 14/14.
+Function checks (`e2e/checks/`): risk 24/24, algo1 34/34, algo2 33/33 and live 1/1, reconcile 14/14. `algo2.mjs` still describes the Algo 2 rules from before 29 Dec 2026: 28 of its 33 checks fail for that reason and need to be rewritten.
 Their live parts need an open market. At other times: `node --import ./e2e/checks/at11.mjs e2e/checks/algo1.mjs`.
 
 ## Start / Stop recording (26 Dec 2026, asked for by the user)
@@ -54,7 +54,9 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 
 - STOP ALL blocks buying and sells everything that is open at once (reason `STOP_ALL_EXIT`). A trade that could not be sold keeps its exit rule and its square-off time. Resume does not buy late: Algo 2 waits for a new cross of its Initial.
 - A browser refresh changes nothing: unsaved edits, the open rule, the order ticket, charts, expiry and scroll height stay (`frontend/src/lib/keptState.js`). The login stays when the backend does not answer. Prices of a closed page go on for 15 s. Not kept: an open recording in the Replay Lab, the chart zoom, passwords.
-- Found, not repaired: wrong Algo 2 profit after 250 trades a day (`MAX_ROWS`), Profit Lock accepts a lock above its trigger, STOP ALL is forgotten when the backend restarts, manual orders after 15:30 are sent as AMO, risk panel text about Algo 2, changed charge rates are not saved.
+- STOP ALL survives a restart of the backend (`.data/stop-all.json`) until Resume is pressed. A recording never writes this file.
+- Market hours come from one place, `isMarketOpen`: 09:15 to 15:40, MCX 09:00 to 23:55. Manual orders are AMO only outside of them, and real exits go on until 15:40 (before: 15:30).
+- Found, not repaired: wrong Algo 2 profit after 250 trades a day (`MAX_ROWS`), Profit Lock accepts a lock above its trigger, risk panel text about Algo 2, changed charge rates are not saved.
 
 ## Recording mode (27 Dec 2026, asked for by the user)
 
