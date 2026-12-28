@@ -6,6 +6,8 @@ import { useLiveCandles } from './hooks/useLiveCandles';
 import { useTradeOverlay } from './hooks/useTradeOverlay';
 import { TONE_PANEL, TONE_TEXT, formatSignedInr, liveTickOf, toneOf } from './lib/priceTone';
 import { sameSymbol } from './lib/symbols';
+import { useKeptState } from './lib/keptState';
+import { useKeptScroll } from './hooks/useKeptScroll';
 import { Watchlist } from './components/Watchlist';
 import { SymbolDetail } from './components/SymbolDetail';
 import { AccountPanel } from './components/AccountPanel';
@@ -35,7 +37,10 @@ const NAV_IDS = NAV_TABS.map((tab) => tab.id);
 const RECORDING_NAV_IDS = ['automation', 'ha-hold', 'replay'];
 const RECORDING_MODE_KEY = 'recordingMode';
 const SELECTED_SYMBOL_KEY = 'selectedSymbol';
+// The chart chosen on the Algo 2 screen, which the Replay Lab records.
+const CHOSEN_CHART_KEY = 'algo2ChosenChart';
 const HEALTH_POLL_MS = 30_000;
+const SESSION_RETRY_MS = 1_500;
 
 function navFromHash() {
     const id = String(window.location.hash || '').replace(/^#\/?/, '').toLowerCase();
@@ -63,23 +68,37 @@ function readSavedNav() {
     return NAV_IDS.includes(saved) ? saved : null;
 }
 
+function readChosenChart() {
+    try {
+        return JSON.parse(readStorage(CHOSEN_CHART_KEY));
+    } catch {
+        return null;
+    }
+}
+
 const errorText = (err, fallback) => (err instanceof Error ? err.message : fallback);
 
 export default function App() {
     const [authenticated, setAuthenticated] = useState(false);
     const [authResolved, setAuthResolved] = useState(false);
+    const [backendSilent, setBackendSilent] = useState(false);
     // The open page lives in the URL hash (#automation, #orders, ...) so a browser refresh
     // reopens the same page; localStorage is the fallback for a bare URL.
+    const [chosenChart, setChosenChart] = useState(readChosenChart);
+    useEffect(() => {
+        if (chosenChart) writeStorage(CHOSEN_CHART_KEY, JSON.stringify(chosenChart));
+    }, [chosenChart]);
     const [activeNav, setActiveNav] = useState(() => navFromHash() || readSavedNav() || 'terminal');
-    const [selectedSymbol, setSelectedSymbol] = useState(null);
+    const [selectedSymbol, setSelectedSymbol] = useKeptState('selectedSymbol', null);
     const [accountSnapshot, setAccountSnapshot] = useState(null);
-    const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
+    const [candleInterval, setCandleInterval] = useKeptState('candleInterval', 'ONE_MINUTE');
     const [ordersVersion, setOrdersVersion] = useState(0);
     const [marketHours, setMarketHours] = useState(null);
-    const [brokerMode, setBrokerMode] = useState('PAPER');
+    // Kept, so that a refresh in Real does not say Paper until the backend has answered.
+    const [brokerMode, setBrokerMode] = useKeptState('brokerMode', 'PAPER');
     const [showLiveConfirmModal, setShowLiveConfirmModal] = useState(false);
     const [modeError, setModeError] = useState(null);
-    const [navHistory, setNavHistory] = useState([]);
+    const [navHistory, setNavHistory] = useKeptState('navHistory', []);
     const [automationPreset, setAutomationPreset] = useState(null);
     const [recordingMode, setRecordingMode] = useState(() => readStorage(RECORDING_MODE_KEY) === 'on');
 
@@ -114,22 +133,26 @@ export default function App() {
     // The session cookie / token survives a browser refresh; restore it before rendering login.
     useEffect(() => {
         let active = true;
-        void apiGet('/api/dashboard/session')
-            .then((session) => {
-                if (!active) return;
-                if (!session.authenticated) setAuthToken(null);
-                setAuthenticated(Boolean(session.authenticated));
-            })
-            .catch(() => {
-                if (!active) return;
-                setAuthToken(null);
-                setAuthenticated(false);
-            })
-            .finally(() => {
-                if (active) setAuthResolved(true);
-            });
+        let timer;
+        const restore = () => {
+            void apiGet('/api/dashboard/session')
+                .then((session) => {
+                    if (!active) return;
+                    if (!session.authenticated) setAuthToken(null);
+                    setAuthenticated(Boolean(session.authenticated));
+                    setAuthResolved(true);
+                })
+                .catch(() => {
+                    if (!active) return;
+                    // No answer says nothing about the login: it stays, and the backend is asked again.
+                    setBackendSilent(true);
+                    timer = setTimeout(restore, SESSION_RETRY_MS);
+                });
+        };
+        restore();
         return () => {
             active = false;
+            clearTimeout(timer);
         };
     }, []);
 
@@ -163,6 +186,8 @@ export default function App() {
             window.removeEventListener('hashchange', onHashChange);
         };
     }, []);
+
+    useKeptScroll(authenticated, activeNav);
 
     // Initial account snapshot fetch on login (subsequent updates stream in real-time over WebSocket)
     const fetchAccount = useCallback(async () => {
@@ -347,7 +372,7 @@ export default function App() {
     const openRiskSettings = () => navigateTo('automation');
 
     if (!authResolved) {
-        return <SplashScreen />;
+        return <SplashScreen backendSilent={backendSilent} />;
     }
 
     if (!authenticated) {
@@ -627,17 +652,18 @@ export default function App() {
 
                     {!recordingMode && activeNav === 'ha-hold' && (
                         <HaHoldPanel
-                            selectedSymbol={selectedSymbol || ''}
                             feedState={feedState}
                             ticks={ticks}
                             subscribeChart={subscribeChart}
                             unsubscribeChart={unsubscribeChart}
                             addCandleListener={addCandleListener}
+                            chosenChart={chosenChart}
+                            onChartChosen={setChosenChart}
                         />
                     )}
 
                     {activeNav === 'replay' && (
-                        <ReplayDashboard recorderState={recorderState} />
+                        <ReplayDashboard recorderState={recorderState} chosenChart={chosenChart} />
                     )}
                 </div>
 
@@ -826,12 +852,12 @@ function LoginScreen({ onAuthenticated }) {
     );
 }
 
-function SplashScreen() {
+function SplashScreen({ backendSilent }) {
     return (
         <div className="flex min-h-screen items-center justify-center" role="status" aria-label="Loading">
             <div className="flex items-center gap-3 text-sm text-slate-400">
                 <span className="h-4 w-4 animate-spin rounded-full border-2 border-cyan-400/30 border-t-cyan-400" />
-                Restoring session…
+                {backendSilent ? 'The backend does not answer. Trying again…' : 'Restoring session…'}
             </div>
         </div>
     );

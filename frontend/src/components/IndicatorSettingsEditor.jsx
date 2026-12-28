@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { useApi } from '../lib/apiContext';
+import { useKeep, useRestored } from '../lib/keptState';
 import { NumberField } from './NumberField';
 
 // Settings the automation uses when an entry/exit rule is "Configured Indicator Signal".
@@ -244,11 +245,14 @@ export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEdit
         () => [...new Set([...conditions.map(indicatorKeyForCondition), ...indicators].filter(Boolean))],
         [conditions.join('|'), indicators.join('|')] // eslint-disable-line react-hooks/exhaustive-deps
     );
-    const [settings, setSettings] = useState(null);
-    const [dirty, setDirty] = useState(false);
+    // Edits that are not saved yet are still there after a refresh.
+    const unsaved = useRestored('indicatorSettings');
+    const [settings, setSettings] = useState(unsaved || null);
+    const [dirty, setDirty] = useState(Boolean(unsaved));
+    useKeep('indicatorSettings', dirty ? settings : null);
     const [message, setMessage] = useState(null);
     const [saving, setSaving] = useState(false);
-    const dirtyRef = useRef(false);
+    const dirtyRef = useRef(Boolean(unsaved));
     const settingsRef = useRef(null);
     settingsRef.current = settings;
 
@@ -260,7 +264,7 @@ export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEdit
     useEffect(() => {
         let active = true;
         apiGet('/api/indicators/settings')
-            .then((res) => { if (active) setSettings(res?.data || {}); })
+            .then((res) => { if (active && !dirtyRef.current) setSettings(res?.data || {}); })
             .catch((error) => { if (active) setMessage({ type: 'error', text: error.message || 'Could not load indicator settings' }); });
         return () => { active = false; };
     }, []);

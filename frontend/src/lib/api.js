@@ -126,6 +126,31 @@ export async function apiDelete(path) {
     return (await response.json());
 }
 
+/** Fetches a file and saves it in the downloads of the browser. */
+export async function apiDownload(path, fileName) {
+    const response = await fetch(`${backendHttp}${path}`, { credentials: 'include', headers: buildHeaders() });
+    if (!response.ok) throw new Error(await readError(response));
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+export async function apiUpload(path, file) {
+    const response = await fetch(`${backendHttp}${path}`, {
+        method: 'POST',
+        headers: buildHeaders({ 'content-type': 'application/octet-stream' }),
+        credentials: 'include',
+        body: file
+    });
+    if (!response.ok) throw new Error(await readError(response));
+    return (await response.json());
+}
+
 export function backendWsUrl() {
     const configuredWs = String(import.meta.env.VITE_BACKEND_WS_URL || '').trim();
     const sameOriginWs = typeof window !== 'undefined'

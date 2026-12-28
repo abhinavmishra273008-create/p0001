@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useKeptState } from '../lib/keptState';
 import { TONE_PANEL, TONE_TEXT, formatPct, formatSignedInr, liveTickOf, toneOf } from '../lib/priceTone';
 
 function parseOptionDetails(position) {
@@ -30,7 +30,7 @@ function formatCurrency(value) {
 }
 
 export function AccountPanel({ snapshot, ticks = {}, brokerMode = 'PAPER', onTradeSymbol, initialSubTab = 'positions' }) {
-    const [subTab, setSubTab] = useState(initialSubTab);
+    const [subTab, setSubTab] = useKeptState('accountTab', initialSubTab);
 
     const positions = Array.isArray(snapshot?.positions?.data) ? snapshot.positions.data : [];
     const holdings = Array.isArray(snapshot?.holdings?.data) ? snapshot.holdings.data : [];

@@ -58,9 +58,13 @@ export function MultiAccountPanel({ selectedSymbol = '' }) {
 
     const stopAll = async (stop) => {
         setBusy(true);
+        setError('');
         try {
-            await apiPost('/api/trading/stop-all', { stop });
+            const res = await apiPost('/api/trading/stop-all', { stop });
+            if (res?.waiting?.length > 0) setError(`Trading is stopped. Still being sold: ${res.waiting.join(', ')}.`);
             await refresh();
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'STOP ALL failed');
         } finally {
             setBusy(false);
         }

@@ -25,13 +25,36 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 
 - Replay Lab: **Start recording** records the CE and the PE of Algo 2 into one file, **Stop recording** ends it; at 15:40 it ends by itself.
   Nothing starts by itself. Only prices are saved, no trades. Other kinds of recording are removed.
-- If the strike of Algo 2 changes meanwhile, the new CE and PE go into the same file.
+- Since 28 Dec 2026 (asked for by the user): Start records the chart chosen on the Algo 2 screen, saved as a rule or not. The recorded contracts stay the same to the end, also when the ATM strike moves.
 - It goes on with the browser closed and after a restart of the backend (the missing time is marked as a gap).
 - The player shows CE and PE side by side at the same minute. Both algos run on both contracts together.
 - Recordings of one contract from before still play.
 - Code: `backend/src/stream/tickRecorder.js`, `backend/src/automation/recordingBacktest.js`, `frontend/src/components/ReplayDashboard.jsx`.
 - Tests: `e2e/session.mjs`, `sessionday.mjs`, `dayreplay.mjs`, `chainlive.mjs`, `again.mjs`. Evidence: `evidence2` (`session`, `sessionopen`, `sessionend`, `dayreplay2`, `chainlive`, `again2`).
 - The recording checks in `ROUND2.md` (C5, C6, L8) describe the automatic recording from before this change.
+
+## Algo 2 made simple, recordings to send (28 Dec 2026, asked for by the user)
+
+- Algo 2 has only: index, expiry, strike (ATM or an exact one), CE, PE or both, lots, universal profit in % of the money put into the trades (the biggest buy of each side of the day), ON/OFF. Delta, ITM/OTM steps and the Exit button are gone.
+- At ON the last live price of each side is its Initial, and both strikes are fixed at that moment until OFF. Nothing is bought at ON (changed later the same day).
+- A side is bought when its own real price goes above its Initial, sold when it is back at it or below it, and bought again above it. CE and PE are judged alone; neither waits for the other.
+- OFF sells the open trades at once and forgets the Initials. OFF and ON again starts with new ones. Fixed: buys from 09:15, sells at 15:15.
+- A buy that does not happen, for whatever reason, only gives a message and a ✗. It is not tried again: the next buy waits until the price was back at the Initial and goes above it. The same when trading was stopped at that moment. Algo 1 still tries again after 30 seconds.
+- Paper orders (both algos): the feed sends a new price before its bid and ask. Until they arrive, the old ones are moved to the new price with the same spread (`bookFor` in `paperBroker.js`).
+- Screen: a tick or a cross for each side with the reason, the original chart with the Initial and every buy and sale, and the Heikin-Ashi chart only to look at. From the Initial on, both are green above it and red below it, with or without a trade.
+- Both charts carry the marks: ✓ BUY, ✓ SELL, and ✗ with the price where a side was green but nothing was bought (one per side and minute). The Initial is a dashed line on both, with a square on the candle where it was set.
+- Several trades in one minute are one arrow (×3), and a label is left out where it would lie on the one before (less than 10 minutes). Candles outside 09:15-15:30 are not drawn on the Algo 2 charts.
+- Open: live candles count volume in pieces, the broker's history in lots, so live volume bars are too tall by the lot size (65). Not changed: Algo 1 reads the same candles.
+- The universal profit counts all Algo 2 trades of the day after charges, and nothing is bought after it that day.
+- Removed: entry modes, stop points, target, C2C, filters, times, max trades, "Enter now", direct symbol, several rules. There is no limit on the number of trades.
+- Replay Lab: **Download** saves a recording as one file, **Add a recording** takes it in on another computer. What the other person needs: `docs/RECORDINGS.md`.
+- The older checks of Algo 2 in `e2e/` and `backend/scripts/replayHaHoldDay.js`, `verifyPhase6Proof.js` expect the old rules. They were not changed.
+
+## STOP ALL and refresh (29 Dec 2026, asked for by the user)
+
+- STOP ALL blocks buying and sells everything that is open at once (reason `STOP_ALL_EXIT`). A trade that could not be sold keeps its exit rule and its square-off time. Resume does not buy late: Algo 2 waits for a new cross of its Initial.
+- A browser refresh changes nothing: unsaved edits, the open rule, the order ticket, charts, expiry and scroll height stay (`frontend/src/lib/keptState.js`). The login stays when the backend does not answer. Prices of a closed page go on for 15 s. Not kept: an open recording in the Replay Lab, the chart zoom, passwords.
+- Found, not repaired: wrong Algo 2 profit after 250 trades a day (`MAX_ROWS`), Profit Lock accepts a lock above its trigger, STOP ALL is forgotten when the backend restarts, manual orders after 15:30 are sent as AMO, risk panel text about Algo 2, changed charge rates are not saved.
 
 ## Recording mode (27 Dec 2026, asked for by the user)
 

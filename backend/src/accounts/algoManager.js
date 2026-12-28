@@ -67,7 +67,7 @@ function orderDelays(eventMeta, { orderSentAt, orderSentPerf }) {
 
 /**
  * An algo says when to buy and when to sell:
- *   entrySignal(rule, candle, tickMode, symbol, direction, trigger)   does its entry rule fire on this candle?
+ *   entrySignal(rule, candle, tickMode, symbol, direction, trigger, legKey)   does its entry rule fire on this candle?
  *   tryLegExit(check)                    sells an open trade on a candle event if a rule says so
  *   sendStatus(event, riskReason)        tells the screens
  *   logDecision(decision)                writes an entry, an exit or a skipped entry to the log
@@ -81,6 +81,7 @@ export class AlgoManager extends EventEmitter {
      * @param {string} opts.tradePrefix trade ids start with it
      * @param {string} opts.stateFile name of the file with the trades, next to the rule file
      * @param {boolean} [opts.manageOwnStops] the algo watches the stops of its trades itself
+     * @param {number[]} [opts.refusedPausesMs] see LegTrades
      * @param {() => boolean} opts.allowSameContractAcrossStrategies may both algos hold the same contract?
      */
     constructor({
@@ -88,6 +89,7 @@ export class AlgoManager extends EventEmitter {
         tradePrefix,
         stateFile,
         manageOwnStops = false,
+        refusedPausesMs,
         allowSameContractAcrossStrategies,
         accountManager,
         primaryRouter,
@@ -143,6 +145,7 @@ export class AlgoManager extends EventEmitter {
             tradePrefix,
             filePath: path.join(path.dirname(ruleStore.filePath), stateFile),
             manageOwnStops,
+            refusedPausesMs,
             accountManager,
             primaryRouter,
             riskService,
@@ -834,7 +837,7 @@ export class AlgoManager extends EventEmitter {
             reason,
             candleTime: candle?.time ?? this.activeSignalCandleTime(legKey),
             timing: timingOf(eventMeta, conditionMatchedAt, conditionMatchedPerf),
-            describe: (fillPrice) => ({ optionType: legOptionType(rule, legKey), ...this.newTrade(fillPrice) }),
+            describe: (fillPrice) => ({ optionType: legOptionType(rule, legKey), ...this.newTrade(fillPrice, { legKey, price }) }),
             onEnd: (entry) => {
                 const error = entry ? null : this.trades.notes.get(legKey).text;
                 this.riskService.releaseStrategyInFlight(symbol, this.strategyId);
@@ -922,7 +925,6 @@ export class AlgoManager extends EventEmitter {
 
     /** A new price in the forming candle ('candle:tick'), or a closed candle ('candle:final'). */
     async processCandleEvent({ type, symbol, interval, candle, receivedAt, receivedPerf = null, boundaryMs = null }) {
-        if (this.stopAll) return;
         this.resetDayIfNeeded();
         const isClose = type === 'candle:final';
         const event = {
@@ -1006,6 +1008,8 @@ export class AlgoManager extends EventEmitter {
                 : this.tryLegExit(check);
         }
         this.updateLegs(rule, [legKey], 'PRICE', nowMinutes);
+        // STOP ALL blocks buying only: what could not be sold at once keeps its exit rule and its square-off time.
+        if (this.stopAll) return null;
         return this.ruleStates.get(legKey) === 'SCANNING_GREEN_ENTRY' ? this.tryLegEntry(check) : null;
     }
 
@@ -1029,7 +1033,7 @@ export class AlgoManager extends EventEmitter {
             return null;
         }
         const trigger = {};
-        if (!this.entrySignal(rule, candle, tickMode, signalSymbol, direction, trigger)) {
+        if (!this.entrySignal(rule, candle, tickMode, signalSymbol, direction, trigger, legKey)) {
             this.noEntrySignal(check, trigger);
             return null;
         }
@@ -1104,7 +1108,6 @@ export class AlgoManager extends EventEmitter {
 
     /** Start / no-new-entry / square-off times depend on the time of day, not on whether a contract happened to tick. */
     async refreshScheduleStates() {
-        if (this.stopAll) return;
         this.resetDayIfNeeded();
         const nowMinutes = this.minutesOfDay();
         await Promise.all(this.ruleStore.rules.map(async (rule) => {

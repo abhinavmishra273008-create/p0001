@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from '../lib/apiContext';
-import { notesOf } from './AlgoAutomationPanel';
+import { useKeep, useKeptState, useRestored } from '../lib/keptState';
 import { CandleChart } from './CandleChart';
 import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
+import { reasonText } from '../lib/replayResults';
 import { LtpNote } from './LtpNote';
-import { evaluateHaHoldFromOriginal, haHoldTradesForSymbol } from '../lib/haHoldChartState';
+import { evaluateHaHoldFromOriginal, haHoldMarkers, haHoldTradesForSymbol } from '../lib/haHoldChartState';
 
 const NO_INDICATORS_OVERRIDE = {
     enabled: {
@@ -28,21 +29,11 @@ const NO_INDICATORS_OVERRIDE = {
 };
 
 const DEFAULT_RULE = {
-    id: 'ha-hold-default',
+    id: 'algo2',
     enabled: false,
     lots: 1,
-    signalSource: 'CONTRACT',
-    chartType: 'candle',
-    symboltoken: '',
-    exchange: 'NSE',
-    tradingsymbol: '',
-    timeframe: 'ONE_MINUTE',
-    maxEntriesPerDay: '',
-    allowSameCandleReentry: false,
-    entryFilters: [],
-    filterBar: 'auto',
     strikeSelection: {
-        enabled: false,
+        enabled: true,
         underlying: 'NIFTY',
         expiry: '',
         optionType: 'BOTH',
@@ -50,42 +41,74 @@ const DEFAULT_RULE = {
         moneyness: 'ATM',
         targetDelta: 0.5,
         strikePrice: 0
-    },
-    schedule: { startTime: '09:15', noNewEntryAfter: '14:00', squareOffTime: '15:15', squareOffAtEndTime: false },
-    entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0 },
-    haHold: {
-        // null = not chosen yet: a rule is saved with a stop, or with a clear "no stop".
-        initialStopEnabled: null,
-        stopBufferPts: '',
-        targetPts: 0
     }
 };
 
 const DEFAULT_STRATEGY_RISK = {
-    ctc_enabled: true,
-    ctc_trigger_points: 0,
-    ctc_lock_points: 0,
-    universal_profit_mode: 'AMOUNT',
+    universal_profit_mode: 'PERCENT',
     universal_profit_value: 0
 };
 
 const FALLBACK_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
-const MONEYNESS_OPTIONS = ['ITM5', 'ITM4', 'ITM3', 'ITM2', 'ITM1', 'ATM', 'OTM1', 'OTM2', 'OTM3', 'OTM4', 'OTM5'];
 
 const sameSym = (a, b) => String(a || '').toUpperCase() === String(b || '').toUpperCase();
 const formatTime = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' });
 
-function makeRuleId(prefix = 'ha-hold') {
-    const clean = String(prefix || 'ha-hold').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'ha-hold';
-    return `${clean}-${Date.now().toString(36).slice(-4)}`;
+/**
+ * A candle of the market hours, 09:15 to 15:30 in India. When the app is opened outside of them, the feed sends an old
+ * price, which would be drawn as a candle of that moment.
+ */
+const inMarketHours = ({ time }) => {
+    const minutes = Math.floor(((Number(time) + 19_800) % 86_400) / 60);
+    return minutes >= 555 && minutes <= 930;
+};
+
+/** The strike is the nearest one (ATM) or an exact one. Other ways of choosing it from before become ATM. */
+const plainStrike = (selection) => (selection.mode === 'EXACT_STRIKE' ? selection : { ...selection, mode: 'ATM_OFFSET', moneyness: 'ATM' });
+
+const NOT_BUYING_TEXT = {
+    DISABLED: 'Algo 2 is OFF',
+    PAUSED: 'stopped by Exit All',
+    RISK_LOCKED: 'the risk rules have halted trading',
+    WAITING_BROKER_SYNC: 'waiting for the broker',
+    WAITING_FOR_START_TIME: 'waiting for 09:15',
+    NO_NEW_ENTRIES: 'the day is over (15:15)',
+    SQUARED_OFF: 'the day is over (15:15)',
+    PROFIT_TARGET_DONE: 'the Universal Profit is reached, done for today',
+    ENTERING: 'green, the buy order is on its way'
+};
+
+/** One side: is its trade placed (✓) or not (✗), and why not. */
+function SideTick({ label, symbol, entry, initial, ltp, state, note }) {
+    const price = (value) => `₹${Number(value).toFixed(2)}`;
+    const missed = !entry && state === 'SCANNING_GREEN_ENTRY' && initial && ltp > initial.price && note;
+    let text;
+    if (entry) {
+        text = `Trade placed: bought at ${price(entry.entryPrice)}, sells at the Initial ${price(entry.initialPoint)}`;
+    } else if (state && state !== 'SCANNING_GREEN_ENTRY') {
+        text = `No trade: ${NOT_BUYING_TEXT[state] || state}`;
+    } else if (!initial) {
+        text = `No trade: ${note || 'waiting for the first live price'}`;
+    } else if (missed) {
+        text = `Green, but no trade: ${note.replace(/\.$/, '')}. Algo 2 does not try again by itself. It buys when the price was back at ${price(initial.price)} and goes above it again.`;
+    } else {
+        text = `No trade: not green yet, it buys above ${price(initial.price)}`;
+    }
+    return (
+        <div className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-xs ${entry ? 'border-emerald-500/50 bg-emerald-950/40 text-emerald-200' : missed ? 'border-amber-500/60 bg-amber-950/40 text-amber-200' : 'border-slate-700 bg-slate-950/60 text-slate-300'}`}>
+            <span className={`text-base font-bold leading-4 ${entry ? 'text-emerald-400' : 'text-rose-400'}`}>{entry ? '✓' : '✗'}</span>
+            <div className="min-w-0">
+                <div><strong>{label}</strong> <span className="font-mono text-[11px]">{symbol || '—'}</span>{ltp > 0 && <span className="ml-2 font-mono">LTP {price(ltp)}</span>}</div>
+                <div className="text-[11px]">{text}</div>
+            </div>
+        </div>
+    );
 }
 
 function describeRule(item) {
     if (item?.strikeSelection?.enabled) {
         const s = item.strikeSelection;
-        const strikePart = s.mode === 'DELTA'
-            ? `Δ${s.targetDelta}`
-            : (s.mode === 'EXACT_STRIKE' && s.strikePrice ? `${s.strikePrice}` : s.moneyness);
+        const strikePart = s.mode === 'EXACT_STRIKE' && s.strikePrice ? `${s.strikePrice}` : 'ATM';
         const optLabel = s.optionType === 'BOTH' ? 'CE+PE' : s.optionType;
         return `${s.underlying} ${optLabel} (${strikePart})`;
     }
@@ -105,12 +128,16 @@ function Algo2ContractPane({
     unsubscribeChart,
     addCandleListener,
     trades = [],
-    showOriginal = false
+    tradeLog = [],
+    misses = [],
+    initial = null,
+    wide = false
 }) {
-    const [candles, setCandles] = useState([]);
-    const [liveCandle, setLiveCandle] = useState(null);
+    const [allCandles, setCandles] = useState([]);
+    const [lastCandle, setLiveCandle] = useState(null);
+    const candles = useMemo(() => allCandles.filter(inMarketHours), [allCandles]);
+    const liveCandle = lastCandle && inMarketHours(lastCandle) ? lastCandle : null;
     const [notice, setNotice] = useState('');
-    const [originalChartType, setOriginalChartType] = useState('candle');
     const prevSymbolRef = useRef(null);
     const symbolTick = symbol ? ticks?.[symbol] ?? null : null;
 
@@ -181,30 +208,32 @@ function Algo2ContractPane({
     const ltp = Number(symbolTick?.tick?.ltp ?? symbolTick?.ltp ?? liveCandle?.close ?? 0);
 
     const haHoldEval = useMemo(
-        () => evaluateHaHoldFromOriginal(originalBars, { trades, liveLtp: ltp > 0 ? ltp : null }),
-        [originalBars, trades, ltp]
+        () => evaluateHaHoldFromOriginal(originalBars, { trades, liveLtp: ltp > 0 ? ltp : null, initial }),
+        [originalBars, trades, ltp, initial?.at, initial?.price]
     );
 
     const priceLines = useMemo(() => {
-        const level = Number(haHoldEval.entryLevel) > 0
-            ? Number(haHoldEval.entryLevel)
-            : (trades.length > 0 ? Number(trades[trades.length - 1]?.buyPrice || 0) : 0);
+        const level = Number(initial?.price || haHoldEval.entryLevel || 0);
         if (level > 0) {
             return [{
                 price: level,
                 color: '#10b981',
                 lineWidth: 2,
                 lineStyle: 'dashed',
-                title: `Entry ₹${level.toFixed(2)}`
+                title: `Initial ₹${level.toFixed(2)}`
             }];
         }
         return [];
-    }, [haHoldEval.entryLevel, trades]);
+    }, [haHoldEval.entryLevel, initial?.price]);
+
+    // The same marks stay the same object, so that the charts are drawn again only when a mark is new.
+    const markersKey = JSON.stringify(haHoldMarkers(tradeLog, symbol, misses, initial));
+    const markers = useMemo(() => JSON.parse(markersKey), [markersKey]);
 
     if (!symbol) {
         return (
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-8 text-center text-xs text-slate-400">
-                {title}: select a strike or symbol below.
+                {title}: select a strike below.
             </div>
         );
     }
@@ -217,31 +246,28 @@ function Algo2ContractPane({
                     <strong className="text-slate-100">{symbol}</strong>
                     {haHoldEval.state === 'GREEN' ? (
                         <span className="rounded-full border border-emerald-500/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                            GREEN · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                            GREEN · Initial ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
                     ) : haHoldEval.state === 'RED' ? (
                         <span className="rounded-full border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 text-[10px] font-bold text-rose-300">
-                            RED · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                            RED · Initial ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
                     ) : haHoldEval.state === 'AT_COST' ? (
                         <span className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-200">
-                            AT COST · Entry ₹{Number(haHoldEval.entryLevel).toFixed(2)}
+                            AT COST · Initial ₹{Number(haHoldEval.entryLevel).toFixed(2)}
                         </span>
                     ) : (
                         <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
-                            WAITING FOR ENTRY
+                            NO TRADE{initial ? ` · Initial ₹${Number(initial.price).toFixed(2)}` : ''}
                         </span>
                     )}
                     {ltp > 0 && <span className="text-[11px] font-mono text-slate-300">LTP ₹{ltp.toFixed(2)}</span>}
                 </div>
-                <span className="inline-flex items-center gap-1.5 text-[10px] text-emerald-300">
-                    <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
-                    {haHoldEval.side === 'SELL' ? 'Heikin-Ashi · green = below the cost (short in profit), red = above it' : 'Heikin-Ashi · green = above the cost, red = below it'}
-                </span>
             </div>
 
-            <div className={showOriginal ? 'grid gap-3 xl:grid-cols-2' : ''}>
-                <div className="space-y-1">
+            <div className={wide ? 'grid gap-3 xl:grid-cols-2' : 'space-y-3'}>
+                <div className="min-w-0 space-y-1">
+                    <div className="px-1 text-[11px] font-bold text-slate-200">Original chart <span className="font-normal text-slate-400">· real prices, Algo 2 trades on these</span></div>
                     <CandleChart
                         candles={candles}
                         liveCandle={liveCandle}
@@ -249,86 +275,43 @@ function Algo2ContractPane({
                         feedState={feedState}
                         symbol={symbol}
                         notice={notice}
+                        markers={markers}
                         priceLines={priceLines}
+                        barColorOverrides={haHoldEval.colorByTime}
+                        chartTypeOverride="candle"
+                    />
+                </div>
+                <div className="min-w-0 space-y-1">
+                    <div className="px-1 text-[11px] font-bold text-slate-200">Heikin-Ashi <span className="font-normal text-slate-400">· averaged candles, only to look at · green = above the Initial, red = below it</span></div>
+                    <CandleChart
+                        candles={candles}
+                        liveCandle={liveCandle}
+                        interval="ONE_MINUTE"
+                        feedState={feedState}
+                        symbol={symbol}
+                        notice={notice}
                         chartTypeOverride="heikin"
                         indicatorOverride={NO_INDICATORS_OVERRIDE}
+                        markers={markers}
+                        priceLines={priceLines}
                         barColorOverrides={haHoldEval.colorByTime}
                     />
                 </div>
-                {showOriginal && (
-                    <div className="space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/70 p-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
-                            <span className="font-bold text-slate-200">Original Chart <span className="font-normal text-slate-400">(Unmodified)</span></span>
-                            <div className="flex items-center gap-1 text-[10px]">
-                                <button
-                                    type="button"
-                                    onClick={() => setOriginalChartType('candle')}
-                                    className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'candle' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
-                                >
-                                    Candles
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => setOriginalChartType('heikin')}
-                                    className={`rounded px-2 py-0.5 font-semibold ${originalChartType === 'heikin' ? 'bg-slate-200 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}`}
-                                >
-                                    Raw HA
-                                </button>
-                            </div>
-                        </div>
-                        <CandleChart
-                            candles={candles}
-                            liveCandle={liveCandle}
-                            interval="ONE_MINUTE"
-                            feedState={feedState}
-                            symbol={symbol}
-                            notice={notice}
-                            chartTypeOverride={originalChartType}
-                        />
-                    </div>
-                )}
             </div>
         </div>
     );
 }
 
-function HaHoldLiveChart({
-    symbol,
-    token,
-    exchange,
-    feedState,
-    ticks,
-    subscribeChart,
-    unsubscribeChart,
-    addCandleListener,
-    trades = []
-}) {
-    return (
-        <Algo2ContractPane
-            title="Algo 2 Chart"
-            symbol={symbol}
-            token={token}
-            exchange={exchange}
-            feedState={feedState}
-            ticks={ticks}
-            subscribeChart={subscribeChart}
-            unsubscribeChart={unsubscribeChart}
-            addCandleListener={addCandleListener}
-            trades={trades}
-            showOriginal
-        />
-    );
-}
-
 export function HaHoldPanel({
-    selectedSymbol = '',
     feedState = null,
     ticks = {},
     subscribeChart,
     unsubscribeChart,
-    addCandleListener
+    addCandleListener,
+    chosenChart = null,
+    onChartChosen
 }) {
-    const { apiDelete, apiGet, apiPost } = useApi();
+    const { apiGet, apiPost } = useApi();
     const [status, setStatus] = useState({
         strategyId: 'haHold',
         enabled: false,
@@ -346,47 +329,48 @@ export function HaHoldPanel({
         rules: [],
         risk: null
     });
-    const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
-    const [strategySettings, setStrategySettings] = useState({
+    // After a refresh the choices that are not saved yet are still there.
+    const before = useRestored('algo2Form');
+    const [rule, setRule] = useState(before?.rule || {
+        ...DEFAULT_RULE,
+        // The strike chosen before, also when it was not saved: the screen shows what the Replay Lab records.
+        strikeSelection: plainStrike({ ...DEFAULT_RULE.strikeSelection, ...(chosenChart?.strikeSelection || {}), enabled: true })
+    });
+    const [strategySettings, setStrategySettings] = useState(before?.settings || {
         allowSameContractAcrossStrategies: false,
         risk: { ...DEFAULT_STRATEGY_RISK }
     });
     const [underlyings, setUnderlyings] = useState(FALLBACK_UNDERLYINGS);
     const [expiries, setExpiries] = useState([]);
-    const [suggestions, setSuggestions] = useState([]);
     const [resolvedContracts, setResolvedContracts] = useState(null);
     const [resolvedStrike, setResolvedStrike] = useState(null);
     const [chainData, setChainData] = useState(null);
     const [chainLoading, setChainLoading] = useState(false);
-    const [showOptionChain, setShowOptionChain] = useState(true);
-    const [selectedChartLeg, setSelectedChartLeg] = useState('BOTH');
+    const [showOptionChain, setShowOptionChain] = useKeptState('algo2ShowChain', true);
+    const [selectedChartLeg, setSelectedChartLeg] = useKeptState('algo2Side', 'BOTH');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
     const [savedMsg, setSavedMsg] = useState('');
-    const dirtyRef = useRef(false);
+    const dirtyRef = useRef(Boolean(before?.rule));
     // Counts the edits: an answer of the backend must not replace what was typed after the question.
     const editsRef = useRef(0);
-    const settingsDirtyRef = useRef(false);
+    const settingsDirtyRef = useRef(Boolean(before?.settings));
+    useKeep('algo2Form', { rule: dirtyRef.current ? rule : null, settings: settingsDirtyRef.current ? strategySettings : null });
     const initializedRef = useRef(false);
+
+    // The Replay Lab records the chart on this screen, saved or not.
+    useEffect(() => {
+        onChartChosen?.({ strikeSelection: rule.strikeSelection });
+    }, [rule.strikeSelection, onChartChosen]);
 
     const applyStoredRule = (stored) => {
         if (!stored) return;
         setRule({
-            ...DEFAULT_RULE,
-            ...stored,
-            signalSource: 'CONTRACT',
-            chartType: 'candle',
-            timeframe: 'ONE_MINUTE',
-            maxEntriesPerDay: stored.maxEntriesPerDay ?? '',
-            strikeSelection: { ...DEFAULT_RULE.strikeSelection, ...(stored.strikeSelection || {}) },
-            schedule: { ...DEFAULT_RULE.schedule, ...(stored.schedule || {}) },
-            entryTrigger: { ...DEFAULT_RULE.entryTrigger, ...(stored.entryTrigger || {}) },
-            haHold: {
-                // Saved without points and without a clear "no stop": still to be chosen.
-                initialStopEnabled: stored.haHold?.initialStopEnabled === false ? false : (stored.haHold?.stopBufferPts != null ? true : null),
-                stopBufferPts: stored.haHold?.stopBufferPts ?? '',
-                targetPts: stored.haHold?.targetPts ?? 0
-            }
+            id: stored.id,
+            accountId: stored.accountId ?? null,
+            lots: stored.lots || 1,
+            // While it is off, the strike that was chosen last on this screen counts, saved or not.
+            strikeSelection: plainStrike({ ...DEFAULT_RULE.strikeSelection, ...((!stored.enabled && chosenChart?.strikeSelection) || stored.strikeSelection || {}), enabled: true })
         });
     };
 
@@ -533,36 +517,17 @@ export function HaHoldPanel({
         });
     }, [chainData, ticks]);
 
-    useEffect(() => {
-        if (rule.strikeSelection?.enabled) {
-            setSuggestions([]);
-            return undefined;
-        }
-        const q = rule.tradingsymbol.trim();
-        if (!dirtyRef.current || q.length < 2) {
-            setSuggestions([]);
-            return undefined;
-        }
-        const timer = setTimeout(async () => {
-            try {
-                const res = await apiGet(`/api/instruments/search?q=${encodeURIComponent(q)}`);
-                setSuggestions(Array.isArray(res?.data) ? res.data.slice(0, 8) : []);
-            } catch {
-                setSuggestions([]);
-            }
-        }, 250);
-        return () => clearTimeout(timer);
-    }, [rule.tradingsymbol, rule.strikeSelection?.enabled]);
+    // The strikes of the chain, and the chosen one also when the chain does not show it.
+    const strikeChoices = Array.from(new Set([
+        ...liveChainRows.map((row) => Number(row.strikePrice)),
+        ...(rule.strikeSelection.mode === 'EXACT_STRIKE' ? [Number(rule.strikeSelection.strikePrice)] : [])
+    ])).filter((strike) => strike > 0).sort((a, b) => a - b);
 
     const updateRule = (updater) => {
         dirtyRef.current = true;
         editsRef.current += 1;
         setSavedMsg('');
         setRule(updater);
-    };
-
-    const updateHaHold = (patch) => {
-        updateRule((curr) => ({ ...curr, haHold: { ...DEFAULT_RULE.haHold, ...(curr.haHold || {}), ...patch } }));
     };
 
     const updateStrategyRisk = (patch) => {
@@ -575,193 +540,40 @@ export function HaHoldPanel({
         updateRule((curr) => ({ ...curr, strikeSelection: { ...DEFAULT_RULE.strikeSelection, ...(curr.strikeSelection || {}), ...patch } }));
     };
 
-    const saveStrategySettings = async (silent = false) => {
-        setBusy(true);
-        if (!silent) { setError(''); setSavedMsg(''); }
-        try {
-            await apiPost('/api/ha-hold/settings', strategySettings);
-            settingsDirtyRef.current = false;
-            if (!silent) {
-                setSavedMsg('HA Hold strategy settings & risk limits saved.');
-                await refresh(null);
-            }
-        } catch (err) {
-            if (silent) throw err; // the caller shows it and does not go on
-            setError(err instanceof Error ? err.message : 'Failed to save HA Hold settings');
-        } finally {
-            setBusy(false);
-        }
+    const saveStrategySettings = async () => {
+        await apiPost('/api/ha-hold/settings', { risk: strategySettings.risk });
+        settingsDirtyRef.current = false;
     };
 
-    // The switch in the list may have changed since the rule was opened here.
-    const savedRule = (status.rules || []).find((item) => item.id === rule.id);
-    const buildRulePayload = (overrideEnabled = null) => {
-        const shouldEnable = overrideEnabled !== null ? overrideEnabled : Boolean((savedRule || rule).enabled);
-        const parseOptNum = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
-        const initialStopEnabled = rule.haHold?.initialStopEnabled === true;
-        const stopBufferPts = initialStopEnabled ? parseOptNum(rule.haHold?.stopBufferPts) : null;
-        const targetPts = parseOptNum(rule.haHold?.targetPts) ?? 0;
-        const maxEntriesPerDay = parseOptNum(rule.maxEntriesPerDay);
-        return {
-            ...rule,
-            enabled: shouldEnable,
-            signalSource: 'CONTRACT',
-            chartType: 'candle',
-            maxEntriesPerDay: maxEntriesPerDay == null ? null : Math.floor(maxEntriesPerDay),
-            haHold: {
-                initialStopEnabled,
-                stopBufferPts,
-                targetPts
-            }
-        };
-    };
+    const savedRules = Array.isArray(status.rules) ? status.rules : [];
+    const isOn = Boolean((status.masterEnabled ?? status.enabled) && !status.entriesPaused && savedRules.find((item) => item.id === rule.id)?.enabled);
 
-    const saveRule = async (overrideEnabled = null) => {
+    /** ON saves what is on the screen; the price of that moment is the Initial. OFF sells the open trades and buys nothing more. */
+    const switchAlgo = async () => {
         setBusy(true);
         setError('');
         setSavedMsg('');
         try {
-            const ctcRisk = strategySettings.risk || {};
-            const ctcTrig = Number(ctcRisk.ctc_trigger_points || 0);
-            const ctcLock = Number(ctcRisk.ctc_lock_points || 0);
-            if ((ctcTrig > 0 || ctcLock > 0) && ctcLock >= ctcTrig) {
-                throw new Error(`C2C lock (${ctcLock}) must be strictly less than C2C trigger (${ctcTrig}).`);
+            if (isOn) {
+                await apiPost('/api/ha-hold/rules', { ...savedRules.find((item) => item.id === rule.id), enabled: false });
+                setSavedMsg(Object.keys(status.activeEntries || {}).length > 0
+                    ? 'Algo 2 is OFF. Its open trades are being sold now.'
+                    : 'Algo 2 is OFF.');
+            } else {
+                await saveStrategySettings();
+                // Only the strike on this screen trades.
+                for (const item of savedRules) {
+                    if (item.enabled && item.id !== rule.id) await apiPost('/api/ha-hold/rules', { ...item, enabled: false });
+                }
+                await apiPost('/api/ha-hold/rules', { ...rule, enabled: true });
+                if (!(status.masterEnabled ?? status.enabled) || status.entriesPaused) await apiPost('/api/ha-hold/master', { enabled: true });
+                setSavedMsg(`Algo 2 is ON: ${describeRule(rule)}. Each side is bought when its price goes above its Initial.`);
             }
-            const payload = buildRulePayload(overrideEnabled);
-            if (rule.haHold?.initialStopEnabled == null || (payload.haHold.initialStopEnabled && payload.haHold.stopBufferPts == null)) {
-                throw new Error('Choose a stop: enter the points of the Initial Stop, or choose "No stop".');
-            }
-            if (settingsDirtyRef.current) await saveStrategySettings(true);
-            const edits = editsRef.current;
-            const res = await apiPost('/api/ha-hold/rules', payload);
-            const formUnchanged = edits === editsRef.current;
-            if (formUnchanged) dirtyRef.current = false;
-            initializedRef.current = true;
-            const warnText = Array.isArray(res?.warnings) && res.warnings.length ? ` · Warning: ${res.warnings.join(' ')}` : '';
-            setSavedMsg(`Algo 2 rule saved (${describeRule(res?.rule || rule)})${warnText}`);
-            await refresh(formUnchanged ? res?.rule?.id || rule.id : null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to save Algo 2 rule');
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    const requireSaved = (what) => {
-        if (!savedRule && (dirtyRef.current || (status.rules || []).length === 0)) throw new Error(`${what}: the rule on the screen is not saved yet. Save it first.`);
-        if (dirtyRef.current || settingsDirtyRef.current) {
-            throw new Error(`${what}: ${dirtyRef.current ? 'the rule on the screen has' : 'the C2C or Universal Profit settings have'} changes that are not saved. Save them first, or open the saved rule again to drop them.`);
-        }
-    };
-
-    const toggleRule = async (item) => {
-        setBusy(true);
-        setError('');
-        setSavedMsg('');
-        try {
-            await apiPost('/api/ha-hold/rules', { ...item, enabled: !item.enabled, chartType: 'candle' });
-            setSavedMsg(`${describeRule(item)} switched ${item.enabled ? 'OFF' : 'ON'}`);
-            await refresh(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to switch the rule');
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    const toggleMaster = async () => {
-        const nextEnabled = !(status.masterEnabled ?? status.enabled);
-        setBusy(true);
-        setError('');
-        setSavedMsg('');
-        try {
-            // The switch never saves anything: what is not finished must not start to trade.
-            if (nextEnabled) requireSaved('Algo 2 was not switched ON');
-            const res = await apiPost('/api/ha-hold/master', { enabled: nextEnabled });
-            const running = Number(res?.activeRuleCount ?? (status.rules || []).filter((item) => item.enabled).length);
-            setSavedMsg(!nextEnabled
-                ? 'Algo 2 OFF: no new entries. Open trades keep their exits.'
-                : running > 0 ? `Algo 2 ON: ${running} rule(s) running` : 'Algo 2 ON, but no rule is switched on. Switch a rule ON below.');
-            await refresh(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to toggle Algo 2');
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    const resumeAlgo2 = async () => {
-        setBusy(true);
-        setError('');
-        try {
-            await apiPost('/api/ha-hold/resume', {});
-            setSavedMsg('Algo 2 resumed — new entries enabled.');
-            await refresh(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to resume Algo 2');
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    const manualStartTrade = async (optionType = null) => {
-        setBusy(true);
-        setError('');
-        setSavedMsg('');
-        try {
-            requireSaved('Nothing was bought');
-            const res = await apiPost('/api/ha-hold/manual-entry', {
-                ruleId: rule.id,
-                ...(optionType ? { optionType } : {})
-            });
-            setSavedMsg(res.status === 'WAITING'
-                ? `Buy order for ${res.quantity} ${res.symbol} sent; it is not filled yet.`
-                : `Bought ${res.quantity} ${res.symbol} at ₹${Number(res.price).toFixed(2)}${res.status === 'PARTIAL' ? ' (only a part of the order was filled)' : ''}. Initial point set to fill price.`);
+            dirtyRef.current = false;
             await refresh(rule.id);
         } catch (err) {
-            setError(err instanceof Error ? err.message : 'Manual entry failed');
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    const manualExitTrade = async (legKey) => {
-        const { symbol, quantity } = status.activeEntries[legKey];
-        if (!window.confirm(`Sell ${quantity} ${symbol} at the market price now?`)) return;
-        setBusy(true);
-        setError('');
-        try {
-            const res = await apiPost('/api/ha-hold/manual-exit', { legKey });
-            const sold = `Sold ${res.quantity} ${res.symbol}${res.price > 0 ? ` at ₹${Number(res.price).toFixed(2)}` : ''}`;
-            if (res.status === 'WAITING') setSavedMsg(`Sell order for ${res.symbol} sent; it is not filled yet.`);
-            else setSavedMsg(res.status === 'PARTIAL' ? `${sold}; the rest is still open.` : `${sold}. Trade moved to history.`);
+            setError(err instanceof Error ? err.message : 'Algo 2 could not be switched');
             await refresh(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Manual exit failed');
-        } finally {
-            setBusy(false);
-        }
-    };
-
-    const deleteRule = async (id) => {
-        const item = savedRules.find((r) => r.id === id);
-        setSavedMsg('');
-        if (Object.keys(status.activeEntries || {}).some((key) => key === id || key.startsWith(`${id}:`))) {
-            setError(`"${describeRule(item)}" has an open trade. Close the trade first, then delete the rule.`);
-            return;
-        }
-        if (!window.confirm(`Delete "${describeRule(item)}"? This cannot be undone.`)) return;
-        setBusy(true);
-        setError('');
-        try {
-            await apiDelete(`/api/ha-hold/rules/${encodeURIComponent(id)}`);
-            if (rule.id === id) {
-                dirtyRef.current = false;
-                setRule({ ...DEFAULT_RULE, id: makeRuleId(), tradingsymbol: selectedSymbol });
-            }
-            await refresh(null);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to delete HA Hold rule');
         } finally {
             setBusy(false);
         }
@@ -771,44 +583,36 @@ export function HaHoldPanel({
         const entries = status.activeEntries || {};
         const legs = status.legContracts?.[rule.id] || {};
         const entry = entries[`${rule.id}:CE`] || (rule.strikeSelection?.optionType === 'CE' ? entries[rule.id] : null);
-        const contract = resolvedContracts?.CE || (resolvedStrike?.optionType === 'CE' ? resolvedStrike : null) || legs.CE || null;
+        // While it is on, the strike stays the one of the moment it was switched on.
+        const contract = (isOn && legs.CE) || resolvedContracts?.CE || (resolvedStrike?.optionType === 'CE' ? resolvedStrike : null) || legs.CE || null;
         return {
             symbol: entry?.symbol || contract?.symbol || '',
             token: String(entry?.token || contract?.token || ''),
             exchange: entry?.exchange || contract?.exchange || 'NFO',
             entry
         };
-    }, [rule.id, rule.strikeSelection?.optionType, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike]);
+    }, [rule.id, rule.strikeSelection?.optionType, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike, isOn]);
 
     const peTarget = useMemo(() => {
         const entries = status.activeEntries || {};
         const legs = status.legContracts?.[rule.id] || {};
         const entry = entries[`${rule.id}:PE`] || (rule.strikeSelection?.optionType === 'PE' ? entries[rule.id] : null);
-        const contract = resolvedContracts?.PE || (resolvedStrike?.optionType === 'PE' ? resolvedStrike : null) || legs.PE || null;
+        // While it is on, the strike stays the one of the moment it was switched on.
+        const contract = (isOn && legs.PE) || resolvedContracts?.PE || (resolvedStrike?.optionType === 'PE' ? resolvedStrike : null) || legs.PE || null;
         return {
             symbol: entry?.symbol || contract?.symbol || '',
             token: String(entry?.token || contract?.token || ''),
             exchange: entry?.exchange || contract?.exchange || 'NFO',
             entry
         };
-    }, [rule.id, rule.strikeSelection?.optionType, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike]);
+    }, [rule.id, rule.strikeSelection?.optionType, status.activeEntries, status.legContracts, resolvedContracts, resolvedStrike, isOn]);
 
-    // Resolve active chart instrument for single-leg mode
-    const chartTarget = useMemo(() => {
-        const entries = status.activeEntries || {};
-        if (rule.strikeSelection?.enabled) {
-            const isBoth = rule.strikeSelection.optionType === 'BOTH';
-            const optType = isBoth ? (selectedChartLeg === 'PE' ? 'PE' : 'CE') : rule.strikeSelection.optionType;
-            return optType === 'PE' ? peTarget : ceTarget;
-        }
-        const entry = entries[rule.id] || null;
-        return {
-            symbol: entry?.symbol || rule.tradingsymbol || '',
-            token: String(entry?.token || rule.symboltoken || ''),
-            exchange: entry?.exchange || rule.exchange || 'NSE',
-            entry
-        };
-    }, [rule, status.activeEntries, ceTarget, peTarget, selectedChartLeg]);
+    const { optionType } = rule.strikeSelection;
+    const legKeyOf = (type) => (optionType === 'BOTH' ? `${rule.id}:${type}` : rule.id);
+    const ltpOf = (symbol) => {
+        const packet = ticks?.[symbol];
+        return Number(packet?.tick?.ltp ?? packet?.ltp ?? 0);
+    };
 
     const ceTrades = useMemo(
         () => haHoldTradesForSymbol(status.tradeLog, status.activeEntries, ceTarget.symbol),
@@ -818,32 +622,32 @@ export function HaHoldPanel({
         () => haHoldTradesForSymbol(status.tradeLog, status.activeEntries, peTarget.symbol),
         [status.tradeLog, status.activeEntries, peTarget.symbol]
     );
-    const chartTrades = useMemo(
-        () => haHoldTradesForSymbol(status.tradeLog, status.activeEntries, chartTarget.symbol),
-        [status.tradeLog, status.activeEntries, chartTarget.symbol]
-    );
+    // Both sides, or the one that is chosen, as the switches above the charts say.
+    const sides = [
+        { type: 'CE', label: 'CALL (CE)', target: ceTarget, trades: ceTrades, accentClass: 'text-emerald-300', borderClass: 'border-emerald-500/30' },
+        { type: 'PE', label: 'PUT (PE)', target: peTarget, trades: peTrades, accentClass: 'text-rose-300', borderClass: 'border-rose-500/30' }
+    ].filter(({ type }) => optionType === 'BOTH' || optionType === type)
+        .map((side) => ({ ...side, legKey: legKeyOf(side.type), initial: (isOn && status.initials?.[legKeyOf(side.type)]) || null }));
+    const shownSides = sides.filter(({ type }) => optionType !== 'BOTH' || selectedChartLeg === 'BOTH' || selectedChartLeg === type);
 
-    const universalMode = strategySettings.risk?.universal_profit_mode === 'PERCENT' ? 'PERCENT' : 'AMOUNT';
     const universalValue = Number(strategySettings.risk?.universal_profit_value || 0);
     const up = status.universalProfit || null;
     const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
     const universalNote = !(universalValue > 0)
-        ? 'Off (0). Uses Net P&L (gross − charges) across all Algo 2 trades today.'
+        ? '0 = no goal. Counts all Algo 2 trades of today after charges.'
         : up?.hit
             ? `Reached at ${formatTime(up.hit.at)} (Net ${inr(up.hit.pnl)}). Algo 2 stopped for today.`
-            : universalMode === 'PERCENT'
-                ? (up?.targetRupees != null
-                    ? `${universalValue}% of ${inr(up.capital)} = ${inr(up.targetRupees)} · Net ${inr(up.netDayPnl ?? up.dayPnl)} (Gross ${inr(up.grossDayPnl)}, Chg ${inr(up.chargesPaid)})`
-                    : `${universalValue}% of capital (capital not read yet)`)
-                : `Net ${inr(up?.netDayPnl ?? up?.dayPnl)} of ${inr(universalValue)} (Gross ${inr(up?.grossDayPnl)}, Chg ${inr(up?.chargesPaid)})`;
-    const masterOn = Boolean(status.masterEnabled ?? status.enabled);
-    const savedRules = Array.isArray(status.rules) ? status.rules : [];
+            : strategySettings.risk.universal_profit_mode !== 'PERCENT'
+                ? `The goal saved before is ${inr(universalValue)}. It counts until you enter a %.`
+                : !(up?.invested > 0)
+                ? `${universalValue}% of the money put into the trades. The rupees are known after the first buy.`
+                : `Net ${inr(up.netDayPnl)} of ${inr((up.invested * universalValue) / 100)} = ${universalValue}% of ${inr(up.invested)} (Gross ${inr(up?.grossDayPnl)}, Chg ${inr(up?.chargesPaid)})`;
     const activeEntryList = useMemo(
         () => Object.entries(status.activeEntries || {}).map(([legKey, entry]) => {
             const sym = entry?.symbol || '';
             const pkt = sym ? ticks?.[sym] : null;
-            const liveLtp = Number(pkt?.tick?.ltp ?? pkt?.ltp ?? entry?.initialPoint ?? 0);
-            const entryPx = Number(entry?.initialPoint ?? entry?.costPrice ?? entry?.entryPrice ?? 0);
+            const liveLtp = Number(pkt?.tick?.ltp ?? pkt?.ltp ?? entry?.entryPrice ?? 0);
+            const entryPx = Number(entry?.entryPrice ?? 0);
             const qty = Number(entry?.quantity || 0);
             const dir = entry?.side === 'SELL' ? -1 : 1;
             const livePnl = liveLtp > 0 && entryPx > 0 ? dir * (liveLtp - entryPx) * qty : 0;
@@ -890,46 +694,28 @@ export function HaHoldPanel({
             {/* Header */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
                 <div>
-                    <h2 className="text-sm font-bold text-slate-100">Algo 2 – Original Price Strategy</h2>
+                    <h2 className="text-sm font-bold text-slate-100">Algo 2</h2>
                     <p className="text-[11px] text-slate-400">
-                        Enters on the contract&apos;s own original 1-min candle. The chart draws Heikin-Ashi candles: green above the cost, red below it. Cost = actual fill price. Exits: Initial Stop, Profit Target, C2C, Universal Exit, Square-Off (first hit wins).
+                        The price at the moment of ON is the Initial, one for the CALL and one for the PUT. A side is bought when its own price goes above its Initial (green) and sold when the price is back at the Initial or below it. Green again, it buys again. If a buy is refused, you only get a message: it is not tried again until the price was back at the Initial. The Universal Profit ends the day. OFF, or 15:15, sells the open trades.
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                     <button
                         type="button"
-                        onClick={() => {
-                            updateRule({ ...DEFAULT_RULE, id: makeRuleId(), tradingsymbol: '' });
-                        }}
-                        className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 hover:bg-cyan-500/25 px-3 py-2 text-xs font-bold text-cyan-300"
-                    >
-                        + New HA Hold Rule
-                    </button>
-                    <button
-                        type="button"
                         disabled={busy}
-                        onClick={toggleMaster}
-                        className={`rounded-lg px-3 py-2 text-xs font-bold disabled:opacity-50 ${masterOn ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}
+                        onClick={() => void switchAlgo()}
+                        aria-pressed={isOn}
+                        className={`rounded-lg px-5 py-2 text-sm font-bold disabled:opacity-50 ${isOn ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'}`}
                     >
-                        {masterOn ? `HA Hold ON · ${Number(status.activeRuleCount || 0)} running` : 'HA Hold OFF'}
+                        {busy ? 'Wait…' : isOn ? 'Algo 2 ON' : 'Algo 2 OFF'}
                     </button>
                 </div>
             </div>
 
             {status.entriesPaused && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
-                    <span>
-                        <strong>Algo 2 Entries Paused</strong> ({status.pauseReason || 'MANUAL_EXIT_ALL'}) — New entries are blocked (survives restart); exits on open positions keep running.
-                    </span>
-                    <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void resumeAlgo2()}
-                        className="rounded bg-amber-400 hover:bg-amber-300 px-3 py-1 text-[11px] font-bold text-slate-950 disabled:opacity-50"
-                    >
-                        Resume Algo 2
-                    </button>
-                </div>
+                <p className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                    Algo 2 was stopped by Exit All ({status.pauseReason || 'MANUAL_EXIT_ALL'}). Switch it ON to trade again.
+                </p>
             )}
             {status.risk?.halted && (
                 <div className="rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
@@ -939,71 +725,30 @@ export function HaHoldPanel({
             {error && <p className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">{error}</p>}
             {savedMsg && <p className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-300">{savedMsg}</p>}
 
-            {/* Saved HA Hold Rules */}
-            {savedRules.length > 0 && (
-                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                    {savedRules.map((item) => {
-                        const isDual = Boolean(item.strikeSelection?.enabled && item.strikeSelection.optionType === 'BOTH');
-                        const ceEntry = status.activeEntries?.[`${item.id}:CE`];
-                        const peEntry = status.activeEntries?.[`${item.id}:PE`];
-                        const singleEntry = status.activeEntries?.[item.id];
-                        return (
-                            <div
-                                key={item.id}
-                                className={`flex items-center justify-between gap-2 rounded-lg border p-2.5 text-xs ${
-                                    item.id === rule.id ? 'border-cyan-500/60 bg-cyan-950/25' : 'border-slate-800 bg-slate-900/60'
-                                }`}
-                            >
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        dirtyRef.current = false;
-                                        settingsDirtyRef.current = false; // the saved C2C and Universal Profit come back too
-                                        applyStoredRule(item);
-                                        void refresh(null);
-                                    }}
-                                    className="min-w-0 flex-1 text-left"
-                                >
-                                    <div className="truncate font-bold text-slate-100">{describeRule(item)}</div>
-                                    <div className="mt-0.5 truncate text-[10px] text-slate-400">
-                                        1m HA Hold · Lots: {item.lots || 1}
-                                    </div>
-                                    {item.enabled && notesOf(status.legNotes, item.id).map((text) => (
-                                        <div key={text} className="mt-0.5 text-[10px] text-amber-300">{text}</div>
-                                    ))}
-                                </button>
-                                <div className="flex items-center gap-1">
-                                    <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() => void toggleRule(item)}
-                                        className={`rounded px-2 py-1 text-[10px] font-bold ${item.enabled ? 'bg-emerald-500 text-slate-950' : 'bg-slate-800 text-slate-400'}`}
-                                    >
-                                        {item.enabled ? 'ON' : 'OFF'}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() => void deleteRule(item.id)}
-                                        className="rounded bg-slate-800 hover:bg-rose-950 px-1.5 py-1 text-[10px] text-rose-300"
-                                    >
-                                        ✕
-                                    </button>
-                                </div>
-                            </div>
-                        );
-                    })}
-                </div>
-            )}
+            {/* Is the trade of each side placed or not, and why not */}
+            <div className={`grid gap-2 ${sides.length > 1 ? 'sm:grid-cols-2' : ''}`}>
+                {sides.map(({ type, label, target, legKey, initial }) => (
+                    <SideTick
+                        key={type}
+                        label={label}
+                        symbol={target.symbol}
+                        entry={status.activeEntries?.[legKey]}
+                        initial={initial}
+                        ltp={ltpOf(target.symbol)}
+                        state={isOn ? status.ruleStates?.[legKey] : 'DISABLED'}
+                        note={status.legNotes?.[legKey]?.text}
+                    />
+                ))}
+            </div>
 
-            {/* Chart view switcher: Side-by-Side CE & PE Graphs (default in BOTH mode) or single-leg + Original */}
+            {/* Which side the charts show */}
             {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' && (
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                     <span className="text-slate-400">Chart View:</span>
                     {[
                         { id: 'BOTH', label: 'CE & PE Side-by-Side' },
-                        { id: 'CE', label: 'CALL (CE) + Original' },
-                        { id: 'PE', label: 'PUT (PE) + Original' }
+                        { id: 'CE', label: 'CALL (CE)' },
+                        { id: 'PE', label: 'PUT (PE)' }
                     ].map((opt) => (
                         <button
                             key={opt.id}
@@ -1017,92 +762,39 @@ export function HaHoldPanel({
                 </div>
             )}
 
-            {/* Side-by-Side CE & PE Graphs (or Single Leg + Original Chart) */}
-            {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' && selectedChartLeg === 'BOTH' ? (
-                <div className="grid gap-3 xl:grid-cols-2">
+            <div className={shownSides.length > 1 ? 'grid gap-3 xl:grid-cols-2' : ''}>
+                {shownSides.map(({ type, label, target, trades, initial, accentClass, borderClass }) => (
                     <Algo2ContractPane
-                        title="CALL (CE) · Algo 2"
-                        accentClass="text-emerald-300"
-                        borderClass="border-emerald-500/30"
-                        symbol={ceTarget.symbol}
-                        token={ceTarget.token}
-                        exchange={ceTarget.exchange}
+                        key={type}
+                        title={`${label} · Algo 2`}
+                        accentClass={accentClass}
+                        borderClass={borderClass}
+                        symbol={target.symbol}
+                        token={target.token}
+                        exchange={target.exchange}
                         feedState={feedState}
                         ticks={ticks}
                         subscribeChart={subscribeChart}
                         unsubscribeChart={unsubscribeChart}
                         addCandleListener={addCandleListener}
-                        trades={ceTrades}
+                        trades={trades}
+                        tradeLog={status.tradeLog}
+                        misses={status.misses}
+                        initial={initial}
+                        wide={shownSides.length === 1}
                     />
-                    <Algo2ContractPane
-                        title="PUT (PE) · Algo 2"
-                        accentClass="text-rose-300"
-                        borderClass="border-rose-500/30"
-                        symbol={peTarget.symbol}
-                        token={peTarget.token}
-                        exchange={peTarget.exchange}
-                        feedState={feedState}
-                        ticks={ticks}
-                        subscribeChart={subscribeChart}
-                        unsubscribeChart={unsubscribeChart}
-                        addCandleListener={addCandleListener}
-                        trades={peTrades}
-                    />
-                </div>
-            ) : (
-                <HaHoldLiveChart
-                    symbol={chartTarget.symbol}
-                    token={chartTarget.token}
-                    exchange={chartTarget.exchange}
-                    feedState={feedState}
-                    ticks={ticks}
-                    subscribeChart={subscribeChart}
-                    unsubscribeChart={unsubscribeChart}
-                    addCandleListener={addCandleListener}
-                    trades={chartTrades}
-                />
-            )}
+                ))}
+            </div>
 
             {/* Active Trades (removed immediately on exit) & Closed Trade History (kept with exit reason & P&L) */}
             <div className="grid gap-3 lg:grid-cols-2 text-xs">
                 <div className="space-y-2 rounded-lg border border-emerald-500/25 bg-slate-950/60 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-bold text-emerald-300">Active Trades ({activeEntryList.length})</span>
-                        <div className="flex items-center gap-1.5">
-                            {rule.strikeSelection?.enabled && rule.strikeSelection.optionType === 'BOTH' ? (
-                                <>
-                                    <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() => void manualStartTrade('CE')}
-                                        className="rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 px-2 py-1 text-[10px] font-bold text-emerald-300 disabled:opacity-50"
-                                    >
-                                        ▶ Enter CE Now
-                                    </button>
-                                    <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() => void manualStartTrade('PE')}
-                                        className="rounded bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 px-2 py-1 text-[10px] font-bold text-rose-300 disabled:opacity-50"
-                                    >
-                                        ▶ Enter PE Now
-                                    </button>
-                                </>
-                            ) : (
-                                <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => void manualStartTrade(null)}
-                                    className="rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 px-2.5 py-1 text-[10px] font-bold text-cyan-300 disabled:opacity-50"
-                                >
-                                    ▶ Enter Now (Manual Start)
-                                </button>
-                            )}
-                        </div>
                     </div>
                     {activeEntryList.length === 0 ? (
                         <p className="py-3 text-center text-[11px] text-slate-500">
-                            No active Algo 2 trade. Enter via scheduled window or click <strong>Enter Now</strong> to set the initial point.
+                            {isOn ? 'No open trade now. It buys when the price goes above the Initial.' : 'No open trade. Switch Algo 2 ON to start.'}
                         </p>
                     ) : (
                         <div className="overflow-x-auto">
@@ -1110,37 +802,23 @@ export function HaHoldPanel({
                                 <thead>
                                     <tr className="border-b border-slate-800 text-left text-slate-500">
                                         <th className="py-1 pr-2">Contract</th>
-                                        <th className="py-1 pr-2">Entry (Initial)</th>
+                                        <th className="py-1 pr-2">Initial</th>
+                                        <th className="py-1 pr-2">Bought at</th>
                                         <th className="py-1 pr-2">LTP</th>
                                         <th className="py-1 pr-2">Qty</th>
                                         <th className="py-1 pr-2">Live P&amp;L</th>
-                                        <th className="py-1 pr-2">C2C / Target</th>
-                                        <th className="py-1 text-right">Action</th>
                                     </tr>
                                 </thead>
                                 <tbody>
                                     {activeEntryList.map((t) => (
                                         <tr key={t.legKey} className="border-b border-slate-800/60 text-slate-200">
                                             <td className="py-1.5 pr-2 font-mono font-semibold">{t.symbol}</td>
-                                            <td className="py-1.5 pr-2 font-mono text-emerald-300">₹{t.entryPx.toFixed(2)}<LtpNote show={t.filledAtLtp} /></td>
+                                            <td className="py-1.5 pr-2 font-mono text-emerald-300">₹{Number(t.initialPoint ?? t.entryPx).toFixed(2)}</td>
+                                            <td className="py-1.5 pr-2 font-mono">₹{t.entryPx.toFixed(2)}<LtpNote show={t.filledAtLtp} /></td>
                                             <td className="py-1.5 pr-2 font-mono">₹{t.liveLtp.toFixed(2)}</td>
                                             <td className="py-1.5 pr-2 font-mono">{t.quantity}</td>
                                             <td className={`py-1.5 pr-2 font-mono font-bold ${t.livePnl >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
                                                 {t.livePnl >= 0 ? '+' : ''}₹{t.livePnl.toFixed(2)}
-                                            </td>
-                                            <td className="py-1.5 pr-2 text-[10px] text-slate-400">
-                                                {t.ctcArmed ? <span className="text-cyan-300 font-bold">C2C ARMED</span> : (strategySettings.risk?.ctc_enabled ? 'C2C wait' : 'C2C off')}
-                                                {Number(t.targetPts) > 0 ? ` · Tgt +${t.targetPts}` : ''}
-                                            </td>
-                                            <td className="py-1.5 text-right">
-                                                <button
-                                                    type="button"
-                                                    disabled={busy}
-                                                    onClick={() => void manualExitTrade(t.legKey)}
-                                                    className="rounded bg-rose-500/20 hover:bg-rose-500/35 px-2 py-0.5 text-[10px] font-bold text-rose-300"
-                                                >
-                                                    Exit
-                                                </button>
                                             </td>
                                         </tr>
                                     ))}
@@ -1185,7 +863,7 @@ export function HaHoldPanel({
                                             </td>
                                             <td className="py-1">
                                                 <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-200">
-                                                    {h.exitReason}
+                                                    {reasonText(h.exitReason)}
                                                 </span>
                                             </td>
                                         </tr>
@@ -1201,27 +879,11 @@ export function HaHoldPanel({
             <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-bold text-slate-200">Instrument &amp; Strike — {describeRule(rule)}</span>
-                    <div className="flex rounded-lg border border-slate-700 bg-slate-900 p-0.5 text-[11px]">
-                        <button
-                            type="button"
-                            onClick={() => updateStrike({ enabled: false })}
-                            className={`rounded-md px-2.5 py-1 font-semibold ${!rule.strikeSelection?.enabled ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
-                        >
-                            Direct Symbol
-                        </button>
-                        <button
-                            type="button"
-                            onClick={() => updateStrike({ enabled: true })}
-                            className={`rounded-md px-2.5 py-1 font-semibold ${rule.strikeSelection?.enabled ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
-                        >
-                            Option Strike (CE / PE / BOTH)
-                        </button>
-                    </div>
+                    {isOn && <span className="text-[11px] text-amber-300">Switch Algo 2 OFF to change these.</span>}
                 </div>
 
-                {rule.strikeSelection?.enabled ? (
-                    <>
-                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
+                <fieldset disabled={isOn || busy} className="min-w-0 space-y-3 disabled:opacity-60">
+                    <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
                         <label className="block text-[11px] text-slate-400">Underlying
                             <select
                                 value={rule.strikeSelection.underlying}
@@ -1252,48 +914,18 @@ export function HaHoldPanel({
                                 <option value="PE">PE (Put)</option>
                             </select>
                         </label>
-                        <label className="block text-[11px] text-slate-400">Strike Mode
+                        <label className="block text-[11px] text-slate-400">Strike
                             <select
-                                value={rule.strikeSelection.mode}
-                                onChange={(e) => updateStrike({ mode: e.target.value })}
+                                value={rule.strikeSelection.mode === 'EXACT_STRIKE' ? String(rule.strikeSelection.strikePrice) : ''}
+                                onChange={(e) => updateStrike(e.target.value
+                                    ? { mode: 'EXACT_STRIKE', strikePrice: Number(e.target.value) }
+                                    : { mode: 'ATM_OFFSET', moneyness: 'ATM' })}
                                 className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
                             >
-                                <option value="ATM_OFFSET">ATM / ITM / OTM</option>
-                                <option value="DELTA">By Delta</option>
-                                <option value="EXACT_STRIKE">Exact Strike</option>
+                                <option value="">ATM (nearest to the index)</option>
+                                {strikeChoices.map((strike) => <option key={strike} value={String(strike)}>{strike}</option>)}
                             </select>
                         </label>
-                        {rule.strikeSelection.mode === 'ATM_OFFSET' && (
-                            <label className="block text-[11px] text-slate-400">Step
-                                <select
-                                    value={rule.strikeSelection.moneyness}
-                                    onChange={(e) => updateStrike({ moneyness: e.target.value })}
-                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                                >
-                                    {MONEYNESS_OPTIONS.map((m) => <option key={m} value={m}>{m}</option>)}
-                                </select>
-                            </label>
-                        )}
-                        {rule.strikeSelection.mode === 'DELTA' && (
-                            <label className="block text-[11px] text-slate-400">Target Delta
-                                <input
-                                    type="number" min="0.05" max="0.95" step="0.05"
-                                    value={rule.strikeSelection.targetDelta}
-                                    onChange={(e) => updateStrike({ targetDelta: Math.min(0.95, Math.max(0.05, Number(e.target.value) || 0.5)) })}
-                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                                />
-                            </label>
-                        )}
-                        {rule.strikeSelection.mode === 'EXACT_STRIKE' && (
-                            <label className="block text-[11px] text-slate-400">Strike Price
-                                <input
-                                    type="number" min="1" step="any"
-                                    value={rule.strikeSelection.strikePrice || ''}
-                                    onChange={(e) => updateStrike({ strikePrice: Math.max(0, Number(e.target.value) || 0) })}
-                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                                />
-                            </label>
-                        )}
                     </div>
 
                     {/* Side-by-side Option Chain (CALL + PUT together by Strike Price) */}
@@ -1463,242 +1095,31 @@ export function HaHoldPanel({
                             )
                         )}
                     </div>
-                    </>
-                ) : (
-                    <div className="relative">
-                        <input
-                            value={rule.tradingsymbol}
-                            onChange={(e) => updateRule((c) => ({ ...c, tradingsymbol: e.target.value.toUpperCase(), symboltoken: '' }))}
-                            placeholder="Search symbol e.g. SBIN-EQ, RELIANCE-EQ..."
-                            className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                        />
-                        {suggestions.length > 0 && (
-                            <div className="absolute left-0 right-0 top-full z-20 mt-1 max-h-44 overflow-y-auto rounded border border-slate-700 bg-slate-900">
-                                {suggestions.map((item, idx) => (
-                                    <button
-                                        key={`${item.exchange}-${item.token}-${idx}`}
-                                        type="button"
-                                        onClick={() => {
-                                            updateRule((c) => ({ ...c, tradingsymbol: item.symbol, symboltoken: item.token || '', exchange: item.exchange || c.exchange }));
-                                            setSuggestions([]);
-                                        }}
-                                        className="flex w-full justify-between px-2.5 py-1.5 text-left text-[11px] text-slate-200 hover:bg-slate-800"
-                                    >
-                                        <strong>{item.symbol}</strong>
-                                        <span className="text-cyan-400">{item.exchange}</span>
-                                    </button>
-                                ))}
-                            </div>
-                        )}
-                    </div>
-                )}
-            </div>
-
-            {/* Unified Algo 2 Parameters (Every UI input persists & executes in backend) */}
-            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3 text-xs">
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                    <label className="block text-[11px] text-slate-400">Start Time (IST)
-                        <input
-                            type="time"
-                            value={rule.schedule.startTime}
-                            onChange={(e) => updateRule((c) => ({ ...c, schedule: { ...c.schedule, startTime: e.target.value } }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </label>
-                    <label className="block text-[11px] text-slate-400">Stop New Entries (IST)
-                        <input
-                            type="time"
-                            value={rule.schedule.noNewEntryAfter}
-                            onChange={(e) => updateRule((c) => ({ ...c, schedule: { ...c.schedule, noNewEntryAfter: e.target.value } }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </label>
-                    <label className="block text-[11px] text-slate-400">Square-Off Time (IST)
-                        <input
-                            type="time"
-                            value={rule.schedule.squareOffTime}
-                            onChange={(e) => updateRule((c) => ({ ...c, schedule: { ...c.schedule, squareOffTime: e.target.value } }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                        <label className="mt-1 flex items-center gap-1.5 text-[10px] text-slate-300">
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                        <label className="block text-[11px] text-slate-400">Lots
                             <input
-                                type="checkbox"
-                                checked={Boolean(rule.schedule?.squareOffAtEndTime)}
-                                onChange={(e) => updateRule((c) => ({ ...c, schedule: { ...c.schedule, squareOffAtEndTime: e.target.checked } }))}
-                                className="accent-cyan-500"
-                            />
-                            Square off open trades at end time
-                        </label>
-                    </label>
-                    <label className="block text-[11px] text-slate-400">Entry Mode (Original 1m)
-                        <select
-                            value={rule.entryTrigger?.mode || 'CANDLE_GREEN_TICK'}
-                            onChange={(e) => updateRule((c) => ({ ...c, entryTrigger: { ...c.entryTrigger, mode: e.target.value } }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        >
-                            <option value="CANDLE_GREEN_TICK">Original Green Tick</option>
-                            <option value="CANDLE_GREEN_CLOSE">Original Green Close</option>
-                        </select>
-                    </label>
-                </div>
-
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                    <label className="block text-[11px] text-slate-400">Lots
-                        <input
-                            type="number"
-                            min="1"
-                            value={rule.lots}
-                            onChange={(e) => updateRule((c) => ({ ...c, lots: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </label>
-                    <div className="block text-[11px] text-slate-400">
-                        <label className="block text-[11px] text-slate-400">
-                            Initial Stop <span className="text-rose-400">*</span>
-                            <select
-                                value={rule.haHold?.initialStopEnabled == null ? '' : rule.haHold.initialStopEnabled ? 'STOP' : 'NONE'}
-                                onChange={(e) => updateHaHold({ initialStopEnabled: { '': null, STOP: true, NONE: false }[e.target.value] })}
+                                type="number"
+                                min="1"
+                                value={rule.lots}
+                                onChange={(e) => updateRule((c) => ({ ...c, lots: Math.max(1, parseInt(e.target.value, 10) || 1) }))}
                                 className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                            >
-                                <option value="">Choose…</option>
-                                <option value="STOP">Stop below the cost</option>
-                                <option value="NONE">No stop</option>
-                            </select>
-                        </label>
-                        {rule.haHold?.initialStopEnabled ? (
-                            <>
-                                <input
-                                    type="number"
-                                    min="0"
-                                    step="0.5"
-                                    required
-                                    placeholder="Buffer pts (e.g. 2)"
-                                    value={rule.haHold?.stopBufferPts ?? ''}
-                                    onChange={(e) => updateHaHold({ stopBufferPts: e.target.value === '' ? '' : Math.max(0, Number(e.target.value)) })}
-                                    className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                                />
-                                {rule.haHold?.stopBufferPts !== '' && rule.haHold?.stopBufferPts !== null && Number(rule.haHold?.stopBufferPts) === 0 && (
-                                    <span className="mt-0.5 block text-[10px] text-amber-300">Warning: buffer 0 puts stop right at fill price.</span>
-                                )}
-                            </>
-                        ) : rule.haHold?.initialStopEnabled === false && (
-                            <span className="mt-1 block text-[10px] text-amber-300">
-                                A price that only falls has no limit: the trade stays open until the square-off.
-                            </span>
-                        )}
-                    </div>
-                    <label className="block text-[11px] text-slate-400">Profit Target (pts, 0=off)
-                        <input
-                            type="number"
-                            min="0"
-                            step="0.5"
-                            value={rule.haHold?.targetPts ?? 0}
-                            onChange={(e) => updateHaHold({ targetPts: Math.max(0, Number(e.target.value) || 0) })}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </label>
-                    <label className="block text-[11px] text-slate-400">
-                        Max Trades / Day <span className="text-rose-400">*</span>
-                        <input
-                            type="number"
-                            min="1"
-                            required
-                            placeholder="Required (>=1)"
-                            value={rule.maxEntriesPerDay ?? ''}
-                            onChange={(e) => updateRule((c) => ({ ...c, maxEntriesPerDay: e.target.value === '' ? '' : Math.max(1, parseInt(e.target.value, 10) || 1) }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                        />
-                    </label>
-                </div>
-
-                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4 items-end">
-                    <div className="space-y-1 rounded border border-slate-800 bg-slate-900/50 p-2">
-                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
-                            <input
-                                type="checkbox"
-                                checked={Boolean(strategySettings.risk?.ctc_enabled)}
-                                onChange={(e) => updateStrategyRisk({ ctc_enabled: e.target.checked })}
-                                className="accent-cyan-500"
                             />
-                            C2C (Cost-to-Cost)
                         </label>
-                        <div className="grid grid-cols-2 gap-1.5">
-                            <label className="block text-[10px] text-slate-400" title="Once the price was above the cost, coming back to the cost closes the trade. After this many points of profit, the trade closes at cost + Lock instead.">Trigger for Lock (0=off)
-                                <input
-                                    type="number" min="0" step="0.5"
-                                    value={strategySettings.risk?.ctc_trigger_points ?? 0}
-                                    onChange={(e) => updateStrategyRisk({ ctc_trigger_points: Math.max(0, Number(e.target.value) || 0) })}
-                                    className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                                />
-                            </label>
-                            <label className="block text-[10px] text-slate-400">Lock (0=cost)
-                                <input
-                                    type="number" min="0" step="0.5"
-                                    value={strategySettings.risk?.ctc_lock_points ?? 0}
-                                    onChange={(e) => updateStrategyRisk({ ctc_lock_points: Math.max(0, Number(e.target.value) || 0) })}
-                                    className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-slate-100"
-                                />
-                            </label>
-                        </div>
-                    </div>
-
                     <div className="block text-[11px] text-slate-400">
-                        <div className="flex items-center gap-1.5">
-                            Universal Profit
-                            <span className="inline-flex overflow-hidden rounded border border-slate-700 bg-slate-900">
-                                {[['AMOUNT', '₹'], ['PERCENT', '%']].map(([mode, label]) => (
-                                    <button
-                                        key={mode}
-                                        type="button"
-                                        onClick={() => updateStrategyRisk({ universal_profit_mode: mode })}
-                                        className={`px-1.5 py-0.5 text-[10px] font-bold ${universalMode === mode ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
-                                    >
-                                        {label}
-                                    </button>
-                                ))}
-                            </span>
-                        </div>
+                        Universal Profit (% of the money in the trades)
                         <input
                             type="number"
                             min="0"
-                            step={universalMode === 'PERCENT' ? '0.1' : '100'}
-                            value={strategySettings.risk?.universal_profit_value ?? 0}
-                            onChange={(e) => updateStrategyRisk({ universal_profit_value: Math.max(0, Number(e.target.value) || 0) })}
-                            title={`All Algo 2 trades today (closed + open). ${universalMode === 'PERCENT' ? '% of trading capital' : 'Rupees'}. 0 = off.`}
+                            step="any"
+                            value={strategySettings.risk?.universal_profit_mode === 'PERCENT' ? strategySettings.risk.universal_profit_value ?? 0 : ''}
+                            onChange={(e) => updateStrategyRisk({ universal_profit_mode: 'PERCENT', universal_profit_value: Math.max(0, Number(e.target.value) || 0) })}
+                            title="All Algo 2 trades of today (closed and open), after charges, in % of the money put into the trades (the biggest buy of each side). 0 = no goal."
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                         />
                         <div className="mt-0.5 text-[10px] text-slate-500">{universalNote}</div>
                     </div>
-
-                    <label className="flex items-center gap-2 text-[11px] text-slate-300 pb-2">
-                        <input
-                            type="checkbox"
-                            checked={Boolean(rule.allowSameCandleReentry)}
-                            onChange={(e) => updateRule((c) => ({ ...c, allowSameCandleReentry: e.target.checked }))}
-                            className="accent-cyan-500"
-                        />
-                        Allow same-candle re-entry
-                    </label>
-
-                    <div className="flex justify-end gap-2">
-                        <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void saveRule(true)}
-                            className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
-                        >
-                            {busy ? 'Saving...' : 'Save & Enable'}
-                        </button>
-                        <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void saveRule(null)}
-                            className="rounded-lg bg-cyan-500 hover:bg-cyan-400 px-3 py-2 text-xs font-bold text-slate-950 disabled:opacity-50"
-                        >
-                            Save Rule
-                        </button>
                     </div>
-                </div>
+                </fieldset>
             </div>
         </section>
     );

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { apiDelete, apiGet, apiPost } from '../lib/api';
+import { apiDelete, apiDownload, apiGet, apiPost, apiUpload } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { sanitizeCandles } from '../lib/indicators';
 import { simulateRuleOnBars } from '../lib/replaySimulator';
@@ -198,7 +198,7 @@ function legAtTime(leg, time, { algo1Trades, algo2Trades }) {
 const SIDE_TITLE = { CE: 'CALL (CE)', PE: 'PUT (PE)' };
 
 /** One contract: its original chart (with the Algo 1 trades) and its Algo 2 chart. */
-function LegCharts({ leg, alone, algo2Rule, originalChartType, originalMarkers, showAlgo2, showAlgo2Markers }) {
+function LegCharts({ leg, alone, originalChartType, originalMarkers, showAlgo2, showAlgo2Markers }) {
     // Algo 2 chart: green from each real buy while the price stays above the cost, red below it,
     // normal Heikin-Ashi colours everywhere else.
     const haHoldEval = useMemo(
@@ -208,17 +208,9 @@ function LegCharts({ leg, alone, algo2Rule, originalChartType, originalMarkers, 
     const priceLines = useMemo(() => {
         const lastTrade = showAlgo2 ? leg.algo2Trades[leg.algo2Trades.length - 1] : null;
         if (!lastTrade || !(Number(lastTrade.entryPrice) > 0)) return [];
-        const entryPx = Number(lastTrade.entryPrice);
-        const hh = algo2Rule?.haHold || {};
-        const lines = [{ price: entryPx, color: '#10b981', lineWidth: 2, lineStyle: 'dashed', title: `Entry ₹${entryPx.toFixed(2)}` }];
-        if (lastTrade.open && hh.initialStopEnabled !== false && hh.stopBufferPts != null && Number(hh.stopBufferPts) >= 0) {
-            lines.push({ price: entryPx - Number(hh.stopBufferPts), color: '#f43f5e', lineWidth: 1, lineStyle: 'dashed', title: `Stop −${hh.stopBufferPts}` });
-        }
-        if (lastTrade.open && Number(hh.targetPts) > 0) {
-            lines.push({ price: entryPx + Number(hh.targetPts), color: '#22d3ee', lineWidth: 1, lineStyle: 'dashed', title: `Target +${hh.targetPts}` });
-        }
-        return lines;
-    }, [leg, showAlgo2, algo2Rule]);
+        const entryPx = Number(lastTrade.initialPoint ?? lastTrade.entryPrice);
+        return [{ price: entryPx, color: '#10b981', lineWidth: 2, lineStyle: 'dashed', title: `Initial ₹${entryPx.toFixed(2)}` }];
+    }, [leg, showAlgo2]);
     const [stateText, stateClass] = {
         GREEN: [`GREEN (Buy ₹${Number(haHoldEval.entryLevel).toFixed(2)})`, 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'],
         RED: [`RED (Buy ₹${Number(haHoldEval.entryLevel).toFixed(2)})`, 'border-rose-500/40 bg-rose-500/20 text-rose-300'],
@@ -331,7 +323,7 @@ function CustomResult({ leg, sim }) {
     );
 }
 
-export function ReplayDashboard({ recorderState = null }) {
+export function ReplayDashboard({ recorderState = null, chosenChart = null }) {
     const [recStatus, setRecStatus] = useState({ displayStatus: 'Stopped', files: [], availableDates: [], availableContracts: [] });
     const [dateFilter, setDateFilter] = useState('');
     const [contractFilter, setContractFilter] = useState('');
@@ -374,7 +366,7 @@ export function ReplayDashboard({ recorderState = null }) {
     const refreshStatus = async () => {
         try {
             const [recRes, a1Res, a2Res] = await Promise.all([
-                apiGet('/api/recorder/status').catch(() => null),
+                apiGet(`/api/recorder/status${chosenChart ? `?chosen=${encodeURIComponent(JSON.stringify(chosenChart))}` : ''}`).catch(() => null),
                 apiGet('/api/algo/status').catch(() => null),
                 apiGet('/api/ha-hold/status').catch(() => null)
             ]);
@@ -478,13 +470,43 @@ export function ReplayDashboard({ recorderState = null }) {
         }
     };
 
+    const shareRecording = async (name) => {
+        setBusy(true);
+        setErr('');
+        setMsg('');
+        try {
+            await apiDownload(`/api/recorder/share/${encodeURIComponent(name)}`, `${name}.gz`);
+            setMsg(`${name}.gz is in your downloads. Send this file; the other person adds it with "Add a recording" in the Replay Lab.`);
+        } catch (e) {
+            setErr(e instanceof Error ? e.message : 'The recording could not be downloaded');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const addRecording = async (file) => {
+        if (!file) return;
+        setBusy(true);
+        setErr('');
+        setMsg('');
+        try {
+            await apiUpload('/api/recorder/import', file);
+            setMsg('Recording added. Press "Load & Replay" here, or choose Recording at the top to run Algo 1 and Algo 2 on it.');
+            await refreshStatus();
+        } catch (e) {
+            setErr(e instanceof Error ? e.message : 'The recording could not be added');
+        } finally {
+            setBusy(false);
+        }
+    };
+
     const toggleRecording = async () => {
         const stopping = recStatus.recording;
         setBusy(true);
         setErr('');
         setMsg('');
         try {
-            const res = await apiPost(stopping ? '/api/recorder/stop' : '/api/recorder/start', {});
+            const res = await (stopping ? apiPost('/api/recorder/stop', {}) : apiPost('/api/recorder/start', { chosen: chosenChart }));
             setRecStatus((prev) => ({ ...prev, ...res }));
             if (!stopping) setMsg('Recording started. It runs until you press Stop, at the latest until 15:40 IST.');
             else if (res.lastStop?.ticks > 0) setMsg(`Recording saved: ${res.lastStop.ticks.toLocaleString('en-IN')} prices. Press "Load & Replay" to play it.`);
@@ -578,7 +600,7 @@ export function ReplayDashboard({ recorderState = null }) {
                 <div>
                     <h2 className="text-sm font-bold text-slate-100">Chart Recorder &amp; Replay Lab</h2>
                     <p className="text-[11px] text-slate-400">
-                        Press Start to record the live CE and PE of Algo 2 together, and Stop to end (at the latest 15:40 IST). Play the recording any time and test your real Algo 1 and Algo 2 rules on it in paper mode.
+                        Press Start to record the live prices of the chart chosen on the Algo 2 screen (no need to save the rule), and Stop to end (at the latest 15:40 IST). Play the recording any time and test your real Algo 1 and Algo 2 rules on it in paper mode.
                     </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -618,7 +640,7 @@ export function ReplayDashboard({ recorderState = null }) {
             ) : recStatus.toRecord && (
                 <p className="text-[11px] text-slate-400">
                     {recStatus.toRecord.problem
-                        || `Start will record: ${(recStatus.toRecord.contracts.length > 0 ? [...recStatus.toRecord.contracts.map((c) => c.symbol), ...(recStatus.toRecord.indexes || [])].join(' + ') : '') || 'the CE and PE of Algo 2, as soon as the index price is known'}`}
+                        || `Start will record: ${(recStatus.toRecord.contracts.length > 0 ? [...recStatus.toRecord.contracts.map((c) => c.symbol), ...(recStatus.toRecord.indexes || [])].join(' + ') : '') || 'the strike chosen on the Algo 2 screen, as soon as the index price is known'}`}
                 </p>
             )}
 
@@ -668,6 +690,20 @@ export function ReplayDashboard({ recorderState = null }) {
                                 <option value="">All contracts</option>
                                 {(recStatus.availableContracts || []).map((c) => <option key={c} value={c}>{c}</option>)}
                             </select>
+                            <label className={`cursor-pointer rounded bg-cyan-500/20 px-2 py-0.5 text-[11px] font-bold text-cyan-300 hover:bg-cyan-500/30 ${busy ? 'pointer-events-none opacity-50' : ''}`}>
+                                + Add a recording
+                                <input
+                                    type="file"
+                                    accept=".gz,.jsonl"
+                                    disabled={busy}
+                                    className="sr-only"
+                                    onChange={(e) => {
+                                        const [file] = e.target.files;
+                                        e.target.value = ''; // the same file can be chosen again
+                                        void addRecording(file);
+                                    }}
+                                />
+                            </label>
                             <button
                                 type="button"
                                 onClick={() => void refreshStatus()}
@@ -701,6 +737,15 @@ export function ReplayDashboard({ recorderState = null }) {
                                                 className={`rounded px-2.5 py-1 text-[10px] font-bold ${active ? 'bg-emerald-500 text-slate-950' : 'bg-cyan-500/20 text-cyan-300 hover:bg-cyan-500/30'}`}
                                             >
                                                 {active ? 'Loaded' : 'Load & Replay'}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={busy || f.name === recStatus.file}
+                                                onClick={() => void shareRecording(f.name)}
+                                                title="Download this recording to send it to somebody"
+                                                className="rounded bg-slate-800 px-2 py-1 text-[10px] font-bold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                                            >
+                                                Download
                                             </button>
                                             <button
                                                 type="button"
@@ -905,11 +950,6 @@ export function ReplayDashboard({ recorderState = null }) {
                             {applyAlgo2 && result?.haHold ? <LegStats trades={algo2Trades} /> : (
                                 <p className="text-[11px] text-slate-500">{applyAlgo2 ? 'Not tested yet.' : 'Off.'}</p>
                             )}
-                            {applyAlgo2 && result?.rules?.haHold?.haHold && (
-                                <p className="text-[10px] text-slate-500">
-                                    Initial Stop: {result.rules.haHold.haHold.initialStopEnabled !== false && result.rules.haHold.haHold.stopBufferPts != null ? `${result.rules.haHold.haHold.stopBufferPts} pts` : 'off'} · Target: {result.rules.haHold.haHold.targetPts || 'off'}
-                                </p>
-                            )}
                         </div>
                     </div>
 
@@ -951,7 +991,6 @@ export function ReplayDashboard({ recorderState = null }) {
                                 key={leg.symbol}
                                 leg={leg}
                                 alone={legs.length === 1}
-                                algo2Rule={result?.rules?.haHold}
                                 originalChartType={originalChartType}
                                 originalMarkers={originalMarkers(leg, idx)}
                                 showAlgo2={applyAlgo2}

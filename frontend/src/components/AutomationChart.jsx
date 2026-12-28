@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { CandleChart } from './CandleChart';
 import { useLiveCandles } from '../hooks/useLiveCandles';
 import { bucketTime } from '../lib/indicators';
+import { useKeep, useRestored } from '../lib/keptState';
 import { sameSymbol } from '../lib/symbols';
 import { riskPriceLines } from '../lib/tradeMarks';
 import { LtpNote } from './LtpNote';
@@ -12,6 +13,7 @@ const EXIT_REASON_TEXT = {
     CTC_COST_EXIT: 'CTC',
     PROFIT_LOCK_EXIT: 'Profit lock',
     UNIVERSAL_EXIT: 'Universal exit',
+    STOP_ALL_EXIT: 'STOP ALL',
     UNIVERSAL_MAX_LOSS: 'Max loss',
     UNIVERSAL_MAX_PROFIT: 'Max profit',
     MAX_LOSS: 'Max loss',
@@ -415,15 +417,27 @@ export function AutomationChart({
         [instruments]
     );
 
+    // The view of before a refresh, until its contracts are there again.
+    const before = useRestored('automationChart');
+    const wantedKeyRef = useRef(before?.key || null);
     const [selectedKey, setSelectedKey] = useState(() => (
         hasBothOptionLegs ? 'BOTH_SPLIT' : (instruments[0]?.key || '')
     ));
-    const [candleInterval, setCandleInterval] = useState(defaultInterval);
+    const [candleInterval, setCandleInterval] = useState(before?.interval || defaultInterval);
     const prevDualRef = useRef(hasBothOptionLegs);
+    const prevDefaultRef = useRef(defaultInterval);
+    useKeep('automationChart', { key: wantedKeyRef.current || selectedKey, interval: candleInterval });
+    const chooseKey = (key) => {
+        wantedKeyRef.current = null;
+        setSelectedKey(key);
+    };
 
     const keysSignature = instruments.map((item) => `${item.key}:${item.symbol}`).join('|');
     useEffect(() => {
-        if (hasBothOptionLegs && !prevDualRef.current) {
+        const wanted = wantedKeyRef.current;
+        if (wanted && (wanted === 'BOTH_SPLIT' ? hasBothOptionLegs : instruments.some((item) => item.key === wanted))) {
+            chooseKey(wanted);
+        } else if (hasBothOptionLegs && !prevDualRef.current) {
             setSelectedKey('BOTH_SPLIT');
         } else if (!hasBothOptionLegs && selectedKey === 'BOTH_SPLIT') {
             setSelectedKey(instruments[0]?.key || '');
@@ -434,6 +448,8 @@ export function AutomationChart({
     }, [keysSignature, hasBothOptionLegs]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
+        if (prevDefaultRef.current === defaultInterval) return;
+        prevDefaultRef.current = defaultInterval;
         setCandleInterval(defaultInterval);
     }, [defaultInterval]);
 
@@ -461,7 +477,7 @@ export function AutomationChart({
                     {hasBothOptionLegs && (
                         <button
                             type="button"
-                            onClick={() => setSelectedKey('BOTH_SPLIT')}
+                            onClick={() => chooseKey('BOTH_SPLIT')}
                             className={`rounded px-2.5 py-1 text-[11px] font-bold ${
                                 selectedKey === 'BOTH_SPLIT'
                                     ? 'bg-cyan-500 text-slate-950'
@@ -477,7 +493,7 @@ export function AutomationChart({
                         <button
                             key={item.key}
                             type="button"
-                            onClick={() => setSelectedKey(item.key)}
+                            onClick={() => chooseKey(item.key)}
                             className={`rounded px-2.5 py-1 text-[11px] font-semibold ${
                                 item.key === selectedKey
                                     ? 'bg-cyan-500 text-slate-950'

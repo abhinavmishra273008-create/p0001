@@ -30,7 +30,7 @@ export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
         if (!Number.isFinite(at)) continue;
         const isExitRow = Boolean(row.exitReason) || (open.has(key) && open.get(key).side !== row.side);
         if (!isExitRow && (row.side === 'BUY' || row.side === 'SELL')) {
-            const price = Number(row.fillPrice ?? row.price);
+            const price = Number(row.initialPoint ?? row.fillPrice ?? row.price);
             if (!(price > 0)) continue;
             const buyTime = Number.isFinite(Number(row.candleTime)) && Number(row.candleTime) > 0
                 ? Number(row.candleTime)
@@ -97,13 +97,56 @@ export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
         }));
 }
 
+// Labels closer than this many minutes would lie on each other: only the first one is written out.
+const LABEL_GAP_MIN = 10;
+
+/**
+ * The marks of Algo 2 on one symbol: ✓ with an arrow for its buys (below) and sales (above) at their real fill prices,
+ * ✗ for a green that bought nothing, and a square where the Initial was set. One minute has one mark of a kind: several
+ * trades in it are one arrow with their number (×3) and the last price.
+ */
+export function haHoldMarkers(tradeLog, symbol, misses = [], initial = null) {
+    const want = String(symbol || '').toUpperCase();
+    const marks = new Map(); // `${kind}:${minute}` -> { kind, time, price, count }
+    const add = (kind, at, price) => {
+        if (!(Number(at) > 0)) return;
+        const time = minuteBucket(at);
+        const count = (marks.get(`${kind}:${time}`)?.count || 0) + 1;
+        marks.set(`${kind}:${time}`, { kind, time, price: Number(price), count });
+    };
+    const own = (rows) => (Array.isArray(rows) ? rows : []).filter((row) => want && String(row?.symbol || '').toUpperCase() === want);
+    for (const row of own(tradeLog)) add(row.exitReason ? 'SELL' : 'BUY', row.fillAt ?? row.time, row.fillPrice);
+    for (const miss of own(misses)) add('MISS', miss.at, miss.price);
+    if (initial) add('INITIAL', initial.at, initial.price);
+
+    const look = {
+        BUY: { position: 'belowBar', color: '#10b981', shape: 'arrowUp', sign: '✓' },
+        SELL: { position: 'aboveBar', color: '#f43f5e', shape: 'arrowDown', sign: '✓' },
+        MISS: { position: 'belowBar', color: '#f59e0b', shape: 'circle', sign: '✗' },
+        INITIAL: { position: 'aboveBar', color: '#22d3ee', shape: 'square', sign: 'INITIAL' }
+    };
+    const labelled = {}; // position -> minute of the last written label
+    return Array.from(marks.values())
+        .sort((a, b) => a.time - b.time || Number(b.kind === 'INITIAL') - Number(a.kind === 'INITIAL'))
+        .map(({ kind, time, price, count }) => {
+            const { sign, ...shape } = look[kind];
+            const room = !(time - labelled[shape.position] < LABEL_GAP_MIN * 60);
+            if (room) labelled[shape.position] = time;
+            // The price of the Initial stands at its line.
+            const text = kind === 'INITIAL' ? sign : `${sign}${count > 1 ? `×${count}` : ''}${price > 0 ? ` ${price.toFixed(2)}` : ''}`;
+            return { ...shape, time, text: room ? text : '', size: 1 };
+        });
+}
+
 /**
  * Display-only bar colours of the Algo 2 chart (they never change prices, P&L or orders). While a trade is
  * open, a bar whose original close is on the winning side of the cost is GREEN and one on the losing side is
  * RED, whatever its own direction. Exactly at the cost, and without a trade, a bar keeps its own colour. The
  * forming bar follows `liveLtp` on every tick. For a short trade the winning side is below the cost.
+ * `initial` { price, at (ms) }: from the bar it was set in, every bar is green above it and red at it or below it,
+ * with or without a trade.
  */
-export function evaluateHaHoldFromOriginal(originalBars, { trades = [], liveLtp = null } = {}) {
+export function evaluateHaHoldFromOriginal(originalBars, { trades = [], liveLtp = null, initial = null } = {}) {
     const colorByTime = {};
     if (!Array.isArray(originalBars) || originalBars.length === 0) {
         return { colorByTime, state: 'IDLE', entryLevel: null, side: 'BUY', basis: null };
@@ -140,6 +183,13 @@ export function evaluateHaHoldFromOriginal(originalBars, { trades = [], liveLtp 
         const time = Number(bar.time);
         const trade = tradeAt(time);
 
+        if (initial?.price > 0 && time >= minuteBucket(initial.at)) {
+            const price = i === lastIdx && validLiveLtp != null ? validLiveLtp : Number(bar.close);
+            const green = price > initial.price;
+            colorByTime[time] = green ? 'green' : 'red';
+            result = { state: green ? 'GREEN' : 'RED', entryLevel: initial.price, side: 'BUY', basis: 'INITIAL' };
+            continue;
+        }
         if (!trade) {
             result = { state: 'IDLE', entryLevel: null, side: 'BUY', basis: null };
             continue;

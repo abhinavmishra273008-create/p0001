@@ -23,6 +23,21 @@ const marketPrice = (side, quote) => {
 };
 
 /**
+ * The bid and ask that belong to the last price. Angel sends a new price first and its bid and ask up to some seconds
+ * later: a tick with a new price and exactly the bid and ask of the tick before still has the old ones. When the new price
+ * lies outside of them, they are moved to it with the same spread. New ones are taken as they are.
+ */
+function bookFor(ltp, bid, ask, prev) {
+    const { book } = prev;
+    if (!(bid > 0 && ask >= bid) || !book || book.bid !== bid || book.ask !== ask) return { bid, ask };
+    if (ltp === prev.ltp) return { bid: prev.bid, ask: prev.ask };
+    const spread = round2(ask - bid);
+    if (ltp > ask) return { bid: Math.max(0, round2(ltp - spread)), ask: ltp };
+    if (ltp < bid) return { bid: ltp, ask: round2(ltp + spread) };
+    return { bid, ask };
+}
+
+/**
  * PaperBroker implementing the unified broker adapter interface.
  * Simulates realistic execution: BUY at ask, SELL at bid (falling back to LTP when
  * depth is absent), marketable LIMIT immediate fills, resting LIMIT book fills,
@@ -45,7 +60,7 @@ export class PaperBroker extends EventEmitter {
     // P&L that open positions already had when the day began; it belongs to the day before.
     carriedPnl = 0;
     chargeRates = { ...DEFAULT_NSE_OPTIONS_CHARGES };
-    // symbol -> { ltp, bid, ask, updatedAt }
+    // symbol -> { ltp, bid, ask, updatedAt, book: the bid and ask as the feed sent them }
     quotes = new Map();
     // orderid -> order that can still fill
     waitingOrders = new Map();
@@ -179,9 +194,8 @@ export class PaperBroker extends EventEmitter {
         const ltp = Number(quoteOrTick.ltp);
         const nextLtp = Number.isFinite(ltp) && ltp > 0 ? ltp : prev.ltp;
         // Every tick carries its own bid and ask. Without them the last price counts, never the bid or ask of an older tick.
-        const nextBid = Math.max(0, extracted.bid);
-        const nextAsk = Math.max(0, extracted.ask);
-        const next = { ltp: nextLtp, bid: nextBid, ask: nextAsk, updatedAt: Date.now() };
+        const book = { bid: Math.max(0, extracted.bid), ask: Math.max(0, extracted.ask) };
+        const next = { ltp: nextLtp, ...bookFor(nextLtp, book.bid, book.ask, prev), updatedAt: Date.now(), book };
         this.quotes.set(target, next);
 
         if (nextLtp > 0) {

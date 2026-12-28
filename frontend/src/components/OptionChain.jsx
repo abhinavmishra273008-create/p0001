@@ -1,5 +1,6 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { apiGet } from '../lib/api';
+import { useKeep, useKeptState, useRestored } from '../lib/keptState';
 import { CandleChart } from './CandleChart';
 import { useLiveCandles } from '../hooks/useLiveCandles';
 import { TONE_TEXT, dayChange, formatPct, formatSigned, liveTickOf, toneOf } from '../lib/priceTone';
@@ -111,6 +112,8 @@ export function OptionChain({
     unsubscribeChart,
     addCandleListener
 }) {
+    // The expiry and the contract of before a refresh, until their lists are loaded again.
+    const wantedRef = useRef(useRestored('optionChain') || null);
     const [underlying, setUnderlying] = useState('');
     const [underlyingOptions, setUnderlyingOptions] = useState([]);
     const [customInput, setCustomInput] = useState('');
@@ -122,11 +125,12 @@ export function OptionChain({
 
     // Selected option contract for the Put / Call Chart view
     const [selectedContract, setSelectedContract] = useState(null);
-    const [candleInterval, setCandleInterval] = useState('ONE_MINUTE');
+    const [candleInterval, setCandleInterval] = useKeptState('optionInterval', 'ONE_MINUTE');
     const [refreshKey, setRefreshKey] = useState(0);
 
     // Active Tab in Option Chain hub
-    const [viewMode, setViewMode] = useState('table'); // 'table' | 'chart' | 'oi_bars'
+    const [viewMode, setViewMode] = useKeptState('optionView', 'table'); // 'table' | 'chart' | 'oi_bars'
+    useKeep('optionChain', wantedRef.current || { underlying, expiry: selectedExpiry, contract: selectedContract?.symbol });
 
     // Reset selected contract when underlying changes
     useEffect(() => {
@@ -181,7 +185,13 @@ export function OptionChain({
                 if (active && res.ok && Array.isArray(res.data)) {
                     setExpiries(res.data);
                     if (res.data.length > 0) {
-                        setSelectedExpiry(res.data[0]);
+                        const wanted = wantedRef.current;
+                        if (wanted?.underlying === underlying && res.data.includes(wanted.expiry)) {
+                            setSelectedExpiry(wanted.expiry);
+                        } else {
+                            wantedRef.current = null;
+                            setSelectedExpiry(res.data[0]);
+                        }
                     } else {
                         setSelectedExpiry('');
                         setChainData(null);
@@ -209,7 +219,10 @@ export function OptionChain({
                 const res = await apiGet(`/api/options/chain?underlying=${encodeURIComponent(underlying)}&expiry=${encodeURIComponent(selectedExpiry)}`);
                 if (active && res.ok) {
                     setChainData(res);
-                    setSelectedContract((prev) => {
+                    const wanted = wantedRef.current?.contract;
+                    wantedRef.current = null;
+                    setSelectedContract((current) => {
+                        const prev = current || (wanted ? { symbol: wanted } : null);
                         if (prev && res.strikes?.length > 0) {
                             for (const row of res.strikes) {
                                 if (row.call?.symbol === prev.symbol) return row.call;

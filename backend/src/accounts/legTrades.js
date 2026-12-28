@@ -14,7 +14,7 @@ const MAX_ROWS = 500;
 // How long a leg waits after an entry that was not sent, and after one that was refused. Without a pause it
 // would try again at every price.
 const NOT_SENT_PAUSE_MS = 1_000;
-const REFUSED_PAUSE_MS = 30_000;
+const REFUSED_PAUSES_MS = [30_000];
 const NOTHING_FILLED = { status: 'NOT_FILLED', filledQty: 0, avgPrice: 0, reason: 'FAILED', text: '' };
 
 const upper = (symbol) => String(symbol || '').trim().toUpperCase();
@@ -23,14 +23,14 @@ const round2 = (value) => Math.round(value * 100) / 100;
 export const minuteOf = (ms) => Math.floor(ms / 60_000) * 60;
 const numberMap = (saved) => new Map(Object.entries(saved || {}).map(([key, value]) => [key, Number(value) || 0]));
 
-/** Why an entry bought nothing, and how long its leg waits before it tries again. */
+/** Why an entry bought nothing, and how long its leg waits before it tries again (`refused`: by the broker or the exchange). */
 function whyNotBought(executed, outcome) {
     if (!outcome) {
         return executed.orderSentAt
-            ? { text: `The broker refused the order: ${executed.error}`, pauseMs: REFUSED_PAUSE_MS }
+            ? { text: `The broker refused the order: ${executed.error}`, refused: true }
             : { text: executed.error, pauseMs: NOT_SENT_PAUSE_MS };
     }
-    if (outcome.reason === 'ORDER_REJECTED') return { text: `The exchange refused the order: ${outcome.text || 'no reason given'}`, pauseMs: REFUSED_PAUSE_MS };
+    if (outcome.reason === 'ORDER_REJECTED') return { text: `The exchange refused the order: ${outcome.text || 'no reason given'}`, refused: true };
     if (outcome.status === 'NOT_PLACED') return { text: 'The answer of the broker got lost, and the order was not placed', pauseMs: NOT_SENT_PAUSE_MS };
     if (outcome.reason === 'NOT_FILLED_IN_TIME') return { text: 'The order was not filled in time and was cancelled', pauseMs: 0 };
     return { text: `The order was cancelled (${outcome.reason})`, pauseMs: 0 };
@@ -40,6 +40,7 @@ export class LegTrades {
     /**
      * @param {string} opts.tradePrefix trade ids start with it
      * @param {boolean} opts.manageOwnStops the algo watches the stops of its trades itself
+     * @param {number[]} [opts.refusedPausesMs] the wait after the first refused entry in a row, the second, ...
      * @param {(legKey: string) => number|null} opts.candleTimeOf the candle a leg is judged on now
      * @param {() => object} [opts.extraState] more fields to save with the trades
      * @param {(row: object) => void} opts.onRow called with each new line of the trade list
@@ -50,6 +51,7 @@ export class LegTrades {
         tradePrefix,
         filePath,
         manageOwnStops = false,
+        refusedPausesMs = REFUSED_PAUSES_MS,
         accountManager,
         primaryRouter,
         riskService,
@@ -60,7 +62,7 @@ export class LegTrades {
         onAlert
     }) {
         Object.assign(this, {
-            strategyId, tradePrefix, manageOwnStops, accountManager, primaryRouter, riskService, timelineTracker, candleTimeOf, extraState, onRow, onAlert
+            strategyId, tradePrefix, manageOwnStops, refusedPausesMs, accountManager, primaryRouter, riskService, timelineTracker, candleTimeOf, extraState, onRow, onAlert
         });
         this.open = new Map(); // leg key -> open trade
         this.entriesToday = new Map();
@@ -68,6 +70,7 @@ export class LegTrades {
         this.lastExitedCandleTime = new Map();
         this.notes = new Map(); // leg key -> { text, at }: why its last entry bought nothing
         this.pausedUntil = new Map(); // leg key -> time of the next try
+        this.refusals = new Map(); // leg key -> refused entries in a row
         this.log = [];
         this.realizedPnlToday = 0; // before charges
         this.dayKey = null;
@@ -183,7 +186,15 @@ export class LegTrades {
     clearNotes(legKeys) {
         for (const legKey of legKeys) {
             this.notes.delete(legKey);
+        }
+        this.retryNow(legKeys);
+    }
+
+    /** These legs do not wait any more after a refused entry. The note stays until the next try. */
+    retryNow(legKeys) {
+        for (const legKey of legKeys) {
             this.pausedUntil.delete(legKey);
+            this.refusals.delete(legKey);
         }
     }
 
@@ -296,6 +307,7 @@ export class LegTrades {
             this.open.set(legKey, entry);
             this.entriesToday.set(legKey, (this.entriesToday.get(legKey) || 0) + 1);
             this.notes.delete(legKey);
+            this.refusals.delete(legKey);
             this.addRow({ ...entry, reason, candleTime: candleTime ?? minuteOf(fillAt) });
             return entry;
         };
@@ -305,8 +317,10 @@ export class LegTrades {
                 onEnd(book(outcome));
                 return;
             }
-            const { text, pauseMs } = whyNotBought(executed, outcome);
-            this.notBought(legKey, text, pauseMs);
+            const { text, refused, pauseMs } = whyNotBought(executed, outcome);
+            const count = this.refusals.get(legKey) || 0;
+            if (refused) this.refusals.set(legKey, count + 1);
+            this.notBought(legKey, text, refused ? this.refusedPausesMs[Math.min(count, this.refusedPausesMs.length - 1)] : pauseMs);
             onEnd(null);
         };
         if (!executed.pending) {
@@ -412,11 +426,11 @@ export class LegTrades {
     }
 
     /** One line of the trade list. */
-    addRow({ tradeId, strategyId, ruleId, legKey, symbol, side, quantity, triggerPrice, triggerAt, orderSentAt, fillAt, fillPrice, filledAtLtp = false, slippage, pnl = null, grossPnl = null, charges = null, netPnl = null, reason, exitReason = null, candleTime }) {
+    addRow({ tradeId, strategyId, ruleId, legKey, symbol, side, quantity, triggerPrice, triggerAt, orderSentAt, fillAt, fillPrice, filledAtLtp = false, slippage, pnl = null, grossPnl = null, charges = null, netPnl = null, reason, exitReason = null, candleTime, initialPoint = null }) {
         const row = {
             tradeId, strategyId, ruleId, legKey, symbol, side, quantity, triggerPrice, triggerAt, orderSentAt, fillAt, fillPrice, filledAtLtp, slippage,
             price: fillPrice === 'UNKNOWN' ? null : fillPrice,
-            pnl, grossPnl, charges, netPnl, reason, exitReason, candleTime,
+            pnl, grossPnl, charges, netPnl, reason, exitReason, candleTime, initialPoint,
             time: fillAt
         };
         this.log.push(row);

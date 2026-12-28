@@ -1,7 +1,8 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { apiGet, apiPost } from '../lib/api';
 import { TONE_TEXT, dayChange } from '../lib/priceTone';
 import { sameSymbol } from '../lib/symbols';
+import { useKeep, useRestored } from '../lib/keptState';
 import { LivePrice } from './LivePrice';
 import { NumberField } from './NumberField';
 import { riskSummary } from './RiskManagementPanel';
@@ -40,15 +41,19 @@ export function TradingPanel({
     orders = null,
     initialTab = 'ticket'
 }) {
-    const [side, setSide] = useState('BUY');
-    const [symbol, setSymbol] = useState(selectedSymbol || '');
+    // The ticket and the order list are two pages with this panel. After a refresh the order is filled in as before.
+    const keptName = `ticket:${initialTab}`;
+    const before = useRestored(keptName);
+    const refreshedRef = useRef(Boolean(before));
+    const [side, setSide] = useState(before?.side || 'BUY');
+    const [symbol, setSymbol] = useState(before?.symbol ?? (selectedSymbol || ''));
     const [symbolSuggestions, setSymbolSuggestions] = useState([]);
     const [typingSymbol, setTypingSymbol] = useState(false);
-    const [orderType, setOrderType] = useState('MARKET');
-    const [productType, setProductType] = useState('INTRADAY');
-    const [quantity, setQuantity] = useState(1);
+    const [orderType, setOrderType] = useState(before?.orderType || 'MARKET');
+    const [productType, setProductType] = useState(before?.productType || 'INTRADAY');
+    const [quantity, setQuantity] = useState(before?.quantity || 1);
     const [lotSize, setLotSize] = useState(1);
-    const [price, setPrice] = useState('');
+    const [price, setPrice] = useState(before?.price || '');
     const [showConfirm, setShowConfirm] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [feedback, setFeedback] = useState(null);
@@ -56,9 +61,15 @@ export function TradingPanel({
     const [cancelResult, setCancelResult] = useState(null);
     const [ownOrders, setOwnOrders] = useState([]);
     const orderBook = Array.isArray(orders) ? orders : ownOrders;
-    const [activeTab, setActiveTab] = useState(initialTab === 'orders' ? 'orders' : 'ticket'); // 'ticket' | 'orders'
+    const [activeTab, setActiveTab] = useState(before?.activeTab || (initialTab === 'orders' ? 'orders' : 'ticket')); // 'ticket' | 'orders'
+    useKeep(keptName, { side, symbol, orderType, productType, quantity, price, activeTab });
 
     useEffect(() => {
+        // Not chosen now, only drawn again.
+        if (refreshedRef.current) {
+            refreshedRef.current = false;
+            return;
+        }
         if (selectedSymbol) {
             setSymbol(selectedSymbol);
             setTypingSymbol(false);

@@ -17,7 +17,7 @@ const OPTION_SYMBOL = /^([A-Z&-]+?)(\d{2}[A-Z]{3})(\d{2})(\d+(?:\.\d+)?)(CE|PE)$
 const SESSION_ROUTES = [
     /^\/api\/algo\/(status|master|rules|resolve-strike|resume)$/,
     /^\/api\/algo\/rules\/[^/]+$/,
-    /^\/api\/ha-hold\/(status|master|rules|settings|resume|manual-entry|manual-exit)$/,
+    /^\/api\/ha-hold\/(status|master|rules|settings|resume)$/,
     /^\/api\/ha-hold\/rules\/[^/]+$/,
     /^\/api\/risk\/(status|settings|reset-day|exit-all)$/,
     /^\/api\/indicators\/(settings|reset)$/,

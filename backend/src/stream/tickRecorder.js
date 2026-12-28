@@ -1,4 +1,4 @@
-// Records the live prices of the CE and PE that Algo 2 runs on, from the Start button to the Stop button of the
+// Records the live prices of the CE and PE chosen on the Algo 2 screen, from the Start button to the Stop button of the
 // Replay Lab (at the latest until 15:40 IST), and the price of their index. Nothing starts by itself. Trades are not recorded.
 //
 // The backend records, so a closed browser does not matter. After a restart of the app the recording goes on.
@@ -88,7 +88,7 @@ const numOrNull = (value) => {
 export class TickRecorder {
     /**
      * @param {object} opts
-     * @param {Function} [opts.getContracts] - the CE and PE Algo 2 runs on now and their indexes: { contracts, indexes, problem },
+     * @param {Function} [opts.getContracts] - gets the chart chosen on the Algo 2 screen (or null), gives its contracts and indexes: { contracts, indexes, problem },
      *   `problem` is the text for the screen when there is nothing to record
      * @param {Function} [opts.onContractsChange] - the recorded contracts changed: their prices must be subscribed
      */
@@ -106,7 +106,7 @@ export class TickRecorder {
         this.getContracts = getContracts;
         this.onStatusChange = onStatusChange;
         this.onContractsChange = onContractsChange;
-        // The running recording: { file, startedAt, endAt, contracts, indexes, ticks, gaps }, null while nothing is recorded.
+        // The running recording: { file, startedAt, endAt, chosen, contracts, indexes, ticks, gaps }, null while nothing is recorded.
         this.session = null;
         this.lastStop = null; // { file, at, reason, ticks } of the last recording
         this.lastSavedAt = null;
@@ -134,14 +134,14 @@ export class TickRecorder {
 
     // ---------------------------------------------------------------- start and stop
 
-    /** The Start button. Throws an error with a text for the screen when nothing can be recorded now. */
-    async start() {
+    /** The Start button, with the chart chosen on the Algo 2 screen. Throws an error with a text for the screen when nothing can be recorded now. */
+    async start(chosen = null) {
         if (this.session || this.starting) throw refused('A recording is already running.', 409);
         const closed = closedText(Date.now());
         if (closed) throw refused(closed);
         this.starting = true;
         try {
-            const { contracts: found, indexes, problem } = await this.getContracts();
+            const { contracts: found, indexes, problem } = await this.getContracts(chosen);
             if (problem) throw refused(problem);
             const contracts = normalizeContracts(found);
             const now = Date.now();
@@ -152,6 +152,7 @@ export class TickRecorder {
                 file: `${SESSION_PREFIX}-${istDate(now)}-${istTimestamp(now).slice(11, 19).replace(/:/g, '')}.jsonl`,
                 startedAt: now,
                 endAt: recordingEndMs(now),
+                chosen,
                 contracts,
                 indexes: normalizeContracts(indexes),
                 ticks: 0,
@@ -181,14 +182,15 @@ export class TickRecorder {
         return this.getState();
     }
 
-    /** Stops the recording at 15:40 and adds the new contracts when the strike of Algo 2 changes. */
+    /** Stops the recording at 15:40, and finds its contracts when the index price was not known at the start. */
     startClock() {
         this.stopClock();
         this.clock = setInterval(() => {
             if (!this.session) return;
             const now = Date.now();
             if (now >= this.session.endAt) void this.stop('END_OF_DAY');
-            else if (now - this.lastContractCheck >= CONTRACT_CHECK_MS) void this.addNewContracts(now);
+            // Once known, the contracts stay the same to the end, also when the at-the-money strike moves.
+            else if (this.session.contracts.length === 0 && now - this.lastContractCheck >= CONTRACT_CHECK_MS) void this.addNewContracts(now);
         }, 1_000);
         this.clock.unref?.();
     }
@@ -202,7 +204,7 @@ export class TickRecorder {
         this.lastContractCheck = nowMs;
         const { session } = this;
         try {
-            const found = await this.getContracts();
+            const found = await this.getContracts(session.chosen);
             const newOf = (list, known) => normalizeContracts(list).filter((c) => !known.some(({ symbol }) => symbol === c.symbol));
             const contracts = newOf(found.contracts, session.contracts);
             const indexes = newOf(found.indexes, session.indexes);
@@ -512,7 +514,7 @@ function closedText(nowMs) {
     return '';
 }
 
-function normalizeContracts(list) {
+export function normalizeContracts(list) {
     const out = new Map();
     for (const item of Array.isArray(list) ? list : []) {
         const symbol = String(item?.symbol || '').trim();

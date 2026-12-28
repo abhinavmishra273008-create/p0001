@@ -13,12 +13,14 @@ export const barEndMs = (sec) => (Number(sec) + 60) * 1000;
 export const EXIT_REASON_TEXT = {
     ALGO_EXIT_TRIGGER: 'Exit rule',
     SL_HIT: 'Stop loss',
-    INITIAL_STOP: 'Initial stop',
+    INITIAL_STOP: 'Back at the Initial',
     PROFIT_TARGET_HIT: 'Profit target',
     CTC_COST_EXIT: 'Cost-to-cost',
     PROFIT_LOCK_EXIT: 'Profit lock',
     SQUARE_OFF_TIME: 'Square-off time',
+    SWITCHED_OFF: 'Switched OFF',
     UNIVERSAL_EXIT: 'Universal exit',
+    STOP_ALL_EXIT: 'STOP ALL',
     MANUAL_RISK_EXIT: 'Exit all',
     RISK_FORCE_EXIT: 'Risk exit',
     POSITION_CLOSED: 'Position closed',
@@ -123,7 +125,7 @@ export function tradeMarkers(trades, { label = '', buyColor = '#10b981', sellCol
 export function haHoldChartTrades(trades) {
     return (trades || []).map((t) => ({
         buyTime: minuteOf(t.entryAt),
-        buyPrice: Number(t.entryPrice),
+        buyPrice: Number(t.initialPoint ?? t.entryPrice),
         exitTime: t.open || t.exitAt == null ? null : minuteOf(t.exitAt)
     }));
 }

@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react';
 import { apiGet, apiPost } from '../lib/api';
+import { useKeptState } from '../lib/keptState';
 
 const istTime = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' });
 
 /** Recording mode: choose a recording and play it. The Algo 1 and Algo 2 tabs then run on its prices. */
 export function RecordingBar({ session, brokerMode }) {
     const [files, setFiles] = useState([]);
-    const [chosen, setChosen] = useState('');
+    const [chosen, setChosen] = useKeptState('chosenRecording', '');
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
 

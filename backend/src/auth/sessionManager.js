@@ -116,6 +116,8 @@ export class SessionManager {
     }
 
     async login() {
+        // Without an account the app still plays recordings (docs/RECORDINGS.md). Angel One is not asked then.
+        if (Object.values(this.credentials).some((value) => !value || value.startsWith('your-'))) throw new Error('No Angel One account is set in backend/.env');
         let lastResponse = null;
         let lastError = null;
 

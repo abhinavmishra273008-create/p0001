@@ -161,6 +161,7 @@ export function pairTrades(tradeLog, lastPrices = {}) {
                 orderSentAt: row.orderSentAt ?? null,
                 triggerPrice: row.triggerPrice ?? null,
                 entryPrice: fillPx,
+                initialPoint: row.initialPoint ?? null,
                 slippage: row.slippage ?? null,
                 quantity: Number(row.quantity) || 0,
                 entryReason: row.reason || 'ENTRY',

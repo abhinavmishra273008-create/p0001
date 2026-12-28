@@ -244,7 +244,7 @@ function CandleChartView({
     // holdRanges: [{ startTime (UTC sec), endTime (UTC sec | null) }]
     holdDisplayMode = null,
     holdRanges = null,
-    // Optional per-bar visual color overrides: { [timeSec]: 'green' | 'red' }
+    // Optional per-bar visual color overrides: { [timeSec]: 'green' | 'red' | 'grey' }
     barColorOverrides = null
 }) {
     const hostRef = useRef(null);
@@ -430,8 +430,8 @@ function CandleChartView({
         const pricePoints = kind === 'candle' || kind === 'bar'
             ? display.map((item) => {
                 const override = barColorOverrides ? barColorOverrides[item.time] : null;
-                if (override === 'green' || override === 'red') {
-                    const hex = override === 'green' ? '#10b981' : '#ef4444';
+                const hex = { green: '#10b981', red: '#ef4444', grey: '#64748b' }[override];
+                if (hex) {
                     return {
                         time: item.time,
                         open: item.open,
@@ -762,6 +762,8 @@ function CandleChartView({
             }
         }
         return () => {
+            // The chart is gone already (another view was opened), and its lines with it.
+            if (bagRef.current.price !== series) return;
             for (const pl of created) {
                 try { series.removePriceLine(pl); } catch { /* series already removed */ }
             }

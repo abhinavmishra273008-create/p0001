@@ -37,6 +37,7 @@ export class RuleContracts {
         this.getLatestTicks = getLatestTicks;
         this.lookUps = new Map(); // selection -> { until, answer }: rules with the same selection share it
         this.byRule = new Map(); // rule id -> what forRule() found last
+        this.pins = new Map(); // `${rule id}:${CE | PE}` -> the contract this side stays on
         this.askedSpot = new Map(); // underlying -> { at, price }
     }
 
@@ -122,10 +123,30 @@ export class RuleContracts {
         const known = this.byRule.get(rule.id);
         if (known?.selection === rule.strikeSelection && Date.now() < known.until) return known;
         const found = await this.find(rule.strikeSelection);
+        for (const type of ['CE', 'PE']) {
+            const pinned = this.pins.get(`${rule.id}:${type}`);
+            if (!pinned) continue;
+            found[type] = pinned;
+            delete found.errors[type];
+        }
         const failed = Object.keys(found.errors).length > 0;
         const entry = { ...found, selection: rule.strikeSelection, until: Date.now() + (failed ? FAILED_LOOK_UP_MS : LOOK_UP_MS) };
         this.byRule.set(rule.id, entry);
         return entry;
+    }
+
+    /** This side of a rule stays on `contract`, also when the at-the-money strike moves. */
+    pin(ruleId, type, contract) {
+        this.pins.set(`${ruleId}:${type}`, contract);
+        const known = this.byRule.get(ruleId);
+        if (!known) return;
+        known[type] = contract;
+        delete known.errors[type];
+    }
+
+    /** This side is chosen anew. */
+    unpin(ruleId, type) {
+        if (this.pins.delete(`${ruleId}:${type}`)) this.byRule.delete(ruleId);
     }
 
     /** What forRule() found last, for screens and subscriptions. */

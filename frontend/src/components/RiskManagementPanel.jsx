@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { useApi } from '../lib/apiContext';
+import { useKeep, useRestored } from '../lib/keptState';
 import { NumberField } from './NumberField';
 
 // Mirrors shared/indicators/defaults.js (risk block). Every amount accepts 0 = that limit is off.
@@ -147,10 +148,13 @@ function Toggle({ checked, onChange, children }) {
  */
 export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ risk = null, onChanged = null, onFormChange = null }, ref) {
     const { apiPost } = useApi();
-    const [form, setForm] = useState(DEFAULT_RISK);
+    // Edits that are not saved yet are still there after a refresh.
+    const unsaved = useRestored('riskForm');
+    const [form, setForm] = useState(unsaved || DEFAULT_RISK);
     const [busy, setBusy] = useState(false);
     const [message, setMessage] = useState(null);
-    const dirtyRef = useRef(false);
+    const dirtyRef = useRef(Boolean(unsaved));
+    useKeep('riskForm', dirtyRef.current ? form : null);
 
     useEffect(() => {
         onFormChange?.(form);

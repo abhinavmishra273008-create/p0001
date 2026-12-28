@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from '../lib/apiContext';
+import { useKeep, useRestored } from '../lib/keptState';
 import { AutomationChart } from './AutomationChart';
 import { UNDERLYING_KEY } from './OptionChain';
 import { sameSymbol } from '../lib/symbols';
@@ -291,7 +292,9 @@ export function AlgoAutomationPanel({
     const { apiDelete, apiGet, apiPost } = useApi();
     const [status, setStatus] = useState({ enabled: false, masterEnabled: false, activeRuleCount: 0, stopAll: false, ruleStates: {}, legContracts: {}, entriesToday: {}, risk: null, rules: [] });
     const [statusLoaded, setStatusLoaded] = useState(false);
-    const [rule, setRule] = useState({ ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
+    // After a refresh the same rule is open, with the edits that are not saved yet.
+    const before = useRestored('algo1Form');
+    const [rule, setRule] = useState(before?.dirty ? before.rule : { ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
     const [automationIndicatorSettings, setAutomationIndicatorSettings] = useState(null);
     // Risk rules as edited in the risk panel (saved or not), for the "no stop loss" warning.
     const [riskForm, setRiskForm] = useState(null);
@@ -310,9 +313,10 @@ export function AlgoAutomationPanel({
     const [savedMsg, setSavedMsg] = useState('');
     // `ruleDirty` (state) re-renders the chart when edits start or are saved; the ref gives
     // async handlers the current value.
-    const [ruleDirty, setRuleDirty] = useState(false);
-    const dirtyRef = useRef(false);
-    const initializedRef = useRef(false);
+    const [ruleDirty, setRuleDirty] = useState(Boolean(before?.dirty));
+    const dirtyRef = useRef(Boolean(before?.dirty));
+    const initializedRef = useRef(Boolean(before?.dirty));
+    useKeep('algo1Form', ruleDirty || initializedRef.current ? { rule, dirty: ruleDirty } : undefined);
     const appliedPresetRef = useRef(0);
     const riskPanelRef = useRef(null);
     const indicatorEditorRef = useRef(null);
@@ -362,7 +366,7 @@ export function AlgoAutomationPanel({
                     markDirty(false);
                 }
             } else if (!initializedRef.current && !dirtyRef.current && rulesList.length > 0) {
-                const stored = rulesList.find((item) => item.enabled) || rulesList[0];
+                const stored = rulesList.find((item) => item.id === before?.rule.id) || rulesList.find((item) => item.enabled) || rulesList[0];
                 applyStoredRule(stored);
                 initializedRef.current = true;
                 markDirty(false);
@@ -1009,7 +1013,7 @@ export function AlgoAutomationPanel({
 
             {status.stopAll && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-                    <span>Global STOP ALL is active — automation places no orders until trading is resumed.</span>
+                    <span>Global STOP ALL is active — all open trades are sold, and nothing is bought until trading is resumed.</span>
                     <button
                         type="button"
                         disabled={busy}

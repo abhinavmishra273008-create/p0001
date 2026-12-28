@@ -269,8 +269,28 @@ function broadcastRecorderStatus(state = null) {
     }
 }
 
-/** What the Replay Lab records: the CE and PE of the Algo 2 rules that are on, or of the saved ones while none is on, and their index. */
-async function algo2Contracts() {
+/** The contracts of the chart that is chosen on the Algo 2 screen, saved as a rule or not, and their index. */
+async function chosenContracts({ strikeSelection, ...symbol }) {
+    if (!strikeSelection?.enabled) {
+        const instrument = haHoldManager.resolveInstrument(symbol);
+        if (!instrument) return { contracts: [], indexes: [], problem: 'No chart is chosen. Choose the strike on the Algo 2 screen (no need to save), then start the recording.' };
+        const index = instrument.strike > 0 ? haHoldManager.getSpotInstrumentForUnderlying(instrument.name) : null;
+        return { contracts: [instrument], indexes: [index].filter(Boolean), problem: null };
+    }
+    const { CE, PE, errors } = await haHoldManager.contracts.find(strikeSelection);
+    const indexes = [haHoldManager.getSpotInstrumentForUnderlying(strikeSelection.underlying)].filter(Boolean);
+    const failed = Object.values(errors);
+    const refusal = failed.find(({ code }) => code !== 'NO_SPOT');
+    // Without an index price yet, the recording takes CE and PE together as soon as it is known.
+    return { contracts: failed.length > 0 ? [] : [CE, PE].filter(Boolean), indexes, problem: refusal?.error || null };
+}
+
+/**
+ * What the Replay Lab records: the chart chosen on the Algo 2 screen. When the browser knows of none: the CE and PE
+ * of the Algo 2 rules that are on, or of the saved ones while none is on, and their index.
+ */
+async function algo2Contracts(chosen = null) {
+    if (chosen) return chosenContracts(chosen);
     const { rules } = haHoldRuleStore;
     const active = rules.filter((rule) => haHoldManager.isRuleActive(rule));
     const contracts = [];
@@ -292,7 +312,7 @@ async function algo2Contracts() {
     }
     const found = contracts.filter(Boolean);
     // The strike can be unknown before the first index price: the recording then takes it when it is known.
-    const problem = found.length === 0 && strikeRules === 0 ? 'Algo 2 has no strike yet. Choose the strike in Algo 2, save the rule, then start the recording.' : null;
+    const problem = found.length === 0 && strikeRules === 0 ? 'No chart is chosen. Choose the strike on the Algo 2 screen (no need to save), then start the recording.' : null;
     return { contracts: found, indexes: indexes.filter(Boolean), problem };
 }
 
@@ -408,6 +428,9 @@ const orderStreamClient = new OrderStreamClient(sessionManager, {
 const wsClients = new Set();
 // Map of WebSocket client -> Set of "SYMBOL:INTERVAL" subscription keys
 const clientChartSubscriptions = new Map();
+// The charts of a page that was closed a moment ago. A refresh closes the page and opens it again: its prices go on.
+const PAGE_REFRESH_MS = 15_000;
+const chartsOfClosedPages = new Set();
 const chartRetryTimers = new Map();
 const CHART_MAX_RETRIES = 30;
 const CHART_RETRY_MAX_MS = 60_000;
@@ -606,7 +629,7 @@ async function syncBrokerSubscriptions() {
                 add({ symbol: row.tradingsymbol, token: row.symboltoken, exchange: row.exchange });
             }
         }
-        for (const subs of clientChartSubscriptions.values()) {
+        for (const subs of [...clientChartSubscriptions.values(), ...chartsOfClosedPages]) {
             for (const key of subs) {
                 const splitAt = key.lastIndexOf(':');
                 const name = splitAt >= 0 ? key.slice(0, splitAt) : key;
@@ -1050,8 +1073,14 @@ async function bootstrap() {
         onClose: () => {
             clearChartRetry(socket);
             wsClients.delete(socket);
+            const charts = clientChartSubscriptions.get(socket);
             clientChartSubscriptions.delete(socket);
-            void syncBrokerSubscriptions();
+            if (!charts?.size) return;
+            chartsOfClosedPages.add(charts);
+            setTimeout(() => {
+                chartsOfClosedPages.delete(charts);
+                void syncBrokerSubscriptions();
+            }, PAGE_REFRESH_MS).unref();
         }
     });
 

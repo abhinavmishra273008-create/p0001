@@ -1,5 +1,7 @@
 import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
+import { createGzip } from 'node:zlib';
 import { z } from 'zod';
 import { env } from '../config.js';
 import { logError, logInfo } from '../logger.js';
@@ -9,7 +11,8 @@ import { marketableLimitPrice } from '../services/limitPrice.js';
 import { extractOptionMeta, parseRecordingMeta, readRecordingBundle, readRecordingContracts } from '../stream/tickRecorder.js';
 import { waitAtMost } from '../accounts/algoManager.js';
 import { DEFAULT_ALGO_RULE } from '../accounts/algoRuleStore.js';
-import { DEFAULT_HA_HOLD_RULE, getHaHoldWarnings } from '../accounts/haHoldRuleStore.js';
+import { DEFAULT_HA_HOLD_RULE } from '../accounts/haHoldRuleStore.js';
+import { importRecording } from '../stream/recordingShare.js';
 import { addSeedBars, loadRecordingForReplay, minuteCandles, recordingLegs, runRecordingBacktest } from '../automation/recordingBacktest.js';
 
 const candleSchema = z.object({
@@ -899,7 +902,10 @@ export async function registerApiRoutes(app, deps) {
         const body = z.object({ stop: z.boolean().default(true) }).parse(request.body);
         deps.accountManager?.setKillSwitch?.(body.stop);
         deps.haHoldManager?.setStopAll?.(body.stop);
-        return { ok: true, stopAll: deps.signalManager.setStopAll(body.stop) };
+        const stopAll = deps.signalManager.setStopAll(body.stop);
+        // Buying is blocked first, then everything that is open is sold at once.
+        const sold = stopAll ? await deps.riskManagementService?.exitAll('STOP_ALL_EXIT') : null;
+        return { ok: true, stopAll, closed: sold?.closed || [], waiting: sold?.waiting || [], cancelled: sold?.cancelled || 0 };
     });
 
     app.get('/api/signals/status', async () => ({ ok: true, ...deps.signalManager.getStatus() }));
@@ -1122,10 +1128,6 @@ export async function registerApiRoutes(app, deps) {
             enabled: z.boolean().optional(),
             accountId: z.string().nullable().optional(),
             lots: z.number().int().min(1).optional(),
-            maxEntriesPerDay: z.number().int().min(1).nullable().optional(),
-            allowSameCandleReentry: z.boolean().optional(),
-            filterBar: z.enum(['auto', 'forming', 'closed']).optional(),
-            signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
             symboltoken: z.string().optional(),
             exchange: z.string().optional(),
             tradingsymbol: z.string().optional(),
@@ -1138,61 +1140,12 @@ export async function registerApiRoutes(app, deps) {
                 moneyness: z.string().optional(),
                 targetDelta: z.number().optional(),
                 strikePrice: z.number().optional()
-            }).optional(),
-            schedule: z.object({
-                startTime: z.string().optional(),
-                noNewEntryAfter: z.string().optional(),
-                squareOffTime: z.string().optional(),
-                squareOffAtEndTime: z.boolean().optional()
-            }).optional(),
-            entryTrigger: z.object({
-                mode: z.enum(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'HA_GREEN_TICK', 'HA_GREEN_CLOSE']).optional(),
-                tickBufferPoints: z.number().optional()
-            }).optional(),
-            haHold: z.object({
-                initialStopEnabled: z.boolean().optional(),
-                stopBufferPts: z.number().min(0).nullable().optional(),
-                targetPts: z.number().min(0).nullable().optional()
-            }).optional(),
-            entryFilters: z.array(z.object({ indicator: z.string(), enabled: z.boolean().optional() })).max(20).optional()
+            }).optional()
         }).parse(request.body);
         if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
         try {
             const saved = await deps.haHoldManager.saveRule(body);
-            return { ok: true, rule: saved, warnings: getHaHoldWarnings(saved) };
-        } catch (error) {
-            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
-        }
-    });
-
-    app.post('/api/ha-hold/manual-entry', async (request, reply) => {
-        const body = z.object({
-            ruleId: z.string().min(1),
-            optionType: z.enum(['CE', 'PE']).optional()
-        }).parse(request.body || {});
-        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
-        try {
-            const res = await deps.haHoldManager.manualStartEntry(body.ruleId, { optionType: body.optionType || null });
-            if (res.status === 'REJECTED') {
-                return reply.status(409).send({ ok: false, ...res });
-            }
-            return { ok: true, ...res };
-        } catch (error) {
-            return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
-        }
-    });
-
-    app.post('/api/ha-hold/manual-exit', async (request, reply) => {
-        const body = z.object({
-            legKey: z.string().min(1)
-        }).parse(request.body || {});
-        if (!deps.haHoldManager) return reply.status(503).send({ ok: false, error: 'HA Hold manager unavailable' });
-        try {
-            const res = await deps.haHoldManager.manualExitLeg(body.legKey);
-            if (res.status === 'REJECTED') {
-                return reply.status(409).send({ ok: false, ...res });
-            }
-            return { ok: true, ...res };
+            return { ok: true, rule: saved };
         } catch (error) {
             return reply.status(error?.statusCode || 400).send({ ok: false, error: error instanceof Error ? error.message : String(error) });
         }
@@ -1294,10 +1247,27 @@ export async function registerApiRoutes(app, deps) {
 
     // One replay test at a time (each runs up to two worker threads).
     let backtestRunning = false;
+    // The chart chosen on the Algo 2 screen, saved as a rule or not.
+    const chosenChartSchema = z.object({
+        tradingsymbol: z.string().default(''),
+        symboltoken: z.string().default(''),
+        exchange: z.string().default('NSE'),
+        strikeSelection: z.object({
+            enabled: z.boolean(),
+            underlying: z.string().default('NIFTY'),
+            expiry: z.string().default(''),
+            optionType: z.enum(['CE', 'PE', 'BOTH']),
+            mode: z.enum(['ATM_OFFSET', 'DELTA', 'EXACT_STRIKE']),
+            moneyness: z.string().default('ATM'),
+            targetDelta: z.coerce.number().default(0.5),
+            strikePrice: z.coerce.number().default(0)
+        })
+    });
     // The contracts the Start button would record now.
-    const contractsToRecord = async () => {
+    const contractsToRecord = async (chosenText) => {
         try {
-            const { contracts, indexes, problem } = await deps.algo2Contracts();
+            const chosen = chosenText ? chosenChartSchema.parse(JSON.parse(chosenText)) : null;
+            const { contracts, indexes, problem } = await deps.algo2Contracts(chosen);
             const symbols = [...new Set(contracts.map((c) => c.symbol))];
             return { contracts: symbols.map((symbol) => ({ symbol, opt: extractOptionMeta({}, symbol).opt })), indexes: [...new Set(indexes.map((i) => i.symbol))], problem };
         } catch (error) {
@@ -1319,7 +1289,7 @@ export async function registerApiRoutes(app, deps) {
         return {
             ok: true,
             ...deps.tickRecorder.getState(),
-            toRecord: await contractsToRecord(),
+            toRecord: await contractsToRecord(request.query?.chosen),
             keepAwake: deps.keepAwake?.getState?.() || null,
             backtestRunning,
             availableDates,
@@ -1329,8 +1299,9 @@ export async function registerApiRoutes(app, deps) {
     });
 
     app.post('/api/recorder/start', async (request, reply) => {
+        const { chosen } = z.object({ chosen: chosenChartSchema.nullish() }).parse(request.body || {});
         try {
-            return { ok: true, ...(await deps.tickRecorder.start()) };
+            return { ok: true, ...(await deps.tickRecorder.start(chosen || null)) };
         } catch (error) {
             return reply.status(error?.statusCode || 500).send({ ok: false, error: error?.message || 'The recording could not be started.' });
         }
@@ -1370,11 +1341,7 @@ export async function registerApiRoutes(app, deps) {
         backtestRunning = true;
         try {
             const algo1Rule = await pickRule(body.algo1RuleId, deps.algoRuleStore, DEFAULT_ALGO_RULE);
-            const haHoldRule = await pickRule(body.haHoldRuleId, deps.haHoldRuleStore, {
-                ...DEFAULT_HA_HOLD_RULE,
-                maxEntriesPerDay: 20,
-                haHold: { initialStopEnabled: false, stopBufferPts: null, targetPts: 10 }
-            });
+            const haHoldRule = await pickRule(body.haHoldRuleId, deps.haHoldRuleStore, DEFAULT_HA_HOLD_RULE);
             const instrumentFor = (symbol) => deps.instrumentService?.getBySymbol?.(symbol) || null;
             let recording;
             try {
@@ -1407,8 +1374,7 @@ export async function registerApiRoutes(app, deps) {
                 signalSource: rule.signalSource || null,
                 entryMode: rule.entryTrigger?.mode || null,
                 exitMode: rule.exitTrigger?.mode || null,
-                schedule: rule.schedule,
-                haHold: rule.haHold || null
+                schedule: rule.schedule
             } : null);
             logInfo('Replay test finished', {
                 file: name, contracts: result.legs.map((leg) => leg.symbol), ticks: result.ticks,
@@ -1491,6 +1457,32 @@ export async function registerApiRoutes(app, deps) {
             return { ok: true, name, interval: 'ONE_MINUTE', ticksCount: ticks.length, legs };
         } catch (err) {
             return reply.status(404).send({ ok: false, error: err instanceof Error ? err.message : 'Recording not found' });
+        }
+    });
+
+    // A recording as one small file, to send to somebody.
+    app.get('/api/recorder/share/:name', async (request, reply) => {
+        const name = safeFileName(request.params?.name);
+        if (!name?.endsWith('.jsonl')) return reply.status(400).send({ ok: false, error: 'Invalid recording path' });
+        if (deps.tickRecorder.getState().file === name) {
+            return reply.status(409).send({ ok: false, error: 'This recording is still running. Stop it first.' });
+        }
+        const filePath = path.join(TICKS_DIR, name);
+        if (!(await stat(filePath).catch(() => null))) return reply.status(404).send({ ok: false, error: 'Recording not found' });
+        const file = createReadStream(filePath);
+        const zipped = file.pipe(createGzip());
+        file.on('error', (error) => zipped.destroy(error));
+        return reply.header('content-type', 'application/gzip').header('content-disposition', `attachment; filename="${name}.gz"`).send(zipped);
+    });
+
+    // The other side: a file that somebody sent. The body is handed on as a stream.
+    app.addContentTypeParser('application/octet-stream', (_request, payload, done) => done(null, payload));
+    app.post('/api/recorder/import', async (request, reply) => {
+        try {
+            return { ok: true, name: await importRecording(request.body, TICKS_DIR) };
+        } catch (error) {
+            if (!error?.statusCode) logError('A recording could not be imported', { error: error?.message });
+            return reply.status(error?.statusCode || 500).send({ ok: false, error: error?.statusCode ? error.message : 'The recording could not be imported.' });
         }
     });
 
