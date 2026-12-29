@@ -101,8 +101,8 @@ export class CandleAggregator extends EventEmitter {
     // rebuild when it changes; a bar appended at the end needs no rebuild.
     historyRevisions = new Map();
 
-    // Map of symbol -> exchange time (ms) since when every tick was received. A candle that started
-    // earlier misses its beginning: it is `partial` until the broker's candle completes it.
+    // Map of symbol -> exchange time (ms) since when every tick was received. A candle that did not start
+    // later misses its beginning: it is `partial` until the broker's candle completes it.
     watchedSince = new Map();
 
     // Local clock minus exchange tick time (ms), so the close clock follows exchange time.
@@ -201,7 +201,7 @@ export class CandleAggregator extends EventEmitter {
         const key = `${symbol}:${interval}`;
         const active = this.activeCandles.get(key);
         const since = this.watchedSince.get(symbol) ?? 0;
-        const partial = bucketTime * 1000 < since;
+        const partial = bucketTime * 1000 <= since;
 
         if (bucketTime <= (this.lastFinalizedTime.get(key) ?? -Infinity) && (!active || bucketTime < active.time)) {
             // A late tick for a candle that is already closed. Closed candles never change:
@@ -350,6 +350,8 @@ export class CandleAggregator extends EventEmitter {
         const repaired = [];
         for (const bar of (this.candleHistory.get(key) || []).filter((row) => row.partial)) {
             const full = byTime.get(Number(bar.time));
+            // The broker has later candles, but none here: nobody traded then, so nothing is missing.
+            if (!full && brokerCandles?.some((row) => Number(row.time) > Number(bar.time))) bar.partial = false;
             if (!full || fetchedAt < this.bucketEndMs(bar, interval) + BROKER_CANDLE_DELAY_MS) continue;
             const candle = {
                 time: bar.time, open: full.open, high: full.high, low: full.low, close: full.close, volume: full.volume || 0,

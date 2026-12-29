@@ -4,6 +4,15 @@ function istDayKey(timeSec) {
     return Math.floor((Number(timeSec) + IST_OFFSET_SEC) / 86400);
 }
 
+/**
+ * A candle of the market hours, 09:15 to 15:40 in India. When the app is opened outside of them, the feed sends an old
+ * price, which would be drawn as a candle of that moment.
+ */
+export function inMarketHours({ time }) {
+    const minutes = Math.floor(((Number(time) + IST_OFFSET_SEC) % 86_400) / 60);
+    return minutes >= 555 && minutes < 940;
+}
+
 /** Start (UTC sec) of the 1-minute candle a time in ms falls in. */
 function minuteBucket(ms) {
     return Math.floor(Number(ms) / 60_000) * 60;
@@ -12,7 +21,7 @@ function minuteBucket(ms) {
 /**
  * Today's Algo 2 trades on one symbol, paired by shared tradeId (or legKey fallback).
  * Supports both LONG ('BUY') and SHORT ('SELL') positions.
- * Returns [{ tradeId, side, buyTime, buyPrice, exitTime }] (times are 1m candle starts in UTC sec;
+ * Returns [{ side, buyTime, buyPrice, exitTime }] (times are the minutes of the fills in UTC sec;
  * exitTime is null while the trade is open), oldest first.
  */
 export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
@@ -32,14 +41,11 @@ export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
         if (!isExitRow && (row.side === 'BUY' || row.side === 'SELL')) {
             const price = Number(row.initialPoint ?? row.fillPrice ?? row.price);
             if (!(price > 0)) continue;
-            const buyTime = Number.isFinite(Number(row.candleTime)) && Number(row.candleTime) > 0
-                ? Number(row.candleTime)
-                : minuteBucket(at);
             const trade = {
                 tradeId: row.tradeId || null,
                 legKey: String(row.legKey || row.ruleId || ''),
                 side: row.side === 'SELL' ? 'SELL' : 'BUY',
-                buyTime,
+                buyTime: minuteBucket(at),
                 buyPrice: price,
                 exitTime: null
             };
@@ -47,9 +53,7 @@ export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
             trades.push(trade);
         } else if (isExitRow && open.has(key)) {
             // A trade can be sold in parts: this may not be the last sale.
-            open.get(key).exitTime = Number.isFinite(Number(row.candleTime)) && Number(row.candleTime) > 0
-                ? Number(row.candleTime)
-                : minuteBucket(at);
+            open.get(key).exitTime = minuteBucket(at);
         }
     }
 
@@ -101,9 +105,9 @@ export function haHoldTradesForSymbol(tradeLog, activeEntries, symbol) {
 const LABEL_GAP_MIN = 10;
 
 /**
- * The marks of Algo 2 on one symbol: ✓ with an arrow for its buys (below) and sales (above) at their real fill prices,
- * ✗ for a green that bought nothing, and a square where the Initial was set. One minute has one mark of a kind: several
- * trades in it are one arrow with their number (×3) and the last price.
+ * The marks of Algo 2 on the Heikin-Ashi chart of one symbol: ✓ with an arrow for its buys (below) and sales (above) at
+ * their real fill prices, ✗ for a green that bought nothing, and a square where the Initial was set. One minute has one
+ * mark of a kind: several trades in it are one arrow with their number (×3) and the last price.
  */
 export function haHoldMarkers(tradeLog, symbol, misses = [], initial = null) {
     const want = String(symbol || '').toUpperCase();
@@ -139,20 +143,20 @@ export function haHoldMarkers(tradeLog, symbol, misses = [], initial = null) {
 }
 
 /**
- * Display-only bar colours of the Algo 2 chart (they never change prices, P&L or orders). While a trade is
- * open, a bar whose original close is on the winning side of the cost is GREEN and one on the losing side is
- * RED, whatever its own direction. Exactly at the cost, and without a trade, a bar keeps its own colour. The
- * forming bar follows `liveLtp` on every tick. For a short trade the winning side is below the cost.
- * `initial` { price, at (ms) }: from the bar it was set in, every bar is green above it and red at it or below it,
- * with or without a trade.
+ * Display-only bar colours of the Heikin-Ashi chart of Algo 2 (they never change prices, P&L or orders; the original
+ * chart is never painted). `initial` { price, at (ms) }: from the minute it was set in, a bar whose real price is above
+ * the Initial is GREEN and one at it or below it is RED, whatever its own direction, with or without a trade. The real
+ * price is the close of the original bar, so the forming bar changes with every price. Without `initial` (switched off)
+ * only the bars of a trade are judged by its Initial, all others keep their own colour. For a short trade the winning
+ * side is below the Initial. `state` follows `liveLtp`.
  */
 export function evaluateHaHoldFromOriginal(originalBars, { trades = [], liveLtp = null, initial = null } = {}) {
     const colorByTime = {};
-    if (!Array.isArray(originalBars) || originalBars.length === 0) {
-        return { colorByTime, state: 'IDLE', entryLevel: null, side: 'BUY', basis: null };
-    }
+    const idle = { colorByTime, state: 'IDLE', entryLevel: null };
+    if (!Array.isArray(originalBars) || originalBars.length === 0) return idle;
 
-    const latestDay = istDayKey(originalBars[originalBars.length - 1].time);
+    const lastBar = originalBars[originalBars.length - 1];
+    const latestDay = istDayKey(lastBar.time);
     const dayTrades = (Array.isArray(trades) ? trades : [])
         .filter((t) => Number(t?.buyPrice) > 0 && Number.isFinite(Number(t?.buyTime)))
         .map((t) => ({
@@ -171,44 +175,27 @@ export function evaluateHaHoldFromOriginal(originalBars, { trades = [], liveLtp 
         }
         return found;
     };
+    const gainOf = ({ side, buyPrice }, price) => (price - buyPrice) * (side === 'SELL' ? -1 : 1);
+    const isSet = initial?.price > 0;
 
-    const lastIdx = originalBars.length - 1;
-    const validLiveLtp = Number(liveLtp) > 0 ? Number(liveLtp) : null;
-    let result = { state: 'IDLE', entryLevel: null, side: 'BUY', basis: null };
-
-    for (let i = 0; i < originalBars.length; i += 1) {
-        const bar = originalBars[i];
-        if (!bar || !Number.isFinite(Number(bar.time))) continue;
-        if (istDayKey(bar.time) !== latestDay) continue;
-        const time = Number(bar.time);
+    for (const bar of originalBars) {
+        const time = Number(bar?.time);
+        if (!Number.isFinite(time) || istDayKey(time) !== latestDay) continue;
+        if (isSet && time >= minuteBucket(initial.at)) {
+            colorByTime[time] = Number(bar.close) > initial.price ? 'green' : 'red';
+            continue;
+        }
         const trade = tradeAt(time);
-
-        if (initial?.price > 0 && time >= minuteBucket(initial.at)) {
-            const price = i === lastIdx && validLiveLtp != null ? validLiveLtp : Number(bar.close);
-            const green = price > initial.price;
-            colorByTime[time] = green ? 'green' : 'red';
-            result = { state: green ? 'GREEN' : 'RED', entryLevel: initial.price, side: 'BUY', basis: 'INITIAL' };
-            continue;
-        }
-        if (!trade) {
-            result = { state: 'IDLE', entryLevel: null, side: 'BUY', basis: null };
-            continue;
-        }
-        // For the active forming bar, use liveLtp when provided so color flips on every tick
-        const evalPrice = (i === lastIdx && trade.exitTime == null && validLiveLtp != null)
-            ? validLiveLtp
-            : Number(bar.close);
-        const gain = (evalPrice - trade.buyPrice) * (trade.side === 'SELL' ? -1 : 1);
+        if (!trade) continue;
+        const gain = gainOf(trade, Number(bar.close));
         if (gain !== 0) colorByTime[time] = gain > 0 ? 'green' : 'red';
-        const state = gain > 0 ? 'GREEN' : gain < 0 ? 'RED' : 'AT_COST';
-        result = { state, entryLevel: trade.buyPrice, side: trade.side, basis: 'BUY_PRICE' };
     }
 
-    // If a trade is still open, always expose its entryLevel & side so the dashed line stays visible.
-    const openTrade = dayTrades.find((t) => t.exitTime == null) || null;
-    if (openTrade) {
-        result = { ...result, entryLevel: openTrade.buyPrice, side: openTrade.side, basis: 'BUY_PRICE' };
-    }
-
-    return { colorByTime, ...result };
+    // The Initial and a trade can start before the first price of their minute, so the state does not come from the bars.
+    const price = Number(liveLtp) > 0 ? Number(liveLtp) : Number(lastBar.close);
+    if (isSet) return { colorByTime, state: price > initial.price ? 'GREEN' : 'RED', entryLevel: initial.price };
+    const openTrade = dayTrades.find((t) => t.exitTime == null);
+    if (!openTrade) return idle;
+    const gain = gainOf(openTrade, price);
+    return { colorByTime, state: gain > 0 ? 'GREEN' : gain < 0 ? 'RED' : 'AT_COST', entryLevel: openTrade.buyPrice };
 }

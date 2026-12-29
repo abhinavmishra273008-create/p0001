@@ -1,7 +1,6 @@
 # Progress
 
-State saved: 27 Dec 2026, after Recording mode was built. Branch `feat/recording-index-ltp-strike-speed` (from `audit/phases-1-6`). There is no SPEC.md.
-Everything up to Recording mode and the removal of the Algo 2 re-entry delay is committed.
+State saved: 29 Dec 2026, after Algo 2 got its rule with one Initial back. Branch `feat/recording-index-ltp-strike-speed` (from `audit/phases-1-6`). There is no SPEC.md.
 
 ## Done
 
@@ -18,7 +17,7 @@ Everything up to Recording mode and the removal of the Algo 2 re-entry delay is 
 The 3 "not tested" have nothing to test any more: a late fill no longer leaves a short position by mistake (the look of a real one is proven by M17), no resting order was left to cancel,
 and the P&L column now says "before charges".
 
-Function checks (`e2e/checks/`): risk 24/24, algo1 34/34, algo2 33/33 and live 1/1, reconcile 14/14. `algo2.mjs` still describes the Algo 2 rules from before 29 Dec 2026: 28 of its 33 checks fail for that reason and need to be rewritten.
+Function checks (`e2e/checks/`): risk 24/24, algo1 34/34, algo2 36/36 and live 4/4, reconcile 14/14.
 Their live parts need an open market. At other times: `node --import ./e2e/checks/at11.mjs e2e/checks/algo1.mjs`.
 
 ## Start / Stop recording (26 Dec 2026, asked for by the user)
@@ -36,19 +35,29 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 ## Algo 2 made simple, recordings to send (28 Dec 2026, asked for by the user)
 
 - Algo 2 has only: index, expiry, strike (ATM or an exact one), CE, PE or both, lots, universal profit in % of the money put into the trades (the biggest buy of each side of the day), ON/OFF. Delta, ITM/OTM steps and the Exit button are gone.
-- At ON the last live price of each side is its Initial, and both strikes are fixed at that moment until OFF. Nothing is bought at ON (changed later the same day).
-- A side is bought when its own real price goes above its Initial, sold when it is back at it or below it, and bought again above it. CE and PE are judged alone; neither waits for the other.
-- OFF sells the open trades at once and forgets the Initials. OFF and ON again starts with new ones. Fixed: buys from 09:15, sells at 15:15.
-- A buy that does not happen, for whatever reason, only gives a message and a ✗. It is not tried again: the next buy waits until the price was back at the Initial and goes above it. The same when trading was stopped at that moment. Algo 1 still tries again after 30 seconds.
+- When it buys and sells, the messages and the charts: see the next part.
+- OFF sells the open trades at once. Fixed: buys from 09:15, sells at 15:15.
 - Paper orders (both algos): the feed sends a new price before its bid and ask. Until they arrive, the old ones are moved to the new price with the same spread (`bookFor` in `paperBroker.js`).
-- Screen: a tick or a cross for each side with the reason, the original chart with the Initial and every buy and sale, and the Heikin-Ashi chart only to look at. From the Initial on, both are green above it and red below it, with or without a trade.
-- Both charts carry the marks: ✓ BUY, ✓ SELL, and ✗ with the price where a side was green but nothing was bought (one per side and minute). The Initial is a dashed line on both, with a square on the candle where it was set.
-- Several trades in one minute are one arrow (×3), and a label is left out where it would lie on the one before (less than 10 minutes). Candles outside 09:15-15:30 are not drawn on the Algo 2 charts.
+- Several trades in one minute are one arrow (×3), and a label is left out where it would lie on the one before (less than 10 minutes).
 - Open: live candles count volume in pieces, the broker's history in lots, so live volume bars are too tall by the lot size (65). Not changed: Algo 1 reads the same candles.
 - The universal profit counts all Algo 2 trades of the day after charges, and nothing is bought after it that day.
 - Removed: entry modes, stop points, target, C2C, filters, times, max trades, "Enter now", direct symbol, several rules. There is no limit on the number of trades.
 - Replay Lab: **Download** saves a recording as one file, **Add a recording** takes it in on another computer. What the other person needs: `docs/RECORDINGS.md`.
-- The older checks of Algo 2 in `e2e/` and `backend/scripts/replayHaHoldDay.js`, `verifyPhase6Proof.js` expect the old rules. They were not changed.
+- The older checks of Algo 2 in `e2e/` (not `checks/algo2.mjs`) and `backend/scripts/replayHaHoldDay.js`, `verifyPhase6Proof.js` expect the old rules. They were not changed.
+
+## Algo 2: one Initial, a trade above it (29 Dec 2026, asked for by the user)
+
+- At ON the last live price of each side is its Initial, and both strikes are fixed at that moment until OFF. Without a live price (before 09:15) the first one is the Initial. Nothing is bought at ON.
+- A side is bought as soon as its own real price goes above its Initial, stays open however far the price rises, and is sold when the price is back at the Initial or below it (`INITIAL_STOP`). Above the same Initial again it is bought again, at once. No candle is read, and there is no other stop. CE and PE are judged alone.
+- OFF sells the open trades at once and forgets the Initials. OFF and ON again starts with new ones.
+- A buy that does not happen, for whatever reason (money, STOP ALL, risk rules), only gives a message and a ✗. It is not tried again: the next buy waits until the price was back at the Initial and goes above it. Algo 1 still tries again after 30 seconds.
+- Original chart: the market and nothing else. No colours, no Initial, no marks of Algo 2.
+- Heikin-Ashi chart, only to look at: the Initial is a dashed line, with a square on the candle where it was set. From there on a candle is green when the real price closed above the Initial and red at it or below it, with or without a trade. The buys, the sales and the ✗ are marked here. The Algo 2 chart of the Replay Lab does the same from its first trade on. Candles outside 09:15-15:40 are not drawn.
+- Known, told to the user: while the price goes up and down around the Initial, there are many small trades, each loses the spread and the charges (about ₹60 to ₹65 for 1 lot). On 29 Dec 2026 from 11:08 to 11:13: 36 trades, -₹3,484, and then one trade that caught the big rise.
+- Between 13:00 and 17:15 of that day Algo 2 had another rule (bought on a green Heikin-Ashi candle, sold at Initial or Initial + 5). It was never committed. A copy: `evidence3/ha-rule-version`.
+- Repaired for all charts and both algos: minutes that the app did not see at all (connection lost, contract given up and asked for again) stayed missing for the whole day. The request that completes the first candle after them now fills them too (`repairCandles` in `historicalCandleService.js`).
+- Repaired in the charts of all screens: a price that came late changed the candle that had just closed, and a closed candle that the server completed later stayed wrong until the page was loaded again (`useLiveCandles.js`, `CandleChart.jsx`).
+- Tested with made-up prices (`e2e/checks/algo2.mjs`: 889 random buys, each as the rule says), every drawn candle of both charts compared, and in the browser with a pretended broker (7 of 7, evidence: `evidence3/morning`). Not tested: the live market, recordings (the user runs those).
 
 ## STOP ALL and refresh (29 Dec 2026, asked for by the user)
 
@@ -56,7 +65,8 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 - A browser refresh changes nothing: unsaved edits, the open rule, the order ticket, charts, expiry and scroll height stay (`frontend/src/lib/keptState.js`). The login stays when the backend does not answer. Prices of a closed page go on for 15 s. Not kept: an open recording in the Replay Lab, the chart zoom, passwords.
 - STOP ALL survives a restart of the backend (`.data/stop-all.json`) until Resume is pressed. A recording never writes this file.
 - Market hours come from one place, `isMarketOpen`: 09:15 to 15:40, MCX 09:00 to 23:55. Manual orders are AMO only outside of them, and real exits go on until 15:40 (before: 15:30).
-- Found, not repaired: wrong Algo 2 profit after 250 trades a day (`MAX_ROWS`), Profit Lock accepts a lock above its trigger, risk panel text about Algo 2, changed charge rates are not saved.
+- Found, not repaired: wrong Algo 2 profit after 250 trades a day (`MAX_ROWS`), Profit Lock accepts a lock above its trigger, risk panel text about Algo 2, changed charge rates are not saved. On the Algo 2 page, after a quick change of the index, a late answer for the old one can put its contract into the preview and the chain header (`resolve-strike` in `HaHoldPanel.jsx`); trades are not affected.
+- Found on 29 Dec 2026, not repaired, only the paper account: it saves the price of an open trade only when there is an order, or when the app is closed. But Ctrl+C ends `npm run dev` before that save is done (seen twice that day: `paper-state.json` was not written at 15:10 and at 17:14). After a start outside market hours the trade is then sold at the old price. That day AngelOne sent no prices from 15:00 on (answer 429), so the PUT could not be sold when Algo 2 was switched off; the app was closed at 15:10 and opened at 16:27 to play a recording. The normal paper account sold the PUT in that same second, before any recording was open, at its own buying price ₹331.15 instead of ₹567.60, the last one (`restoreState` in `paperBroker.js`, `exitLimitPrice` in `multiAccountManager.js`). A recording has its own account and is not affected.
 
 ## Recording mode (27 Dec 2026, asked for by the user)
 
@@ -67,7 +77,6 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 - Loading a recording in the Replay Lab no longer runs the algos by itself. Its button still does.
 - Code: `backend/src/automation/recordingSession.js`, `recordingSessionWorker.js`, `frontend/src/components/RecordingBar.jsx`, `frontend/src/lib/apiContext.js`.
 - Algo 2 has no re-entry delay any more (field, check and saved value are removed). "Allow same-candle re-entry" stays; when it is off, the next buy waits for the next minute. Algo 1 keeps its delay.
-- The older checks in `e2e/` still expect that delay for Algo 2 (`checks/algo2.mjs`). They were not changed.
 - Not tested: the user runs the algos on recordings personally and wants no tests made for it. Only the build was checked.
 
 ## Index price, LTP note, strikes, 20x (27 Dec 2026, asked for by the user)
@@ -104,10 +113,8 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 - A new rule, or a rule after a restart, buys only from the next full minute: the first candle is incomplete.
 - "Square off open trades at end time" ticked: sells already at "Stop New Entries". Not ticked: at the Square-Off time. Same as before.
 - Paper orders are limited by the paper balance. New added accounts start with the main account's paper balance.
-- Cost-to-Cost is on by default for Algo 2. An "off" copied from Algo 1's settings is replaced.
 - An automated buy that is not filled within 5 s is cancelled. An exit is offered again every 2 s until it is sold.
 - After the first try, an exit may go beyond the "max slippage" setting (up to 10 %), because it must get out.
-- Algo 2 asks for a stop when a rule is saved: Initial Stop, or clearly "no stop".
 
 ## Next steps
 
@@ -117,5 +124,5 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 ## Test files
 
 - Scripts: `e2e/`. A test copy: `sh e2e/setup.sh <name> <backendPort> <webPort>`; several tests: `bash e2e/queue2.sh <queue file>`; report: `node e2e/compare.mjs`.
-- Copies, logs and proof: `C:\Users\pp\p001-e2e-run\` (`evidence` = Round 1, `evidence2` = Round 2).
+- Copies, logs and proof: `C:\Users\pp\p001-e2e-run\` (`evidence` = Round 1, `evidence2` = Round 2, `evidence3` = Algo 2 since 28 Dec 2026).
 - The copies contain links to the real `node_modules`. Remove the links with `cmd /c rmdir` before deleting a copy.

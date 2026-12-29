@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveCandles } from '../hooks/useLiveCandles';
 import { useApi } from '../lib/apiContext';
 import { useKeep, useKeptState, useRestored } from '../lib/keptState';
 import { CandleChart } from './CandleChart';
-import { INTERVAL_SECONDS, applyTickToBar, bucketTime, mergeLiveCandle, sanitizeCandles } from '../lib/indicators';
+import { INTERVAL_SECONDS, mergeLiveCandle } from '../lib/indicators';
 import { reasonText } from '../lib/replayResults';
 import { LtpNote } from './LtpNote';
-import { evaluateHaHoldFromOriginal, haHoldMarkers, haHoldTradesForSymbol } from '../lib/haHoldChartState';
+import { evaluateHaHoldFromOriginal, haHoldMarkers, haHoldTradesForSymbol, inMarketHours } from '../lib/haHoldChartState';
 
 const NO_INDICATORS_OVERRIDE = {
     enabled: {
@@ -51,23 +52,14 @@ const DEFAULT_STRATEGY_RISK = {
 
 const FALLBACK_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
 
-const sameSym = (a, b) => String(a || '').toUpperCase() === String(b || '').toUpperCase();
 const formatTime = (ms) => new Date(ms).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' });
-
-/**
- * A candle of the market hours, 09:15 to 15:30 in India. When the app is opened outside of them, the feed sends an old
- * price, which would be drawn as a candle of that moment.
- */
-const inMarketHours = ({ time }) => {
-    const minutes = Math.floor(((Number(time) + 19_800) % 86_400) / 60);
-    return minutes >= 555 && minutes <= 930;
-};
 
 /** The strike is the nearest one (ATM) or an exact one. Other ways of choosing it from before become ATM. */
 const plainStrike = (selection) => (selection.mode === 'EXACT_STRIKE' ? selection : { ...selection, mode: 'ATM_OFFSET', moneyness: 'ATM' });
 
 const NOT_BUYING_TEXT = {
     DISABLED: 'Algo 2 is OFF',
+    STOP_ALL: 'stopped by STOP ALL',
     PAUSED: 'stopped by Exit All',
     RISK_LOCKED: 'the risk rules have halted trading',
     WAITING_BROKER_SYNC: 'waiting for the broker',
@@ -133,72 +125,12 @@ function Algo2ContractPane({
     initial = null,
     wide = false
 }) {
-    const [allCandles, setCandles] = useState([]);
-    const [lastCandle, setLiveCandle] = useState(null);
+    const symbolTick = symbol ? ticks?.[symbol] ?? null : null;
+    const { candles: allCandles, liveCandle: lastCandle, notice } = useLiveCandles({
+        symbol, interval: 'ONE_MINUTE', exchange, token, tick: symbolTick, subscribeChart, unsubscribeChart, addCandleListener
+    });
     const candles = useMemo(() => allCandles.filter(inMarketHours), [allCandles]);
     const liveCandle = lastCandle && inMarketHours(lastCandle) ? lastCandle : null;
-    const [notice, setNotice] = useState('');
-    const prevSymbolRef = useRef(null);
-    const symbolTick = symbol ? ticks?.[symbol] ?? null : null;
-
-    useEffect(() => {
-        if (!symbol || !subscribeChart || !addCandleListener) {
-            prevSymbolRef.current = null;
-            setCandles([]);
-            setLiveCandle(null);
-            setNotice('');
-            return undefined;
-        }
-        const same = sameSym(prevSymbolRef.current, symbol);
-        prevSymbolRef.current = symbol;
-        subscribeChart(symbol, 'ONE_MINUTE', { exchange: exchange || undefined, symboltoken: token || undefined });
-        if (!same) {
-            setCandles([]);
-            setLiveCandle(null);
-            setNotice(`Loading 1m candles for ${symbol}…`);
-        }
-
-        let alive = true;
-        const removeListener = addCandleListener((event) => {
-            if (!sameSym(event.symbol, symbol) || event.interval !== 'ONE_MINUTE') return;
-            if (event.type === 'candle:update' || event.type === 'candle:final' || event.type === 'chart:update') {
-                setNotice('');
-                if (event.type === 'candle:final') {
-                    setCandles((prev) => mergeLiveCandle(prev, event.candle, 60));
-                }
-                if (event.candle) setLiveCandle(event.candle);
-            } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
-                if (!alive) return;
-                if (Array.isArray(event.candles) && event.candles.length > 0) {
-                    setCandles(sanitizeCandles(event.candles));
-                    setLiveCandle(null);
-                    setNotice('');
-                } else {
-                    setNotice(event.message || '');
-                }
-            }
-        });
-        return () => {
-            alive = false;
-            unsubscribeChart?.(symbol, 'ONE_MINUTE');
-            removeListener();
-        };
-    }, [symbol, token, exchange, subscribeChart, unsubscribeChart, addCandleListener]);
-
-    useEffect(() => {
-        if (!symbol) return;
-        const raw = symbolTick?.tick || symbolTick;
-        const ltp = Number(raw?.ltp || 0);
-        if (!(ltp > 0) || symbolTick?.stale) return;
-        const bucket = bucketTime(raw.exchangeTimestamp || Date.now(), 'ONE_MINUTE');
-        setLiveCandle((prev) => {
-            if (prev && bucket > prev.time) {
-                const closed = prev;
-                queueMicrotask(() => setCandles((rows) => mergeLiveCandle(rows, closed, INTERVAL_SECONDS.ONE_MINUTE)));
-            }
-            return applyTickToBar(prev, ltp, bucket);
-        });
-    }, [symbolTick, symbol]);
 
     const originalBars = useMemo(
         () => mergeLiveCandle(candles, liveCandle, INTERVAL_SECONDS.ONE_MINUTE),
@@ -213,7 +145,7 @@ function Algo2ContractPane({
     );
 
     const priceLines = useMemo(() => {
-        const level = Number(initial?.price || haHoldEval.entryLevel || 0);
+        const level = Number(haHoldEval.entryLevel || 0);
         if (level > 0) {
             return [{
                 price: level,
@@ -224,9 +156,11 @@ function Algo2ContractPane({
             }];
         }
         return [];
-    }, [haHoldEval.entryLevel, initial?.price]);
+    }, [haHoldEval.entryLevel]);
 
-    // The same marks stay the same object, so that the charts are drawn again only when a mark is new.
+    // The original chart shows the market and nothing else. The colours of the rule, the Initial and the marks of the
+    // trades are only on the Heikin-Ashi chart.
+    // The same marks stay the same object, so that the chart is drawn again only when a mark is new.
     const markersKey = JSON.stringify(haHoldMarkers(tradeLog, symbol, misses, initial));
     const markers = useMemo(() => JSON.parse(markersKey), [markersKey]);
 
@@ -258,7 +192,7 @@ function Algo2ContractPane({
                         </span>
                     ) : (
                         <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400">
-                            NO TRADE{initial ? ` · Initial ₹${Number(initial.price).toFixed(2)}` : ''}
+                            NO TRADE
                         </span>
                     )}
                     {ltp > 0 && <span className="text-[11px] font-mono text-slate-300">LTP ₹{ltp.toFixed(2)}</span>}
@@ -267,7 +201,7 @@ function Algo2ContractPane({
 
             <div className={wide ? 'grid gap-3 xl:grid-cols-2' : 'space-y-3'}>
                 <div className="min-w-0 space-y-1">
-                    <div className="px-1 text-[11px] font-bold text-slate-200">Original chart <span className="font-normal text-slate-400">· real prices, Algo 2 trades on these</span></div>
+                    <div className="px-1 text-[11px] font-bold text-slate-200">Original chart <span className="font-normal text-slate-400">· real prices, the trades are made at these</span></div>
                     <CandleChart
                         candles={candles}
                         liveCandle={liveCandle}
@@ -275,14 +209,11 @@ function Algo2ContractPane({
                         feedState={feedState}
                         symbol={symbol}
                         notice={notice}
-                        markers={markers}
-                        priceLines={priceLines}
-                        barColorOverrides={haHoldEval.colorByTime}
                         chartTypeOverride="candle"
                     />
                 </div>
                 <div className="min-w-0 space-y-1">
-                    <div className="px-1 text-[11px] font-bold text-slate-200">Heikin-Ashi <span className="font-normal text-slate-400">· averaged candles, only to look at · green = above the Initial, red = below it</span></div>
+                    <div className="px-1 text-[11px] font-bold text-slate-200">Heikin-Ashi <span className="font-normal text-slate-400">· only to look at · from the Initial on: green = price above it, red = price at it or below it</span></div>
                     <CandleChart
                         candles={candles}
                         liveCandle={liveCandle}
@@ -735,7 +666,7 @@ export function HaHoldPanel({
                         entry={status.activeEntries?.[legKey]}
                         initial={initial}
                         ltp={ltpOf(target.symbol)}
-                        state={isOn ? status.ruleStates?.[legKey] : 'DISABLED'}
+                        state={!isOn ? 'DISABLED' : status.stopAll ? 'STOP_ALL' : status.ruleStates?.[legKey]}
                         note={status.legNotes?.[legKey]?.text}
                     />
                 ))}

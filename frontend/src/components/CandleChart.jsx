@@ -16,6 +16,7 @@ import {
     obvSignal,
     psar,
     rsi,
+    sameBar,
     sma,
     stochastic,
     stochRsi,
@@ -251,7 +252,7 @@ function CandleChartView({
     const chartRef = useRef(null);
     const bagRef = useRef({ price: null, priceKind: null, extras: {} });
     const fitKeyRef = useRef('');
-    const syncRef = useRef({ key: '', length: 0, lastTime: 0 });
+    const syncRef = useRef({ key: '', bars: [], lastTime: 0 }); // what is drawn now
     const layoutRef = useRef('');
     const styleKeyRef = useRef('');
     const hoverFrameRef = useRef(0);
@@ -407,7 +408,7 @@ function CandleChartView({
             chartRef.current = null;
             bagRef.current = { price: null, priceKind: null, extras: {} };
             fitKeyRef.current = '';
-            syncRef.current = { key: '', length: 0, lastTime: 0 };
+            syncRef.current = { key: '', bars: [], lastTime: 0 };
             layoutRef.current = '';
             styleKeyRef.current = '';
         };
@@ -468,16 +469,19 @@ function CandleChartView({
         const holdRangesKey = JSON.stringify(holdRanges || []);
         const overrideKeyStr = barColorOverrides ? Object.keys(barColorOverrides).length : 0;
         const structureKey = `${symbol}|${interval}|${chartType}|${data[0]?.time || 0}|${studyKey(enabled, params)}|${holdDisplayMode || ''}|${holdRangesKey}|${overrideKeyStr}`;
-        // Patch only the last bar when at most one bar was added (Renko can add several at once).
+        // Patch only the last bar when at most one bar was added (Renko can add several at once), and no bar
+        // before it changed: the server can replace a closed candle later on.
         const lastTime = display[display.length - 1]?.time || 0;
+        const drawn = syncRef.current.bars;
         const canLivePatch = !barColorOverrides
             && syncRef.current.key === structureKey
             && bag.priceKind === kind
             && display.length > 0
-            && syncRef.current.length > 0
-            && display.length >= syncRef.current.length
-            && display.length - syncRef.current.length <= 1
-            && lastTime >= syncRef.current.lastTime;
+            && drawn.length > 0
+            && display.length >= drawn.length
+            && display.length - drawn.length <= 1
+            && lastTime >= syncRef.current.lastTime
+            && display.slice(0, -1).every((bar, i) => sameBar(bar, drawn[i]));
         if (kind === 'baseline' && data[0] && !canLivePatch) {
             bag.price.applyOptions({ baseValue: { type: 'price', price: data[0].close } });
         }
@@ -682,7 +686,7 @@ function CandleChartView({
             layoutRef.current = layoutKey;
         }
 
-        syncRef.current = { key: structureKey, length: display.length, lastTime };
+        syncRef.current = { key: structureKey, bars: display, lastTime };
         // Re-zoom on a new symbol / timeframe, or when switching to or from a brick chart (bar count changes).
         const fitKey = `${symbol}|${interval}|${isPriceChart ? chartType : 'time'}|${data[0]?.time || 0}`;
         if (display.length && fitKeyRef.current !== fitKey) {

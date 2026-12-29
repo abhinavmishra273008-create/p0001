@@ -3,7 +3,7 @@ import { apiDelete, apiDownload, apiGet, apiPost, apiUpload } from '../lib/api';
 import { CandleChart } from './CandleChart';
 import { sanitizeCandles } from '../lib/indicators';
 import { simulateRuleOnBars } from '../lib/replaySimulator';
-import { evaluateHaHoldFromOriginal } from '../lib/haHoldChartState';
+import { evaluateHaHoldFromOriginal, inMarketHours } from '../lib/haHoldChartState';
 import {
     eventsAtCursor,
     haHoldChartTrades,
@@ -199,21 +199,20 @@ const SIDE_TITLE = { CE: 'CALL (CE)', PE: 'PUT (PE)' };
 
 /** One contract: its original chart (with the Algo 1 trades) and its Algo 2 chart. */
 function LegCharts({ leg, alone, originalChartType, originalMarkers, showAlgo2, showAlgo2Markers }) {
-    // Algo 2 chart: green from each real buy while the price stays above the cost, red below it,
-    // normal Heikin-Ashi colours everywhere else.
-    const haHoldEval = useMemo(
-        () => evaluateHaHoldFromOriginal(leg.bars, { trades: showAlgo2 ? haHoldChartTrades(leg.algo2Trades) : [] }),
-        [leg, showAlgo2]
-    );
+    // Algo 2 chart: green while the price is above the Initial, red at it or below it. The Initial of a test is only
+    // known from its trades: before the first one the candles have their normal Heikin-Ashi colours.
+    const algo2Bars = useMemo(() => leg.bars.filter(inMarketHours), [leg]);
+    const haHoldEval = useMemo(() => {
+        const trades = showAlgo2 ? haHoldChartTrades(leg.algo2Trades) : [];
+        return evaluateHaHoldFromOriginal(algo2Bars, { trades, initial: trades[0] && { price: trades[0].buyPrice, at: trades[0].buyTime * 1000 } });
+    }, [algo2Bars, leg, showAlgo2]);
     const priceLines = useMemo(() => {
-        const lastTrade = showAlgo2 ? leg.algo2Trades[leg.algo2Trades.length - 1] : null;
-        if (!lastTrade || !(Number(lastTrade.entryPrice) > 0)) return [];
-        const entryPx = Number(lastTrade.initialPoint ?? lastTrade.entryPrice);
-        return [{ price: entryPx, color: '#10b981', lineWidth: 2, lineStyle: 'dashed', title: `Initial ₹${entryPx.toFixed(2)}` }];
-    }, [leg, showAlgo2]);
+        const level = haHoldEval.entryLevel;
+        return level ? [{ price: level, color: '#10b981', lineWidth: 2, lineStyle: 'dashed', title: `Initial ₹${level.toFixed(2)}` }] : [];
+    }, [haHoldEval.entryLevel]);
     const [stateText, stateClass] = {
-        GREEN: [`GREEN (Buy ₹${Number(haHoldEval.entryLevel).toFixed(2)})`, 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'],
-        RED: [`RED (Buy ₹${Number(haHoldEval.entryLevel).toFixed(2)})`, 'border-rose-500/40 bg-rose-500/20 text-rose-300'],
+        GREEN: [`GREEN (Initial ₹${Number(haHoldEval.entryLevel).toFixed(2)})`, 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300'],
+        RED: [`RED (Initial ₹${Number(haHoldEval.entryLevel).toFixed(2)})`, 'border-rose-500/40 bg-rose-500/20 text-rose-300'],
         AT_COST: ['AT COST', 'border-slate-600 bg-slate-800 text-slate-200']
     }[haHoldEval.state] || ['NO TRADE', 'border-slate-700 bg-slate-900 text-slate-400'];
 
@@ -239,10 +238,10 @@ function LegCharts({ leg, alone, originalChartType, originalMarkers, showAlgo2, 
             <div className="space-y-1.5 rounded-lg border border-cyan-500/30 bg-slate-950/70 p-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px]">
                     <span className="font-bold text-cyan-300">Algo 2 Chart <span className="font-normal text-slate-400">(1m Heikin-Ashi)</span></span>
-                    <span className="text-[10px] text-emerald-300">Green = above the cost, red = below it</span>
+                    <span className="text-[10px] text-emerald-300">Green = above the Initial, red = at it or below it</span>
                 </div>
                 <CandleChart
-                    candles={leg.bars}
+                    candles={algo2Bars}
                     liveCandle={null}
                     interval="ONE_MINUTE"
                     symbol={`${leg.symbol} (REPLAY)`}

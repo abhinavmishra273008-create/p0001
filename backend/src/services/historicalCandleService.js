@@ -206,8 +206,8 @@ export class HistoricalCandleService {
     }
 
     /**
-     * A contract whose ticks started in the middle of a minute has candles that miss their beginning. One
-     * request for its 1-minute candles, right after that minute, completes those of every timeframe.
+     * A contract whose ticks started in the middle of a minute has candles that miss their beginning, and none for the
+     * minutes before. One request for its 1-minute candles, right after that minute, completes those of every timeframe.
      */
     planRepair(symbol, attempt = 1) {
         if (!this.wanted.has(symbol) || this.repairs.has(symbol) || attempt > REPAIR_ATTEMPTS) return;
@@ -235,7 +235,10 @@ export class HistoricalCandleService {
         }), { retryable: true, priority: BROKER_PRIORITY.chart, dedupeKey: `repair:${exchange}:${symboltoken}:${fetchedAt}` });
         const minutes = this.normalizeBrokerCandles(response?.data);
         for (const interval of intervals) {
-            this.candleAggregator.completeFromBroker(symbol, interval, aggregateCandles(minutes, interval), fetchedAt);
+            const candles = aggregateCandles(minutes, interval);
+            const running = getBucketTimestamp(fetchedAt, interval);
+            this.candleAggregator.seedFromHistory(symbol, interval, candles.filter((bar) => bar.time < running));
+            this.candleAggregator.completeFromBroker(symbol, interval, candles, fetchedAt);
         }
         logInfo('Candles that missed ticks were completed with the candles of the broker', { symbol, intervals });
     }

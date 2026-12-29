@@ -104,7 +104,8 @@ export function useLiveCandles({
                     paintFrame = 0;
                     const next = pending;
                     pending = null;
-                    if (next && !sameBar(liveRef.current, next)) setLive(next);
+                    // Also when only its status is new: a price that comes late must not change a closed bar.
+                    if (next && !(sameBar(liveRef.current, next) && liveRef.current.status === next.status)) setLive(next);
                 });
             } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
                 switchingRef.current = false;
