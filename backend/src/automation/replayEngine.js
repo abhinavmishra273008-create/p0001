@@ -24,7 +24,7 @@ import { BrokerRouter } from '../broker/brokerAdapter.js';
 import { OrderFillTracker } from '../services/orderFillTracker.js';
 import { RiskManagementService } from '../services/riskManagementService.js';
 import { InstrumentMasterService } from '../services/instrumentMasterService.js';
-import { CandleAggregator } from '../stream/candleAggregator.js';
+import { CandleAggregator, joinBars } from '../stream/candleAggregator.js';
 import { AutomationPipeline } from './automationPipeline.js';
 import { cloneDefaultIndicatorSettings } from '../../../shared/indicators/defaults.js';
 import { candleDirection } from '../../../shared/indicators/candleColor.js';
@@ -239,7 +239,10 @@ export async function runReplay({
         pipeline.on('candle:mismatch', (m) => out.mismatches.push(m));
 
         for (const [symbol, bars] of Object.entries(seedHistory || {})) {
-            if (Array.isArray(bars) && bars.length) aggregator.seedFromHistory(symbol, 'ONE_MINUTE', bars);
+            if (!Array.isArray(bars) || !bars.length) continue;
+            for (const interval of new Set(['ONE_MINUTE', ...ruleStore.rules.map((rule) => rule.timeframe)])) {
+                aggregator.seedFromHistory(symbol, interval, joinBars(bars, interval));
+            }
         }
         await manager.init();
         if (haHold) await haHold.init();

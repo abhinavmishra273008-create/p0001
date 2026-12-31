@@ -6,6 +6,15 @@ const FILTER_LABEL = { supertrend: 'Supertrend', psar: 'Parabolic SAR', hma: 'Hu
 const MODE = { CONFIRM: 'INDICATOR_CANDLE_CONFIRM', NONE: 'RISK_ONLY' };
 export const filterBox = (page, key) => page.locator('label').filter({ hasText: new RegExp(`^\\s*${esc(FILTER_LABEL[key])}Buy / CE`) }).locator('input');
 
+/** "Enter on" / "Exit on", the candle shape and "When", from a mode name of the backend. */
+async function trigger(page, side, { mode, timing }) {
+    const box = page.locator('div.space-y-2').filter({ has: page.getByRole('heading', { name: side === 'entry' ? 'Entry' : 'Exit', exact: true }) }).last();
+    const m = MODE[mode] || mode, candle = /^(CANDLE|NOWICK)_/.test(m);
+    await field(box, side === 'entry' ? 'Enter on' : 'Exit on', 'select').selectOption(candle ? 'CANDLE' : m);
+    if (candle) await field(box, 'Candle', 'select').selectOption(m.startsWith('NOWICK') ? 'NOWICK' : 'NORMAL');
+    if (!['IMMEDIATE', 'RISK_ONLY'].includes(m)) await field(box, 'When', 'select').selectOption(timing || (m.endsWith('_CLOSE') ? 'CLOSE' : 'TICK'));
+}
+
 /** Fill the Algo 1 form for a new rule (`edit`: keep the rule on screen) and press Save & Enable. Returns the app's message. */
 export async function algo1Rule(page, r, { edit = false, save = 'Save & Enable Rule', before } = {}) {
     if (!edit) await page.getByRole('button', { name: '+ Add Symbol / Option Rule' }).click();
@@ -31,6 +40,7 @@ export async function algo1Rule(page, r, { edit = false, save = 'Save & Enable R
     if (r.square) await field(page, 'Auto Square-Off').fill(r.square);
     if (r.lots) await field(page, 'Lots (1 lot', 'input').fill(String(r.lots));
     if (r.max != null) await field(page, 'Max trades per day').fill(String(r.max));
+    if (r.timeframe) await field(page, 'Timeframe (entry', 'select').selectOption(r.timeframe);
     if (r.chart) {
         const [type, a, b] = r.chart.split(/[:/]/);
         await field(page, 'Chart / Candle Type', 'select').selectOption(type);
@@ -39,11 +49,11 @@ export async function algo1Rule(page, r, { edit = false, save = 'Save & Enable R
         if (type === 'pnf') { await field(page, 'P&F box size').fill(a); await page.locator('label').filter({ hasText: /^\s*Reversal \(boxes\)/ }).locator('input').last().fill(b); } // the chart above has a locked field with the same label
     }
     if (r.entry) {
-        await field(page, 'Entry Candle Rule', 'select').selectOption(MODE[r.entry.mode] || r.entry.mode);
+        await trigger(page, 'entry', r.entry);
         if (r.entry.cond) await field(page, 'Entry Indicator Condition', 'select').selectOption(r.entry.cond);
     }
     if (r.exit) {
-        await field(page, 'Exit Mode', 'select').selectOption(MODE[r.exit.mode] || r.exit.mode);
+        await trigger(page, 'exit', r.exit);
         if (r.exit.cond) await field(page, 'Exit Indicator Condition', 'select').selectOption(r.exit.cond);
     }
     if (r.confirm) await field(page, 'Confirm indicator', 'select').selectOption(r.confirm);
@@ -52,8 +62,6 @@ export async function algo1Rule(page, r, { edit = false, save = 'Save & Enable R
     if (r.entry?.wick != null) await wick.nth(0).fill(String(r.entry.wick));
     if (r.exit?.wick != null) await wick.last().fill(String(r.exit.wick));
     if (r.buffer != null) await field(page, 'Anti-Whipsaw Buffer').fill(String(r.buffer));
-    if (r.delaySec != null) await field(page, 'Re-entry delay after exit').fill(String(r.delaySec));
-    if (r.sameCandle) await field(page, 'Allow re-entry on the same candle').check();
     if (r.filterBar) await field(page, 'Filters read', 'select').selectOption(r.filterBar);
     for (const f of r.filters || []) await filterBox(page, f).check();
     await before?.();
@@ -150,14 +158,13 @@ export const SETTING_FIELDS = {
 /** Open a saved Algo 1 rule by clicking its card. */
 export const openRule = (page, symbol) => page.locator('button.text-left', { hasText: symbol }).first().click();
 /** Type indicator settings for the rule on screen and press "Save settings". */
-export async function indicatorSettings(page, ind, values, { live } = {}) {
+export async function indicatorSettings(page, ind, values) {
     const box = page.locator('div.space-y-3').filter({ has: page.getByRole('heading', { name: 'Indicator Settings (used by the automation)' }) }).last();
-    await box.getByText('Act on the live').waitFor();
+    await box.getByRole('button', { name: 'Save settings' }).waitFor();
     for (const [label, v] of ind ? SETTING_FIELDS[ind](values) : []) {
         const f = field(box, label, 'input');
         if (typeof v === 'boolean') await f.setChecked(v); else await f.fill(String(v));
     }
-    if (live != null) await field(box, 'Act on the live', 'input').setChecked(live);
     await box.getByRole('button', { name: 'Save settings' }).click();
     const msg = box.locator('p', { hasText: /Saved\.|not saved|failed|must|error/i }).last();
     await msg.waitFor({ timeout: 10_000 });

@@ -3,28 +3,35 @@ import crypto from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { env } from '../config.js';
 import {
-    evaluateIndicatorCondition,
+    conditionSides,
     IndicatorTracker,
     indicatorReading,
     indicatorSpec,
     sameReading,
     VOLUME_INDICATORS
 } from './indicatorEvaluator.js';
-import { AlgoManager, barOf, waitAtMost } from './algoManager.js';
+import { AlgoManager, barOf, upper, waitAtMost } from './algoManager.js';
 import { candleDirection, isNoWickBar } from '../../../shared/indicators/candleColor.js';
+import { PRICE_CHART_TYPES } from '../../../shared/indicators/chartTypes.js';
 import { isDebugEnabled, logDebug, logInfo, logWarn } from '../logger.js';
 import { istClock } from '../services/istTime.js';
 import { marketableLimitPrice } from '../services/limitPrice.js';
+import { legOptionType } from '../services/ruleContracts.js';
 
-// Indicator state + candle colour on the same bar, read live on every tick and on the close.
+// Indicator state + candle colour on the same bar.
 export const CONFIRM_MODE = 'INDICATOR_CANDLE_CONFIRM';
 const CANDLE_ENTRY_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR', CONFIRM_MODE]);
 const CANDLE_EXIT_MODES = new Set(['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR', CONFIRM_MODE]);
 // Per-rule, per-tick evaluation budget for INDICATOR_CANDLE_CONFIRM (logged when exceeded).
 const CONFIRM_BUDGET_MS = 5;
-// Modes that act only once the candle has closed (a wick can still form while it is live).
-const CLOSE_ENTRY_MODES = new Set(['CANDLE_GREEN_CLOSE']);
-const CLOSE_EXIT_MODES = new Set(['CANDLE_RED_CLOSE']);
+// Candle colour modes say themselves when they act; the other modes have a `timing` (TICK or CLOSE).
+const CLOSE_MODES = new Set(['CANDLE_GREEN_CLOSE', 'CANDLE_RED_CLOSE']);
+const TICK_MODES = new Set(['CANDLE_GREEN_TICK', 'CANDLE_RED_TICK_START']);
+const actsOnClose = (trigger) => CLOSE_MODES.has(trigger?.mode) || (!TICK_MODES.has(trigger?.mode) && trigger?.timing === 'CLOSE');
+// Entries that need the indicator to turn now; one that turned earlier is no signal.
+const TURN_ENTRY_MODES = new Set(['INDICATOR', CONFIRM_MODE]);
+/** An indicator reading with a value (none: too little history). */
+const hasValue = (reading) => Boolean(reading) && (reading.trend != null || Boolean(reading.cloud) || (reading.value != null && reading.ref != null));
 
 // How long the answer to a multi-account signal waits for the fill.
 const SIGNAL_WAIT_MS = 10_000;
@@ -83,9 +90,11 @@ export class CentralSignalManager extends AlgoManager {
         });
         this.executions = new Map();
         this.fingerprintTtlMs = 3000;
-        // `${legKey}:ENTRY|EXIT` -> candle time of the indicator cross already traded, so one
-        // cross on one candle is one trade (live-candle crosses stay true on later ticks).
-        this.consumedCross = new Map();
+        // legKey -> what the indicator of the entry showed last (entryTurn), and whether the one of the
+        // exit was off its exit side since the trade was opened (exitTurn).
+        this.entryTurns = new Map();
+        this.exitTurns = new Map();
+        this.settingsKeys = new WeakMap();
         // INDICATOR_CANDLE_CONFIRM: incremental indicator state per series and settings, and
         // how long each evaluation took (target under CONFIRM_BUDGET_MS per rule per tick).
         this.confirmTrackers = new Map();
@@ -95,7 +104,7 @@ export class CentralSignalManager extends AlgoManager {
     }
 
     startDay() {
-        this.consumedCross.clear();
+        for (const turn of this.entryTurns.values()) turn.last = null;
         this.confirmTrackers.clear();
         this.confirmWarned.clear();
     }
@@ -164,28 +173,14 @@ export class CentralSignalManager extends AlgoManager {
         return symbolOverride || this.getSignalSourceInstrument(rule)?.symbol || rule.tradingsymbol || candle?.symbol || '';
     }
 
-    /** Re-entry delay after an exit: the rule's setting, else 0 for candle rules and 30 s for start-time rules. */
-    reentryDelayMs(rule) {
-        const raw = rule?.reentryDelaySec;
-        const explicit = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
-        const sec = Number.isFinite(explicit) ? explicit : (this.isImmediateEntry(rule) ? 30 : 0);
-        return Math.max(0, sec) * 1000;
-    }
-
-    /** CROSS_ALREADY_TRADED: this indicator cross on this candle already made a trade. */
+    /** Only the daily limit and the pause after a failed order: a rule buys again as soon as its signal is there. */
     reentryBlockReason(rule, legKey, candleTime = null, nowMs = Date.now()) {
-        const reason = super.reentryBlockReason(rule, legKey, candleTime, nowMs);
-        if (reason) return reason;
-        const traded = candleTime !== null && rule.entryTrigger.mode === 'INDICATOR' && this.consumedCross.get(`${legKey}:ENTRY`) === candleTime;
-        return traded ? 'CROSS_ALREADY_TRADED' : null;
+        if (this.maxEntriesReached(rule, legKey)) return 'MAX_ENTRIES';
+        return this.trades.isPausing(legKey, nowMs) ? 'ENTRY_PAUSE' : null;
     }
 
-    tradeOpened(rule, legKey, candle) {
-        if (rule.entryTrigger.mode === 'INDICATOR' && candle) this.consumedCross.set(`${legKey}:ENTRY`, candle.time);
-    }
-
-    tradeClosed(rule, legKey, reason, candle) {
-        if (reason === 'ALGO_EXIT_TRIGGER' && rule.exitTrigger.mode === 'INDICATOR' && candle) this.consumedCross.set(`${legKey}:EXIT`, candle.time);
+    tradeClosed(rule, legKey) {
+        this.exitTurns.delete(legKey);
     }
 
     /** Candle intervals any saved rule listens to (events of other intervals change nothing). */
@@ -202,18 +197,151 @@ export class CentralSignalManager extends AlgoManager {
 
     // ---------------------------------------------------------------- signal evaluation
 
-    evaluateIndicator(rule, candle, mode, isClose = true, symbolOverride = null, conditionOverride = undefined, trace = null) {
-        const indicator = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
-        if (!indicator.useLiveCandle && !isClose) return false;
+    indicatorSettings() {
+        return this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
+    }
+
+    /** The indicator settings as text, to see a change. The risk settings are saved with them but change no signal. */
+    indicatorSettingsKey(settings) {
+        let key = this.settingsKeys.get(settings);
+        if (!key) {
+            key = JSON.stringify({ ...settings, risk: undefined });
+            this.settingsKeys.set(settings, key);
+        }
+        return key;
+    }
+
+    /** The indicator of a trigger on the last bar of `series` and the one before: see conditionSides. */
+    triggerSides(rule, series, mode, direction) {
         const trigger = mode === 'ENTRY' ? rule.entryTrigger : rule.exitTrigger;
-        const { series } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
-        return evaluateIndicatorCondition({
-            condition: conditionOverride ?? trigger?.indicatorCondition,
+        const condition = trigger.indicatorCondition || (mode === 'ENTRY' ? 'SMA_CROSS_UP' : 'SMA_CROSS_DOWN');
+        return conditionSides({
+            condition: direction === 'BEARISH' ? mirrorIndicatorCondition(condition) : condition,
             candles: series,
-            indicatorSettings: indicator,
-            mode,
-            trace
+            indicatorSettings: this.indicatorSettings(),
+            mode
         });
+    }
+
+    /**
+     * Reads the indicators of a rule on every event, also while a leg cannot trade: only so is it known at the
+     * moment of a signal whether the indicator turned just now. The answers stay with the event, because a leg can
+     * be judged on it later (after the exit of the other side, or after an order that was on its way).
+     */
+    readTurns(rule, event) {
+        const turnEntry = TURN_ENTRY_MODES.has(rule.entryTrigger?.mode);
+        const indicatorExit = rule.exitTrigger?.mode === 'INDICATOR';
+        if (!turnEntry && !indicatorExit) return;
+        for (const legKey of this.getLegKeys(rule)) {
+            const symbol = this.getSignalSourceInstrument(rule, legKey)?.symbol;
+            if (upper(symbol) !== event.symbol || !this.isValidCandle(event.candle)) continue;
+            const direction = this.legDirection(rule, this.trades.open.get(legKey)?.optionType || legOptionType(rule, legKey));
+            event.eventMeta.turns ??= new Map();
+            event.eventMeta.turns.set(legKey, {
+                rule,
+                entry: turnEntry ? this.entryTurn(rule, legKey, symbol, direction, event) : null,
+                exit: indicatorExit ? this.exitTurn(rule, legKey, symbol, direction, event) : null
+            });
+        }
+    }
+
+    /**
+     * Did the indicator of the entry turn to the wanted side on this very event? It must have been seen on the
+     * other side: just before in this candle, or on the last closed candle when a new candle starts. An indicator
+     * that is there already when the rule starts to look is no signal, and neither is a turn the leg could not
+     * trade. With INDICATOR_CANDLE_CONFIRM the candle must have its colour as well, in the candle of the turn.
+     */
+    entryTurn(rule, legKey, symbol, direction, { candle, tickMode }) {
+        const settings = this.indicatorSettings();
+        const settingsKey = this.indicatorSettingsKey(settings);
+        let turn = this.entryTurns.get(legKey);
+        const blind = !this.isRuleActive(rule) || !this.historyReady(symbol, rule.timeframe) || this.entryCandleIncomplete(rule, candle, symbol);
+        if (!turn || blind || turn.rule !== rule || turn.symbol !== symbol || turn.settingsKey !== settingsKey) {
+            turn = { rule, symbol, settingsKey, since: Date.now(), last: null };
+            this.entryTurns.set(legKey, turn);
+        }
+        const onClose = actsOnClose(rule.entryTrigger);
+        const { last } = turn;
+        if (blind || (onClose && tickMode) || (last && candle.time < last.candle.time)) return { fires: false, trace: {} };
+
+        const confirm = rule.entryTrigger.mode === CONFIRM_MODE;
+        const trace = {};
+        const seriesOf = (bar) => this.getChartSeriesAndBar(rule, bar, symbol).series;
+        // On the wanted side at the end of these bars? null: no value yet.
+        const sideAt = (series) => {
+            if (!confirm) return this.triggerSides(rule, series, 'ENTRY', direction).now;
+            const { state, reading } = indicatorReading({ indicator: rule.confirmIndicator, candles: series, indicatorSettings: settings });
+            return hasValue(reading) ? state === trace.wantState : null;
+        };
+        let now;
+        let sideBefore;
+        if (confirm) {
+            this.confirmSignal(rule, candle, tickMode, symbol, 'ENTRY', direction, trace);
+            now = hasValue(trace.indicator) ? trace.indicatorOk : null;
+            sideBefore = () => sideAt(seriesOf(candle).slice(0, -1));
+        } else {
+            const sides = this.triggerSides(rule, seriesOf(candle), 'ENTRY', direction);
+            Object.assign(trace, { mode: 'INDICATOR' }, sides.trace);
+            now = sides.now;
+            sideBefore = () => sides.before;
+        }
+
+        const revision = this.candleAggregator?.historyRevision?.(symbol, rule.timeframe) ?? null;
+        const sameCandle = last?.candle.time === candle.time;
+        let before = null;
+        if (sameCandle) {
+            // Past candles that were corrected meanwhile can move the indicator: that is no turn.
+            before = last.revision === revision ? last.side : sideAt(seriesOf(last.candle));
+        } else if (PRICE_CHART_TYPES.includes(rule.chartType)) {
+            // The bar before the last brick is not the candle before this one.
+            before = last ? last.side : null;
+        } else if (last || onClose || candle.time * 1000 >= turn.since) {
+            before = sideBefore();
+        }
+        let turnedAt = null;
+        if (now) turnedAt = before === false ? candle.time : (last?.turnedAt ?? null);
+        const fresh = now === true && turnedAt === candle.time;
+        const met = fresh && (!confirm || trace.candleOk);
+        const fires = met && !(sameCandle && last.met);
+        turn.last = { candle: { ...candle }, revision, side: now, turnedAt, met };
+        return { fires, trace: Object.assign(trace, { turned: fresh, fires }) };
+    }
+
+    /**
+     * Is the indicator on the side of the exit, after it was off it at the entry or since? So an exit needs a turn
+     * during the trade (a trade opened while the indicator is on the exit side already is not sold at once), and it
+     * stays true until the trade is sold.
+     */
+    exitTurn(rule, legKey, symbol, direction, { candle, tickMode }) {
+        if (actsOnClose(rule.exitTrigger) && tickMode) return { fires: false, trace: {} };
+        const { now, trace } = this.triggerSides(rule, this.getChartSeriesAndBar(rule, candle, symbol).series, 'EXIT', direction);
+        const inTrade = this.holdsPosition(legKey);
+        const key = JSON.stringify([
+            symbol, rule.timeframe, rule.chartType, rule.chartParams, rule.exitTrigger.indicatorCondition, direction, this.indicatorSettingsKey(this.indicatorSettings())
+        ]);
+        let turn = this.exitTurns.get(legKey);
+        if (!inTrade) turn = { key, wasOff: false };
+        else if (turn?.key !== key) {
+            // After a restart or a changed rule: read it from the candles since the entry.
+            turn = { key, wasOff: now === true && this.wasOffExitSide(rule, legKey, symbol, direction, candle) };
+        }
+        if (now === false) turn.wasOff = true;
+        // Without the past candles nothing is known yet: read them again on the next event.
+        if (inTrade && !turn.wasOff && !this.historyReady(symbol, rule.timeframe)) this.exitTurns.delete(legKey);
+        else this.exitTurns.set(legKey, turn);
+        return { fires: inTrade && now === true && turn.wasOff, trace: Object.assign({ mode: 'INDICATOR' }, trace) };
+    }
+
+    /** Was the indicator off the exit side on a closed candle, from the one before the entry on? */
+    wasOffExitSide(rule, legKey, symbol, direction, candle) {
+        const enteredAt = this.trades.open.get(legKey)?.enteredAt ?? Date.now();
+        const closed = this.buildIndicatorSeries(symbol, rule.timeframe, candle).slice(0, -1);
+        const entryBar = closed.findLastIndex((bar) => bar.time * 1000 <= enteredAt);
+        for (let i = Math.max(0, entryBar - 1); i < closed.length; i += 1) {
+            const { now } = this.triggerSides(rule, this.chartSeries(rule, closed.slice(0, i + 1)), 'EXIT', direction);
+            if (now === false) return true;
+        }
+        return false;
     }
 
     passesEntryFilters(rule, candle, legKey, symbolOverride = null, direction = 'BULLISH', options = {}) {
@@ -256,10 +384,10 @@ export class CentralSignalManager extends AlgoManager {
 
     /**
      * A candle trigger fires on a bar of the given direction: BULLISH = green (no-wick: open = low),
-     * BEARISH = red (no-wick: open = high). Close modes act only on the closed bar, the rest on ticks.
+     * BEARISH = red (no-wick: open = high). It acts either on the closed bar or on ticks.
      */
-    candleTriggerFires(rule, trigger, closeModes, noWickMode, candle, tickMode, symbolOverride, direction, trace = null) {
-        if (closeModes.has(trigger.mode) !== !tickMode) return false;
+    candleTriggerFires(rule, trigger, noWickMode, candle, tickMode, symbolOverride, direction, trace = null) {
+        if (actsOnClose(trigger) === tickMode) return false;
         const buffer = Math.max(0, Number(trigger.tickBufferPoints || 0));
         const { chartType, activeBar, prevBar } = this.getChartSeriesAndBar(rule, candle, symbolOverride);
         const want = direction !== 'BEARISH' ? 'green' : 'red';
@@ -282,58 +410,43 @@ export class CentralSignalManager extends AlgoManager {
     }
 
     /**
-     * Entry signal. direction BULLISH is the rule as written (CE / stock buy on a green bar);
-     * BEARISH is its mirror for a PE bought on spot candles (red bar, open = high, cross down...).
+     * Does the entry rule fire on this event? direction BULLISH is the rule as written (CE / stock buy on a green
+     * bar); BEARISH is its mirror for a PE bought on spot candles (red bar, open = high, cross down...).
      */
-    evaluateEntry(rule, candle, tickMode, legKey = rule.id, symbolOverride = null, direction = 'BULLISH', trace = null) {
-        if (this.isImmediateEntry(rule)) return true;
-        if (!this.isValidCandle(candle)) return false;
-        const block = this.reentryBlockReason(rule, legKey ?? rule.id, candle.time);
-        if (block === 'SAME_CANDLE' || block === 'CROSS_ALREADY_TRADED') return false;
-        return this.entrySignal(rule, candle, tickMode, symbolOverride, direction, trace);
-    }
-
-    /** Does the entry rule fire on this candle? (No re-entry checks: see reentryBlockReason.) */
-    entrySignal(rule, candle, tickMode, symbolOverride = null, direction = 'BULLISH', trace = null) {
+    entrySignal(rule, candle, tickMode, symbolOverride = null, direction = 'BULLISH', trace = null, legKey = rule.id, eventMeta = null) {
         const trigger = rule.entryTrigger || {};
         if (this.isImmediateEntry(rule)) {
             if (trace) trace.mode = trigger.mode || 'IMMEDIATE';
             return true;
         }
         if (!this.isValidCandle(candle)) return false;
-        if (trigger.mode === CONFIRM_MODE) {
-            return this.confirmSignal(rule, candle, tickMode, symbolOverride, 'ENTRY', direction, trace);
-        }
-        if (trigger.mode === 'INDICATOR') {
-            const condition = direction === 'BEARISH'
-                ? mirrorIndicatorCondition(trigger.indicatorCondition || 'SMA_CROSS_UP')
-                : trigger.indicatorCondition;
-            if (trace) trace.mode = 'INDICATOR';
-            return this.evaluateIndicator(rule, candle, 'ENTRY', !tickMode, symbolOverride, condition, trace);
-        }
-        return this.candleTriggerFires(rule, trigger, CLOSE_ENTRY_MODES, 'NOWICK_GREEN_TICK', candle, tickMode, symbolOverride, direction, trace);
+        if (TURN_ENTRY_MODES.has(trigger.mode)) return this.turnFires(rule, legKey, eventMeta, 'entry', trace);
+        return this.candleTriggerFires(rule, trigger, 'NOWICK_GREEN_TICK', candle, tickMode, symbolOverride, direction, trace);
+    }
+
+    /** What readTurns found on this event. A rule that was saved again since then waits for the next price. */
+    turnFires(rule, legKey, eventMeta, side, trace) {
+        const turns = eventMeta?.turns?.get(legKey);
+        if (turns?.rule !== rule || !turns[side]) return false;
+        if (trace) Object.assign(trace, turns[side].trace);
+        return turns[side].fires;
     }
 
     /**
      * Exit signal for a position taken in `positionDirection`: a BULLISH position (CE / stock)
      * exits on the rule as written (red bar...), a BEARISH one (PE on spot) on its mirror.
      */
-    evaluateExit(rule, candle, tickMode, symbolOverride = null, positionDirection = 'BULLISH', trace = null) {
+    evaluateExit(rule, candle, tickMode, symbolOverride = null, positionDirection = 'BULLISH', trace = null, legKey = rule.id, eventMeta = null) {
         if (!this.usesCandleExit(rule)) return false;
         if (!this.isValidCandle(candle)) return false;
         const trigger = rule.exitTrigger || {};
         if (trigger.mode === CONFIRM_MODE) {
+            if (actsOnClose(trigger) && tickMode) return false;
             return this.confirmSignal(rule, candle, tickMode, symbolOverride, 'EXIT', positionDirection, trace);
         }
-        if (trigger.mode === 'INDICATOR') {
-            const condition = positionDirection === 'BEARISH'
-                ? mirrorIndicatorCondition(trigger.indicatorCondition || 'SMA_CROSS_DOWN')
-                : trigger.indicatorCondition;
-            if (trace) trace.mode = 'INDICATOR';
-            return this.evaluateIndicator(rule, candle, 'EXIT', !tickMode, symbolOverride, condition, trace);
-        }
+        if (trigger.mode === 'INDICATOR') return this.turnFires(rule, legKey, eventMeta, 'exit', trace);
         const barDirection = positionDirection === 'BEARISH' ? 'BULLISH' : 'BEARISH';
-        return this.candleTriggerFires(rule, trigger, CLOSE_EXIT_MODES, 'NOWICK_RED_TICK', candle, tickMode, symbolOverride, barDirection, trace);
+        return this.candleTriggerFires(rule, trigger, 'NOWICK_RED_TICK', candle, tickMode, symbolOverride, barDirection, trace);
     }
 
     /** Incremental tracker for one indicator (with its settings) on one signal series. */
@@ -354,7 +467,7 @@ export class CentralSignalManager extends AlgoManager {
     /**
      * INDICATOR_CANDLE_CONFIRM on this event, read on the bar it carries (the forming candle on
      * a tick, the closed one on a close) of the rule's chart type, with the indicator computed
-     * including that bar. State based: no waiting for a cross or for the candle to close.
+     * including that bar. It reads the states only; entryTurn adds that an entry needs a fresh turn.
      *   ENTRY, direction BULLISH (CE / buy): indicator bullish AND candle green.
      *   ENTRY, direction BEARISH (a PE read from spot candles): indicator bearish AND candle red.
      *   EXIT of a BULLISH position: indicator bearish / candle red, combined by rule.exitLogic;
@@ -365,7 +478,7 @@ export class CentralSignalManager extends AlgoManager {
     confirmSignal(rule, candle, tickMode, symbolOverride, side, direction, trace = null) {
         const started = performance.now();
         const out = trace || {};
-        const settings = this.indicatorStore?.getSettings?.('default', 'default')?.settings || {};
+        const settings = this.indicatorSettings();
         const indicator = rule.confirmIndicator || 'supertrend';
         const symbol = this.signalSymbolFor(rule, candle, symbolOverride);
         Object.assign(out, { mode: CONFIRM_MODE, side });
@@ -490,13 +603,16 @@ export class CentralSignalManager extends AlgoManager {
     }
 
     /**
-     * An INDICATOR_CANDLE_CONFIRM entry / AND-exit not taken while one of its two conditions
-     * holds: log why at debug level on every such tick, and report a SKIP once per candle.
+     * An INDICATOR_CANDLE_CONFIRM entry / AND-exit not taken while one of its two conditions holds, or an entry
+     * whose indicator turned in an earlier candle: log why at debug level on every such tick, and report a SKIP
+     * once per candle.
      */
     reportConfirmWait({ rule, legKey, candle, tickMode, symbolOverride = null, eventMeta = null, trigger }) {
         if (trigger?.mode !== CONFIRM_MODE || trigger.fires || trigger.indicatorOk === undefined) return;
         const logic = trigger.side === 'EXIT' ? trigger.exitLogic : 'AND';
-        if (logic !== 'AND' || trigger.indicatorOk === trigger.candleOk) return;
+        const oldTurn = trigger.side === 'ENTRY' && trigger.indicatorOk && !trigger.turned;
+        if (logic !== 'AND' || (trigger.indicatorOk === trigger.candleOk && !oldTurn)) return;
+        const waitsFor = trigger.indicatorOk ? 'WAITING_FOR_CANDLE' : 'WAITING_FOR_INDICATOR';
         const decision = {
             ruleId: rule.id,
             legKey,
@@ -504,16 +620,11 @@ export class CentralSignalManager extends AlgoManager {
             eventKind: eventMeta?.kind || (tickMode ? 'tick' : 'close'),
             candle: barOf(candle),
             side: trigger.side,
-            reason: trigger.indicatorOk ? 'WAITING_FOR_CANDLE' : 'WAITING_FOR_INDICATOR',
+            reason: oldTurn ? 'INDICATOR_TURNED_EARLIER' : waitsFor,
             trigger
         };
         if (isDebugEnabled()) logDebug(`ALGO ${confirmLogLine({ ...decision, at: Date.now(), action: `NO_${trigger.side}` })}`);
         this.emitSkipOnce(decision);
-    }
-
-    /** PE entry signal on spot candles: the entry rule mirrored. */
-    evaluateBearishSignal(rule, candle, tickMode, symbolOverride = null) {
-        return this.evaluateEntry(rule, candle, tickMode, rule.id, symbolOverride, 'BEARISH');
     }
 
     /** Direction a leg trades the signal candles in: a PE read from spot candles is bearish. */
@@ -560,16 +671,8 @@ export class CentralSignalManager extends AlgoManager {
     /** Check one open leg for a rule exit on this event and place it. Returns the order as a promise, or null. */
     tryLegExit({ rule, legKey, candle, tickMode, signalSymbol, direction, eventMeta }) {
         const trigger = {};
-        if (!this.evaluateExit(rule, candle, tickMode, signalSymbol, direction, trigger)) {
+        if (!this.evaluateExit(rule, candle, tickMode, signalSymbol, direction, trigger, legKey, eventMeta)) {
             this.reportConfirmWait({ rule, legKey, candle, tickMode, symbolOverride: signalSymbol, eventMeta, trigger });
-            return null;
-        }
-        if (rule.exitTrigger?.mode === 'INDICATOR' && candle?.time != null
-            && this.consumedCross.get(`${legKey}:EXIT`) === candle.time) {
-            this.emitSkipOnce({
-                ruleId: rule.id, legKey, symbol: signalSymbol, eventKind: eventMeta.kind, candle: barOf(candle),
-                action: 'BLOCKED', reason: 'CROSS_ALREADY_TRADED', trigger
-            });
             return null;
         }
         if (this.needsMultiBarHistory(rule) && !this.historyReady(signalSymbol, rule.timeframe)) {
@@ -577,6 +680,11 @@ export class CentralSignalManager extends AlgoManager {
             trigger.historyLoaded = false;
         }
         return this.exitLeg(rule, legKey, 'ALGO_EXIT_TRIGGER', { candle, eventMeta, trigger });
+    }
+
+    async processRule(rule, event) {
+        if (this.signalInterval(rule) === event.interval) this.readTurns(rule, event);
+        return super.processRule(rule, event);
     }
 
     async processCandleEvent(event) {

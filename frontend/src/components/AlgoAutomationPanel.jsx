@@ -19,10 +19,6 @@ const DEFAULT_RULE = {
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
     maxEntriesPerDay: 0,
-    // Seconds after an exit before the next entry: 0 for candle rules, 30 for start-time rules.
-    reentryDelaySec: 0,
-    // Off: no new entry on the candle the last exit happened on (candle rules).
-    allowSameCandleReentry: false,
     // Which bar entry filters judge: 'auto' = the bar the signal uses, 'forming', or 'closed'.
     filterBar: 'auto',
     // Indicator + Candle Confirm mode: the indicator whose state must match the candle colour,
@@ -40,8 +36,8 @@ const DEFAULT_RULE = {
         strikePrice: 0
     },
     schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
-    entryTrigger: { mode: 'CANDLE_GREEN_TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
-    exitTrigger: { mode: 'CANDLE_RED_TICK_START', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' },
+    entryTrigger: { mode: 'CANDLE_GREEN_TICK', timing: 'TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
+    exitTrigger: { mode: 'CANDLE_RED_TICK_START', timing: 'TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' },
     // Every enabled filter must agree before the rule enters, e.g. Supertrend red -> no CE entry.
     entryFilters: [],
     // Renko / Line Break / Point & Figure settings (box size 0 = automatic)
@@ -175,48 +171,117 @@ const EXIT_LOGIC_OPTIONS = [
 ];
 const confirmLabel = (value) => CONFIRM_INDICATOR_OPTIONS.find((opt) => opt.value === value)?.label || value;
 
-const ENTRY_MODE_TEXT = {
-    [CONFIRM_MODE]: 'indicator + candle confirm entry',
-    CANDLE_GREEN_TICK: 'green candle (live) entry',
-    CANDLE_GREEN_CLOSE: 'green candle close entry',
-    NOWICK_GREEN_TICK: 'no-wick green candle (live) entry',
-    INDICATOR: 'indicator entry',
-    IMMEDIATE: 'start-time entry'
+const TIMEFRAME_OPTIONS = [
+    { value: 'ONE_MINUTE', label: '1 minute' },
+    { value: 'TWO_MINUTE', label: '2 minutes' },
+    { value: 'THREE_MINUTE', label: '3 minutes' },
+    { value: 'FIVE_MINUTE', label: '5 minutes' },
+    { value: 'TEN_MINUTE', label: '10 minutes' },
+    { value: 'FIFTEEN_MINUTE', label: '15 minutes' },
+    { value: 'THIRTY_MINUTE', label: '30 minutes' },
+    { value: 'ONE_HOUR', label: '1 hour' }
+];
+const timeframeLabel = (rule) => (TIMEFRAME_OPTIONS.find((opt) => opt.value === rule?.timeframe) || TIMEFRAME_OPTIONS[0]).label.replace(/ (\w+?)s?$/, '-$1');
+
+// What a trigger obeys. The other modes are the candle modes: normal or no-wick, on the live tick or at the close.
+const CANDLE_MODES = {
+    entry: { TICK: 'CANDLE_GREEN_TICK', CLOSE: 'CANDLE_GREEN_CLOSE', noWick: 'NOWICK_GREEN_TICK' },
+    exit: { TICK: 'CANDLE_RED_TICK_START', CLOSE: 'CANDLE_RED_CLOSE', noWick: 'NOWICK_RED_TICK' }
 };
-const EXIT_MODE_TEXT = {
-    [CONFIRM_MODE]: 'indicator + candle confirm exit',
-    CANDLE_RED_TICK_START: 'red candle (live) exit',
-    CANDLE_RED_CLOSE: 'red candle close exit',
-    NOWICK_RED_TICK: 'no-wick red candle (live) exit',
-    INDICATOR: 'indicator exit',
-    RISK_ONLY: 'risk/time exit'
+const BASIS_OPTIONS = {
+    entry: [
+        { value: 'CANDLE', label: 'Graph only (candle colour)' },
+        { value: 'INDICATOR', label: 'Indicator only' },
+        { value: CONFIRM_MODE, label: 'Graph + indicator (both)' },
+        { value: 'IMMEDIATE', label: 'Start time (no candle, no indicator)' }
+    ],
+    exit: [
+        { value: 'CANDLE', label: 'Graph only (candle colour)' },
+        { value: 'INDICATOR', label: 'Indicator only' },
+        { value: CONFIRM_MODE, label: 'Graph + indicator' },
+        { value: 'RISK_ONLY', label: 'Risk Management / Square-Off only' }
+    ]
+};
+const basisOf = (side, mode) => (BASIS_OPTIONS[side].some((opt) => opt.value === mode) ? mode : 'CANDLE');
+const atClose = (trigger) => {
+    if (['CANDLE_GREEN_CLOSE', 'CANDLE_RED_CLOSE'].includes(trigger?.mode)) return true;
+    if (['CANDLE_GREEN_TICK', 'CANDLE_RED_TICK_START'].includes(trigger?.mode)) return false;
+    return trigger?.timing === 'CLOSE';
 };
 
-/** e.g. "green candle (live) entry · red candle (live) exit" */
+/** The trigger with another basis, candle shape or timing; what is not given stays as it is. */
+function withTrigger(side, trigger, { basis = basisOf(side, trigger.mode), noWick = trigger.mode === CANDLE_MODES[side].noWick, timing = atClose(trigger) ? 'CLOSE' : 'TICK' }) {
+    const candleMode = CANDLE_MODES[side][noWick ? 'noWick' : timing];
+    return { ...trigger, timing, mode: basis === 'CANDLE' ? candleMode : basis };
+}
+
+/** What the trigger obeys, on which candle shape, and when it acts. */
+function TriggerFields({ rule, updateRuleField, side }) {
+    const field = `${side}Trigger`;
+    const trigger = rule[field];
+    const basis = basisOf(side, trigger.mode);
+    const change = (next) => updateRuleField((current) => ({ ...current, [field]: withTrigger(side, current[field], next) }));
+    const [colour, noWickText] = side === 'entry' ? ['Green', 'open = low, close = high'] : ['Red', 'open = high, close = low'];
+    return (
+        <>
+            <label className="block text-[11px] text-slate-400">{side === 'entry' ? 'Enter on' : 'Exit on'}
+                <select value={basis} onChange={(event) => change({ basis: event.target.value })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                    {BASIS_OPTIONS[side].map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                </select>
+            </label>
+            {basis === 'CANDLE' && (
+                <label className="block text-[11px] text-slate-400">Candle
+                    <select value={trigger.mode === CANDLE_MODES[side].noWick ? 'NOWICK' : 'NORMAL'} onChange={(event) => change({ noWick: event.target.value === 'NOWICK' })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                        <option value="NORMAL">{colour} candle</option>
+                        <option value="NOWICK">{colour} candle with no wicks ({noWickText})</option>
+                    </select>
+                </label>
+            )}
+            {!['IMMEDIATE', 'RISK_ONLY'].includes(basis) && (
+                <label className="block text-[11px] text-slate-400">When
+                    <select value={atClose(trigger) ? 'CLOSE' : 'TICK'} onChange={(event) => change({ timing: event.target.value })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                        <option value="TICK">At once, on the live tick</option>
+                        <option value="CLOSE">When the {timeframeLabel(rule)} candle closes</option>
+                    </select>
+                </label>
+            )}
+        </>
+    );
+}
+
+function triggerText(side, trigger) {
+    if (trigger?.mode === 'IMMEDIATE') return 'start-time entry';
+    if (trigger?.mode === 'RISK_ONLY') return 'risk/time exit';
+    const colour = side === 'entry' ? 'green' : 'red';
+    const what = { INDICATOR: 'indicator', [CONFIRM_MODE]: 'candle + indicator' }[trigger?.mode]
+        || `${trigger?.mode === CANDLE_MODES[side].noWick ? 'no-wick ' : ''}${colour} candle`;
+    return `${what} ${side} (${atClose(trigger) ? 'candle close' : 'live'})`;
+}
+
+/** e.g. "5-minute · green candle entry (live) · red candle exit (live)" */
 function modeSummary(rule) {
-    const entry = ENTRY_MODE_TEXT[rule?.entryTrigger?.mode] || ENTRY_MODE_TEXT.CANDLE_GREEN_TICK;
-    const exit = EXIT_MODE_TEXT[rule?.exitTrigger?.mode] || EXIT_MODE_TEXT.CANDLE_RED_TICK_START;
-    return `${entry} · ${exit}`;
+    return [timeframeLabel(rule), triggerText('entry', rule?.entryTrigger), triggerText('exit', rule?.exitTrigger)].join(' · ');
 }
 
 function scanningText(rule) {
+    const candle = `${timeframeLabel(rule)} candle`;
+    const when = atClose(rule?.entryTrigger) ? `, checked when the ${candle} closes` : ', live';
     switch (rule?.entryTrigger?.mode) {
-        case 'IMMEDIATE': return 'Entering at next live price (re-entry delay applies after an exit)';
-        case 'CANDLE_GREEN_CLOSE': return 'Waiting for a 1-minute candle to close green';
-        case 'NOWICK_GREEN_TICK': return 'Waiting for a live green candle with no wicks (open = low, close = high)';
-        case 'INDICATOR': return 'Waiting for the entry indicator signal';
-        case CONFIRM_MODE: return `Waiting for ${confirmLabel(rule.confirmIndicator || 'supertrend')} bullish and a green candle on the same tick`;
-        default: return 'Waiting for a green 1-minute candle (enters on the live tick)';
+        case 'IMMEDIATE': return 'Entering at the next live price';
+        case 'NOWICK_GREEN_TICK': return `Waiting for a green ${candle} with no wicks (open = low, close = high)${when}`;
+        case 'INDICATOR': return `Waiting for the entry indicator to turn on the ${candle}s${when}`;
+        case CONFIRM_MODE: return `Waiting for ${confirmLabel(rule.confirmIndicator || 'supertrend')} to turn bullish on a green ${candle}${when}`;
+        default: return `Waiting for a green ${candle}${when}`;
     }
 }
 
 function holdText(rule) {
     const squareOff = `${rule?.schedule?.squareOffTime || '15:15'} square-off`;
+    const when = atClose(rule?.exitTrigger) ? `when the ${timeframeLabel(rule)} candle closes` : 'live tick';
     switch (rule?.exitTrigger?.mode) {
         case 'RISK_ONLY': return `hold until risk rules or ${squareOff}`;
-        case 'CANDLE_RED_CLOSE': return `exits on a red candle close, risk rules or ${squareOff}`;
-        case 'NOWICK_RED_TICK': return `exits on a live red candle with no wicks (open = high, close = low), risk rules or ${squareOff}`;
-        case 'INDICATOR': return `exits on the indicator signal, risk rules or ${squareOff}`;
+        case 'NOWICK_RED_TICK': return `exits on a red candle with no wicks (open = high, close = low; ${when}), risk rules or ${squareOff}`;
+        case 'INDICATOR': return `exits on the indicator signal (${when}), risk rules or ${squareOff}`;
         case CONFIRM_MODE: {
             const name = confirmLabel(rule.confirmIndicator || 'supertrend');
             const how = {
@@ -224,9 +289,9 @@ function holdText(rule) {
                 INDICATOR_ONLY: `${name} bearish`,
                 CANDLE_ONLY: 'a red candle'
             }[rule.exitLogic] || `${name} bearish and a red candle`;
-            return `exits on ${how} (live tick), risk rules or ${squareOff}`;
+            return `exits on ${how} (${when}), risk rules or ${squareOff}`;
         }
-        default: return `exits on a red candle (live tick), risk rules or ${squareOff}`;
+        default: return `exits on a red candle (${when}), risk rules or ${squareOff}`;
     }
 }
 
@@ -249,7 +314,7 @@ function ConfirmIndicatorField({ rule, updateRuleField, side }) {
             </select>
             <span className="mt-0.5 block text-[10px] text-slate-500">
                 {side === 'entry'
-                    ? `Enters the moment ${chosen.label} is ${chosen.bull} and the live candle is green, on the same tick (no waiting for a cross or the close).`
+                    ? `Enters when ${chosen.label} has just turned (${chosen.bull}) and the candle of that turn is green. If it was so already, the rule waits for the next turn.`
                     : `Exit reads ${chosen.label}: bearish = ${chosen.bear}.`}
                 {' '}Equal values or too little history count as neither side; a doji candle is neither green nor red.
             </span>
@@ -1465,29 +1530,6 @@ export function AlgoAutomationPanel({
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
                         />
                     </label>
-                    <label className="block text-[11px] text-slate-400">Re-entry delay after exit (sec)
-                        <input
-                            type="number"
-                            min="0"
-                            step="5"
-                            value={rule.reentryDelaySec ?? (rule.entryTrigger.mode === 'IMMEDIATE' ? 30 : 0)}
-                            onChange={(event) => updateRuleField((current) => ({ ...current, reentryDelaySec: Math.max(0, parseInt(event.target.value, 10) || 0) }))}
-                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                        />
-                        <span className="mt-0.5 block text-[10px] text-slate-500">Applies to every entry mode. 0 = the next tick that meets the rule.</span>
-                    </label>
-                    <label className="flex items-start gap-2 text-[11px] text-slate-400">
-                        <input
-                            type="checkbox"
-                            className="mt-0.5"
-                            checked={Boolean(rule.allowSameCandleReentry)}
-                            onChange={(event) => updateRuleField((current) => ({ ...current, allowSameCandleReentry: event.target.checked }))}
-                        />
-                        <span>
-                            Allow re-entry on the same candle as the exit
-                            <span className="block text-[10px] text-slate-500">Off: after an exit, a candle rule waits for the next candle. An indicator cross still trades once per candle.</span>
-                        </span>
-                    </label>
                 </div>
 
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
@@ -1504,6 +1546,11 @@ export function AlgoAutomationPanel({
                             </select>
                         </label>
                     )}
+                    <label className="block text-[11px] text-slate-400">Timeframe (entry, exit, indicators and filters)
+                        <select value={rule.timeframe || 'ONE_MINUTE'} onChange={(event) => updateRuleField((current) => ({ ...current, timeframe: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                            {TIMEFRAME_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                        </select>
+                    </label>
                     <label className="block text-[11px] text-slate-400">Chart / Candle Type
                         <select value={rule.chartType || 'candle'} onChange={(event) => updateRuleField((current) => ({ ...current, chartType: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             {CHART_TYPE_OPTIONS.map((ct) => (
@@ -1547,22 +1594,7 @@ export function AlgoAutomationPanel({
                             </p>
                         </div>
                     )}
-                    <label className="block text-[11px] text-slate-400">Entry Candle Rule
-                        <select value={rule.entryTrigger.mode} onChange={(event) => updateRuleField((current) => {
-                            // Keep the re-entry delay at the new mode's default unless it was changed by hand.
-                            const oldDefault = current.entryTrigger.mode === 'IMMEDIATE' ? 30 : 0;
-                            const newDefault = event.target.value === 'IMMEDIATE' ? 30 : 0;
-                            const delay = (current.reentryDelaySec ?? oldDefault) === oldDefault ? newDefault : current.reentryDelaySec;
-                            return { ...current, reentryDelaySec: delay, entryTrigger: { ...current.entryTrigger, mode: event.target.value } };
-                        })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                            <option value="CANDLE_GREEN_TICK">Live Forming Green Candle (Tick)</option>
-                            <option value="CANDLE_GREEN_CLOSE">Green Candle Close</option>
-                            <option value="NOWICK_GREEN_TICK">Live No-Wick Green Candle (open = low, close = high)</option>
-                            <option value="INDICATOR">Configured Indicator Signal</option>
-                            <option value={CONFIRM_MODE}>Indicator + Candle Confirm (live state)</option>
-                            <option value="IMMEDIATE">Buy at Start Time (no candle)</option>
-                        </select>
-                    </label>
+                    <TriggerFields rule={rule} updateRuleField={updateRuleField} side="entry" />
                     {rule.entryTrigger.mode === CONFIRM_MODE && (
                         <ConfirmIndicatorField rule={rule} updateRuleField={updateRuleField} side="entry" />
                     )}
@@ -1573,6 +1605,7 @@ export function AlgoAutomationPanel({
                                     <option key={opt.value} value={opt.value}>{opt.label}</option>
                                 ))}
                             </select>
+                            <span className="mt-0.5 block text-[10px] text-slate-500">Enters only when the indicator turns now. If it was so already, the rule waits for the next turn.</span>
                         </label>
                     )}
 
@@ -1583,22 +1616,13 @@ export function AlgoAutomationPanel({
                         </label>
                     )}
                     <p className="text-[10px] leading-snug text-slate-500">
-                        Candle rules read live 1-minute candles of this chart type. The rule and Risk Management decide every trade.
+                        Entry, exit, indicators and filters all read the {timeframeLabel(rule)} candles of this chart type. After an exit the rule can enter again at once, also in the same candle.
                     </p>
                 </div>
 
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-                    <h3 className="text-xs font-bold text-slate-300">Exit Candle Rule</h3>
-                    <label className="block text-[11px] text-slate-400">Exit Mode
-                        <select value={rule.exitTrigger.mode} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, mode: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                            <option value="CANDLE_RED_TICK_START">Live Forming Red Candle (Tick)</option>
-                            <option value="CANDLE_RED_CLOSE">Red Candle Close</option>
-                            <option value="NOWICK_RED_TICK">Live No-Wick Red Candle (open = high, close = low)</option>
-                            <option value="INDICATOR">Configured Indicator Signal</option>
-                            <option value={CONFIRM_MODE}>Indicator + Candle Confirm (live state)</option>
-                            <option value="RISK_ONLY">Risk Management / Square-Off only</option>
-                        </select>
-                    </label>
+                    <h3 className="text-xs font-bold text-slate-300">Exit</h3>
+                    <TriggerFields rule={rule} updateRuleField={updateRuleField} side="exit" />
                     {rule.exitTrigger.mode === CONFIRM_MODE && rule.entryTrigger.mode !== CONFIRM_MODE && (
                         <ConfirmIndicatorField rule={rule} updateRuleField={updateRuleField} side="exit" />
                     )}
@@ -1612,7 +1636,7 @@ export function AlgoAutomationPanel({
                                 {EXIT_LOGIC_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
                             </select>
                             <span className="mt-0.5 block text-[10px] text-slate-500">
-                                For a CE / buy. A PE read from spot candles uses the mirror (indicator bullish / green candle). Checked on every tick.
+                                For a CE / buy. A PE read from spot candles uses the mirror (indicator bullish / green candle).
                             </span>
                         </label>
                     )}

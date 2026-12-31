@@ -67,7 +67,7 @@ function orderDelays(eventMeta, { orderSentAt, orderSentPerf }) {
 
 /**
  * An algo says when to buy and when to sell:
- *   entrySignal(rule, candle, tickMode, symbol, direction, trigger, legKey)   does its entry rule fire on this candle?
+ *   entrySignal(rule, candle, tickMode, symbol, direction, trigger, legKey, eventMeta)   does its entry rule fire on this candle?
  *   tryLegExit(check)                    sells an open trade on a candle event if a rule says so
  *   sendStatus(event, riskReason)        tells the screens
  *   logDecision(decision)                writes an entry, an exit or a skipped entry to the log
@@ -690,33 +690,24 @@ export class AlgoManager extends EventEmitter {
     getChartSeriesAndBar(rule, candle, symbolOverride = null) {
         const symbol = symbolOverride || this.getSignalSourceInstrument(rule)?.symbol || rule.tradingsymbol || candle?.symbol;
         const rawSeries = this.buildIndicatorSeries(symbol, rule.timeframe, candle);
-        const chartType = String(rule.chartType || 'candle').toLowerCase();
-        // Renko / Line Break / Point & Figure: the rule reads bricks, lines or columns
-        // (green = up, red = down) built from the same candles the chart uses.
-        const priceBars = rawSeries.length > 0 ? priceChartBars(rawSeries, chartType, rule.chartParams) : null;
-        if (priceBars) {
-            return {
-                chartType,
-                series: priceBars,
-                activeBar: priceBars[priceBars.length - 1] || null,
-                prevBar: priceBars.length >= 2 ? priceBars[priceBars.length - 2] : null
-            };
-        }
-        if (chartType === 'heikin' && rawSeries.length > 0) {
-            const haSeries = this.toHeikinAshiSeries(rawSeries);
-            return {
-                chartType,
-                series: haSeries,
-                activeBar: haSeries[haSeries.length - 1],
-                prevBar: haSeries.length >= 2 ? haSeries[haSeries.length - 2] : null
-            };
-        }
+        const series = this.chartSeries(rule, rawSeries);
         return {
-            chartType,
-            series: rawSeries,
-            activeBar: candle,
-            prevBar: rawSeries.length >= 2 ? rawSeries[rawSeries.length - 2] : null
+            chartType: String(rule.chartType || 'candle').toLowerCase(),
+            series,
+            activeBar: series === rawSeries ? candle : (series.at(-1) ?? null),
+            prevBar: series.at(-2) ?? null
         };
+    }
+
+    /**
+     * These candles as the bars of the rule's chart type. Renko / Line Break / Point & Figure: the rule reads
+     * bricks, lines or columns (green = up, red = down) built from the same candles the chart uses.
+     */
+    chartSeries(rule, candles) {
+        if (candles.length === 0) return candles;
+        const chartType = String(rule.chartType || 'candle').toLowerCase();
+        return priceChartBars(candles, chartType, rule.chartParams)
+            || (chartType === 'heikin' ? this.toHeikinAshiSeries(candles) : candles);
     }
 
     /**
@@ -1013,6 +1004,12 @@ export class AlgoManager extends EventEmitter {
         return this.ruleStates.get(legKey) === 'SCANNING_GREEN_ENTRY' ? this.tryLegEntry(check) : null;
     }
 
+    /** Its first ticks were missed: the rule would judge a wrong candle. The broker's candle completes it soon. */
+    entryCandleIncomplete(rule, candle, symbol) {
+        return Boolean(this.historicalCandleService && (this.usesCandleEntry(rule) || this.hasEntryFilters(rule))
+            && (candle?.partial || (this.entryNeedsHistory(rule) && this.candleAggregator?.isPartial?.(symbol, rule.timeframe))));
+    }
+
     /**
      * Check one scanning leg for an entry on this event and place it. Order of checks:
      * history loaded -> entry rule fires -> re-entry settings -> entry filters -> order.
@@ -1026,14 +1023,12 @@ export class AlgoManager extends EventEmitter {
             this.emitSkipOnce({ ...base, reason: 'HISTORY_NOT_LOADED' });
             return null;
         }
-        // Its first ticks were missed: the rule would judge a wrong candle. The broker's candle completes it soon.
-        if (this.historicalCandleService && (this.usesCandleEntry(rule) || this.hasEntryFilters(rule))
-            && (candle?.partial || (this.entryNeedsHistory(rule) && this.candleAggregator?.isPartial?.(signalSymbol, rule.timeframe)))) {
+        if (this.entryCandleIncomplete(rule, candle, signalSymbol)) {
             this.emitSkipOnce({ ...base, reason: 'CANDLE_INCOMPLETE', text: 'The app did not see this candle from its start. Entries wait for the candle of the broker.' });
             return null;
         }
         const trigger = {};
-        if (!this.entrySignal(rule, candle, tickMode, signalSymbol, direction, trigger, legKey)) {
+        if (!this.entrySignal(rule, candle, tickMode, signalSymbol, direction, trigger, legKey, eventMeta)) {
             this.noEntrySignal(check, trigger);
             return null;
         }

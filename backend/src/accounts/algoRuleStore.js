@@ -5,22 +5,18 @@ import { LATEST_END, LATEST_END_MCX, scheduleErrors, usableSchedule } from './ru
 import { writeFileAtomic } from '../services/atomicFile.js';
 import { sanitizeChartParams } from '../../../shared/indicators/chartTypes.js';
 
-// v4: candle entry/exit modes are back. `timeframe` is fixed to ONE_MINUTE so it
-// never changes how a rule trades; the chart has its own view switch. IMMEDIATE entry (buy at start time)
-// and RISK_ONLY exit (hold until SL / CTC / profit lock / square-off) stay as options.
-// v5: re-entry gaps are settings for every mode: reentryDelaySec (default 0 for candle rules,
-// 30 s for start-time rules), allowSameCandleReentry, and filterBar (which bar filters judge).
-// v4 files kept candle rules' saved delay unused, so it migrates to 0 to trade as before.
-// INDICATOR_CANDLE_CONFIRM (entry and exit mode) adds confirmIndicator and exitLogic; older
-// files simply get their defaults, so the version stays 5.
+// `timeframe` is the candle everything in a rule reads: entry, exit, filters and indicators.
+// IMMEDIATE entry (buy at start time) and RISK_ONLY exit (hold until SL / CTC / profit lock /
+// square-off) read no candles. INDICATOR_CANDLE_CONFIRM uses confirmIndicator and exitLogic.
+// Fields an older file lacks get their defaults, and fields that are gone are dropped.
 const STORE_VERSION = 5;
 
 export const FILTER_BARS = ['auto', 'forming', 'closed'];
 
-/** Re-entry delay when a rule does not set one: candle rules none, start-time rules 30 s. */
-export function defaultReentryDelaySec(entryMode) {
-    return entryMode === 'IMMEDIATE' ? 30 : 0;
-}
+/** The candles a rule can read. */
+export const TIMEFRAMES = ['ONE_MINUTE', 'TWO_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'THIRTY_MINUTE', 'ONE_HOUR'];
+/** When an indicator, "both" or no-wick trigger acts: on every price, or once the candle has closed. */
+export const TIMINGS = ['TICK', 'CLOSE'];
 
 export const CONFIRM_MODE = 'INDICATOR_CANDLE_CONFIRM';
 export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR', CONFIRM_MODE, 'IMMEDIATE'];
@@ -80,8 +76,6 @@ export const DEFAULT_ALGO_RULE = {
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
     maxEntriesPerDay: 0,
-    reentryDelaySec: 0,
-    allowSameCandleReentry: false,
     filterBar: 'auto',
     // INDICATOR_CANDLE_CONFIRM: the indicator whose state must agree with the candle colour,
     // and how its exit combines the two (see EXIT_LOGICS).
@@ -104,11 +98,13 @@ export const DEFAULT_ALGO_RULE = {
     },
     entryTrigger: {
         mode: 'CANDLE_GREEN_TICK',
+        timing: 'TICK',
         tickBufferPoints: 0,
         indicatorCondition: 'SMA_CROSS_UP'
     },
     exitTrigger: {
         mode: 'CANDLE_RED_TICK_START',
+        timing: 'TICK',
         tickBufferPoints: 0,
         indicatorCondition: 'SMA_CROSS_DOWN'
     }
@@ -156,7 +152,9 @@ export class AlgoRuleStore {
         normalized.enabled = Boolean(normalized.enabled);
         normalized.lots = Math.max(1, Math.floor(Number(normalized.lots) || 1));
         normalized.maxEntriesPerDay = Math.max(0, Math.floor(Number(normalized.maxEntriesPerDay) || 0));
-        normalized.allowSameCandleReentry = rule.allowSameCandleReentry === true;
+        // Waits between two trades of older versions: a rule buys again as soon as its signal is there.
+        delete normalized.reentryDelaySec;
+        delete normalized.allowSameCandleReentry;
         normalized.filterBar = FILTER_BARS.includes(rule.filterBar) ? rule.filterBar : 'auto';
         normalized.confirmIndicator = CONFIRM_INDICATORS.includes(rule.confirmIndicator) ? rule.confirmIndicator : DEFAULT_ALGO_RULE.confirmIndicator;
         normalized.exitLogic = EXIT_LOGICS.includes(rule.exitLogic) ? rule.exitLogic : DEFAULT_ALGO_RULE.exitLogic;
@@ -178,12 +176,9 @@ export class AlgoRuleStore {
         if (!EXIT_MODES.includes(normalized.exitTrigger.mode)) normalized.exitTrigger.mode = DEFAULT_ALGO_RULE.exitTrigger.mode;
         // Spot-candle CE/PE flipping needs a candle entry; a start-time entry trades the contracts.
         if (normalized.entryTrigger.mode === 'IMMEDIATE') normalized.signalSource = 'CONTRACT';
-        // After the entry mode is final: the delay's default depends on it.
-        const rawDelay = rule.reentryDelaySec;
-        const delay = rawDelay === null || rawDelay === undefined || rawDelay === '' ? NaN : Number(rawDelay);
-        normalized.reentryDelaySec = Number.isFinite(delay)
-            ? Math.min(3600, Math.max(0, Math.floor(delay)))
-            : defaultReentryDelaySec(normalized.entryTrigger.mode);
+        for (const trigger of [normalized.entryTrigger, normalized.exitTrigger]) {
+            if (!TIMINGS.includes(trigger.timing)) trigger.timing = 'TICK';
+        }
         normalized.entryTrigger.tickBufferPoints = Math.max(0, Number(normalized.entryTrigger.tickBufferPoints) || 0);
         normalized.entryTrigger.wickTolerancePoints = Math.max(0, Number(normalized.entryTrigger.wickTolerancePoints) || 0);
         normalized.exitTrigger.wickTolerancePoints = Math.max(0, Number(normalized.exitTrigger.wickTolerancePoints) || 0);
@@ -210,9 +205,7 @@ export class AlgoRuleStore {
             : 0.5;
         sel.strikePrice = Math.max(0, Number(sel.strikePrice) || 0);
 
-        // The timeframe is not a setting: candle rules always read 1-minute candles,
-        // so only the entry/exit rules and risk management decide trades.
-        normalized.timeframe = 'ONE_MINUTE';
+        if (!TIMEFRAMES.includes(normalized.timeframe)) normalized.timeframe = DEFAULT_ALGO_RULE.timeframe;
         return normalized;
     }
 
@@ -221,12 +214,7 @@ export class AlgoRuleStore {
         try {
             const parsed = JSON.parse(await readFile(this.filePath, 'utf8'));
             const rawRules = Array.isArray(parsed?.rules) ? parsed.rules : [];
-            const version = Number(parsed?.version) || 0;
-            this.rules = rawRules.map((rule) => {
-                // Before v5 the delay only applied to start-time rules: candle rules keep trading with none.
-                const candleRule = String(rule?.entryTrigger?.mode || DEFAULT_ALGO_RULE.entryTrigger.mode) !== 'IMMEDIATE';
-                return this.normalizeRule(version < 5 && candleRule ? { ...rule, reentryDelaySec: 0 } : rule);
-            });
+            this.rules = rawRules.map((rule) => this.normalizeRule(rule));
             this.masterEnabled = typeof parsed?.masterEnabled === 'boolean' ? parsed.masterEnabled : true;
             this.entriesPaused = parsed?.entriesPaused === true;
             this.pauseReason = this.entriesPaused ? (parsed?.pauseReason || 'PAUSED') : null;

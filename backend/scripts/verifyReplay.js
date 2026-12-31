@@ -68,6 +68,7 @@ const colour = (c, buffer = 0) => (c.close > c.open + buffer + EPS ? 'green' : c
 function supported(rule) {
     const why = [];
     if (rule.strikeSelection?.enabled) why.push('strike selection');
+    if (rule.timeframe && rule.timeframe !== 'ONE_MINUTE') why.push(`timeframe ${rule.timeframe}`);
     if ((rule.entryFilters || []).some((f) => f.enabled !== false)) why.push('entry filters');
     if (!['candle', 'bar', undefined].includes(rule.chartType)) why.push(`chart type ${rule.chartType}`);
     if (!['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE'].includes(rule.entryTrigger?.mode)) why.push(`entry ${rule.entryTrigger?.mode}`);
@@ -91,8 +92,6 @@ export function derive(ticks, rules) {
         symbol: String(rule.tradingsymbol || '').toUpperCase(),
         state: 'WAITING',
         entries: 0,
-        lastExitAt: null,
-        lastExitCandle: null,
         orders: [],
         buffer: Math.max(0, Number(rule.entryTrigger?.tickBufferPoints || 0)),
         sched: {
@@ -100,7 +99,6 @@ export function derive(ticks, rules) {
             noEntry: hhmm(rule.schedule?.noNewEntryAfter || '14:45'),
             squareOff: hhmm(rule.schedule?.squareOffTime || '15:15')
         },
-        delayMs: Math.max(0, Number(rule.reentryDelaySec ?? (rule.entryTrigger?.mode === 'IMMEDIATE' ? 30 : 0))) * 1000,
         maxEntries: Math.max(0, Number(rule.maxEntriesPerDay || 0))
     }));
 
@@ -123,8 +121,6 @@ export function derive(ticks, rules) {
                 if (!fires) continue;
                 order(leg, 'SELL', t, c.close, 'ALGO_EXIT_TRIGGER', c.time);
                 leg.state = 'SCANNING';
-                leg.lastExitAt = t;
-                leg.lastExitCandle = c.time;
                 // falls through: the same event is checked for an entry
             }
             if (m >= squareOff) { leg.state = 'SQUARED'; continue; }
@@ -138,8 +134,6 @@ export function derive(ticks, rules) {
             const green = colour(c, leg.buffer) === 'green';
             const fires = green && ((mode === 'CANDLE_GREEN_TICK' && tickMode) || (mode === 'CANDLE_GREEN_CLOSE' && !tickMode));
             if (!fires) continue;
-            if (leg.lastExitAt != null && leg.delayMs > 0 && t - leg.lastExitAt < leg.delayMs) continue;
-            if (!leg.rule.allowSameCandleReentry && leg.lastExitCandle === c.time) continue;
             order(leg, 'BUY', t, c.close, 'ENTRY', c.time);
             leg.state = 'IN';
             leg.entries += 1;

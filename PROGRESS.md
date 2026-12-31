@@ -1,6 +1,6 @@
 # Progress
 
-State saved: 29 Dec 2026, after Algo 2 got its rule with one Initial back. Branch `feat/recording-index-ltp-strike-speed` (from `audit/phases-1-6`). There is no SPEC.md.
+State saved: 31 Dec 2026, after the new Algo 1 entry and exit choices. Branch `feat/recording-index-ltp-strike-speed` (from `audit/phases-1-6`). There is no SPEC.md.
 
 ## Done
 
@@ -17,7 +17,7 @@ State saved: 29 Dec 2026, after Algo 2 got its rule with one Initial back. Branc
 The 3 "not tested" have nothing to test any more: a late fill no longer leaves a short position by mistake (the look of a real one is proven by M17), no resting order was left to cancel,
 and the P&L column now says "before charges".
 
-Function checks (`e2e/checks/`): risk 24/24, algo1 34/34, algo2 36/36 and live 4/4, reconcile 14/14.
+Function checks (`e2e/checks/`): risk 24/24, algo1 34/34, algo1turns 13/13, algo2 36/36 and live 4/4, reconcile 14/14.
 Their live parts need an open market. At other times: `node --import ./e2e/checks/at11.mjs e2e/checks/algo1.mjs`.
 
 ## Start / Stop recording (26 Dec 2026, asked for by the user)
@@ -58,6 +58,17 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 - Repaired for all charts and both algos: minutes that the app did not see at all (connection lost, contract given up and asked for again) stayed missing for the whole day. The request that completes the first candle after them now fills them too (`repairCandles` in `historicalCandleService.js`).
 - Repaired in the charts of all screens: a price that came late changed the candle that had just closed, and a closed candle that the server completed later stayed wrong until the page was loaded again (`useLiveCandles.js`, `CandleChart.jsx`).
 - Tested with made-up prices (`e2e/checks/algo2.mjs`: 889 random buys, each as the rule says), every drawn candle of both charts compared, and in the browser with a pretended broker (7 of 7, evidence: `evidence3/morning`). Not tested: the live market, recordings (the user runs those).
+
+## Algo 1: exact entries, timeframe, graph or indicator (31 Dec 2026, asked for by the user)
+
+- Each rule has its own timeframe (1, 2, 3, 5, 10, 15, 30 minutes, 1 hour). Entry, exit, indicators and filters all read it.
+- Entry and exit each choose what they obey: graph only, indicator only, or both; and when: at once on the live tick, or when the candle closes. This replaces the old lists and "Act on the live candle".
+- An indicator entry needs a fresh turn that the app has seen (not green already). A turn that was blocked or missed is not chased. "Both": the indicator turned in this candle and the candle has its colour.
+- An indicator exit fires on a turn at or after the entry. A trade bought while the indicator was red already is sold by it only after it was green and turned red.
+- Removed: the wait for the next candle after an exit, the re-entry delay (start-time rule: 30 s), one cross trade per candle. Old saved values are dropped.
+- Kept: risk rules, STOP ALL, times, lots, max trades, 30 s pause after a refused order, no entry on an incomplete candle or without history, Algo 1 and Algo 2 never on the same contract.
+- Tested: `e2e/checks/algo1.mjs` 34/34, new `algo1turns.mjs` 13/13, algo2 36/36, risk 24/24, reconcile 14/14; in the browser with a pretended broker `e2e/algo1form.mjs` 6/6 (pictures: `p001-e2e-run/a1ui/logs`). Not tested: live market, real account, recordings (the session worker was changed: `joinBars` moved; only its imports were checked).
+- `e2e/a3.mjs`, `a3check.mjs`, `stored.mjs`, `cases.mjs`, `b1.mjs` still expect the old Algo 1 rules (delay, same candle, live candle box). They were not changed.
 
 ## STOP ALL and refresh (29 Dec 2026, asked for by the user)
 

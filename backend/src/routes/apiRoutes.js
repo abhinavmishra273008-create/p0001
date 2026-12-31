@@ -11,7 +11,7 @@ import { isMarketOpen } from '../services/historicalCandleService.js';
 import { marketableLimitPrice } from '../services/limitPrice.js';
 import { extractOptionMeta, parseRecordingMeta, readRecordingBundle, readRecordingContracts } from '../stream/tickRecorder.js';
 import { waitAtMost } from '../accounts/algoManager.js';
-import { DEFAULT_ALGO_RULE } from '../accounts/algoRuleStore.js';
+import { DEFAULT_ALGO_RULE, TIMEFRAMES, TIMINGS } from '../accounts/algoRuleStore.js';
 import { DEFAULT_HA_HOLD_RULE } from '../accounts/haHoldRuleStore.js';
 import { importRecording } from '../stream/recordingShare.js';
 import { addSeedBars, loadRecordingForReplay, minuteCandles, recordingLegs, runRecordingBacktest } from '../automation/recordingBacktest.js';
@@ -983,9 +983,7 @@ export async function registerApiRoutes(app, deps) {
             accountId: z.string().nullable().optional(),
             lots: z.number().int().min(1).optional(),
             maxEntriesPerDay: z.number().int().min(0).optional(),
-            reentryDelaySec: z.number().int().min(0).max(3600).optional(),
             // Listed here or zod drops them before the rule store sees them.
-            allowSameCandleReentry: z.boolean().optional(),
             filterBar: z.enum(['auto', 'forming', 'closed']).optional(),
             // Checked by the rule store, which explains a wrong value (e.g. ATR has no direction).
             confirmIndicator: z.string().optional(),
@@ -999,7 +997,7 @@ export async function registerApiRoutes(app, deps) {
                 pnfReversal: z.number().optional()
             }).optional(),
             symboltoken: z.string().optional(), exchange: z.string().optional(), tradingsymbol: z.string().optional(),
-            timeframe: z.enum(['ONE_MINUTE', 'TWO_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'THIRTY_MINUTE', 'ONE_HOUR']).optional(),
+            timeframe: z.enum(TIMEFRAMES).optional(),
             strikeSelection: z.object({
                 enabled: z.boolean().optional(),
                 underlying: z.string().optional(),
@@ -1012,8 +1010,8 @@ export async function registerApiRoutes(app, deps) {
             }).optional(),
             schedule: z.object({ startTime: z.string().optional(), noNewEntryAfter: z.string().optional(), squareOffTime: z.string().optional() }).optional(),
             // Unknown modes fall back to the default candle modes in the rule store.
-            entryTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
-            exitTrigger: z.object({ mode: z.string().optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
+            entryTrigger: z.object({ mode: z.string().optional(), timing: z.enum(TIMINGS).optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
+            exitTrigger: z.object({ mode: z.string().optional(), timing: z.enum(TIMINGS).optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
             entryFilters: z.array(z.object({ indicator: z.string(), enabled: z.boolean().optional() })).max(20).optional()
         }).parse(request.body);
         try {

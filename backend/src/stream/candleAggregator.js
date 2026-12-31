@@ -70,6 +70,24 @@ export function isBucketStart(timeSec, interval) {
     return getBucketTimestamp(Number(timeSec) * 1000, interval) === Number(timeSec);
 }
 
+/** Bars of a longer interval out of one-minute bars. */
+export function joinBars(bars, interval) {
+    const joined = new Map();
+    for (const bar of bars) {
+        const time = getBucketTimestamp(bar.time * 1000, interval);
+        const known = joined.get(time);
+        if (!known) {
+            joined.set(time, { ...bar, time });
+            continue;
+        }
+        known.high = Math.max(known.high, bar.high);
+        known.low = Math.min(known.low, bar.low);
+        known.close = bar.close;
+        known.volume += bar.volume;
+    }
+    return Array.from(joined.values());
+}
+
 /**
  * CandleAggregator manages live OHLCV aggregation across multiple timeframes.
  * It produces:

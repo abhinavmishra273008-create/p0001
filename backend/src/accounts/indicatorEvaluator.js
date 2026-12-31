@@ -382,11 +382,11 @@ export function evaluateIndicatorCondition({ condition, candles = [], indicatorS
             close: [Number(candles[prev].close), Number(candles[last].close)]
         });
     }
-    const record = (a0, a1, b0, b1) => {
-        if (trace) Object.assign(trace, { a: [a0 ?? null, a1 ?? null], b: [b0 ?? null, b1 ?? null] });
+    const record = (a0, a1, b0, b1, above) => {
+        if (trace) Object.assign(trace, { a: [a0 ?? null, a1 ?? null], b: [b0 ?? null, b1 ?? null], above });
     };
-    const crossedAbove = (a0, a1, b0, b1) => { record(a0, a1, b0, b1); return crossedAboveRaw(a0, a1, b0, b1); };
-    const crossedBelow = (a0, a1, b0, b1) => { record(a0, a1, b0, b1); return crossedBelowRaw(a0, a1, b0, b1); };
+    const crossedAbove = (a0, a1, b0, b1) => { record(a0, a1, b0, b1, true); return crossedAboveRaw(a0, a1, b0, b1); };
+    const crossedBelow = (a0, a1, b0, b1) => { record(a0, a1, b0, b1, false); return crossedBelowRaw(a0, a1, b0, b1); };
 
     if (normalized === 'SMA_CROSS_UP' || normalized === 'SMA_CROSS_DOWN') {
         const smaCfg = indicatorSettings.sma || {};
@@ -577,4 +577,24 @@ export function evaluateIndicatorCondition({ condition, candles = [], indicatorS
     }
 
     return false;
+}
+
+/**
+ * Is the indicator on the side of this condition? E.g. SUPERTREND_BUY: green now, whenever it turned;
+ * SMA_CROSS_UP: above the line now. `now` is the last bar, `before` the bar in front of it: true,
+ * false, or null without a value (too little history). The condition itself (evaluateIndicatorCondition)
+ * is the step from before = false to now = true. `trace` holds the values both were read from.
+ */
+export function conditionSides(options) {
+    const trace = {};
+    evaluateIndicatorCondition({ ...options, trace });
+    const wanted = String(trace.condition).endsWith('_BUY') ? 1 : -1;
+    const sideAt = (i) => {
+        if (trace.trend) return trace.trend[i] == null ? null : trace.trend[i] === wanted;
+        const a = trace.a?.[i];
+        const b = trace.b?.[i];
+        if (a == null || b == null) return null;
+        return trace.above ? a > b : a < b;
+    };
+    return { before: sideAt(0), now: sideAt(1), trace };
 }

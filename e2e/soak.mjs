@@ -75,8 +75,7 @@ await step('UI: Algo 1 CE+PE rule', async () => {
     await S.field(p, 'Start Algo Time').fill('09:20');
     await S.field(p, 'Stop New Entries').fill('15:00');
     await S.field(p, 'Max trades per day').fill('40');
-    await S.field(p, 'Entry Candle Rule').selectOption('CANDLE_GREEN_CLOSE');
-    await S.field(p, 'Exit Mode').selectOption('CANDLE_RED_CLOSE');
+    for (const n of [0, 1]) await p.locator('label').filter({ hasText: /^\s*When/ }).locator('select').nth(n).selectOption('CLOSE'); // entry and exit when the candle closes
     await p.getByRole('button', { name: 'Save & Enable Rule' }).click();
     await S.sleep(2500);
     const off2 = p.getByRole('button', { name: 'Automation OFF' });

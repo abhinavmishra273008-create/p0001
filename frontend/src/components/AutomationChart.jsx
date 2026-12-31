@@ -542,7 +542,7 @@ export function AutomationChart({
                     <span><span className="font-bold text-rose-400">▼ FINAL</span> = exact automated exit candle &amp; price line (with exit reason)</span>
                     <span>Risk lines (while open): <span className="text-rose-400">SL</span> · <span className="text-cyan-300">CTC activates</span> · <span className="text-amber-300">CTC stop</span> · <span className="text-violet-300">Profit lock</span></span>
                 </div>
-                <span className="text-slate-500">Timeframe tabs change chart view without altering rule execution.</span>
+                <span className="text-slate-500">Timeframe tabs change only this chart. The rule runs on the timeframe chosen in its settings.</span>
             </div>
         </div>
     );

@@ -14,7 +14,6 @@ export const INDICATOR_BOUNDS = {
 };
 
 export const DEFAULT_INDICATOR_SETTINGS = {
-    useLiveCandle: false,
     activePreset: 'Default',
     volume: {
         enabled: true,
@@ -230,7 +229,6 @@ export function sanitizeIndicatorSettings(input) {
     }
 
     const out = {
-        useLiveCandle: typeof input.useLiveCandle === 'boolean' ? input.useLiveCandle : defaults.useLiveCandle,
         activePreset: typeof input.activePreset === 'string' && input.activePreset.trim() ? input.activePreset.trim() : defaults.activePreset
     };
 

@@ -285,7 +285,6 @@ export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEdit
             const latest = (await apiGet('/api/indicators/settings'))?.data || {};
             const merged = { ...latest };
             for (const key of keys) merged[key] = { ...(latest[key] || {}), ...(current[key] || {}) };
-            merged.useLiveCandle = Boolean(current.useLiveCandle);
             const res = await apiPut('/api/indicators/settings', {
                 settings: merged,
                 summary: `Automation indicator settings: ${keys.join(', ')}`
@@ -332,27 +331,6 @@ export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEdit
                 </button>
             </div>
             {!settings && !message && <p className="text-[11px] text-slate-500">Loading…</p>}
-            {settings && (
-                <div className="space-y-1 rounded border border-slate-800 bg-slate-900/60 p-2">
-                    <label className="flex items-center gap-2 text-[11px] font-semibold text-slate-300">
-                        <input
-                            type="checkbox"
-                            checked={Boolean(settings.useLiveCandle)}
-                            onChange={(event) => {
-                                setSettings((current) => ({ ...current, useLiveCandle: event.target.checked }));
-                                markDirty(true);
-                                setMessage(null);
-                            }}
-                        />
-                        Act on the live (forming) candle
-                    </label>
-                    <p className="text-[10px] text-slate-500">
-                        {settings.useLiveCandle
-                            ? 'On: the signal fires the moment the chart shows it, even mid-candle (it can still undo before the candle closes).'
-                            : 'Off: the signal is checked only when the candle closes. A cross the chart shows mid-candle that undoes before the close is not traded.'}
-                    </p>
-                </div>
-            )}
             {settings && keys.map((key) => {
                 const spec = FIELDS[key];
                 return (

@@ -5,7 +5,7 @@ const parts = {
         const w = await start(); await w.tick('AAA-EQ', 100); const none = w.log().length; await w.tick('AAA-EQ', 101);
         const e = w.open('r1'); await w.tick('AAA-EQ', 99); await w.tick('AAA-EQ', 102);
         const r = w.rows; const d = w.decisions.filter((x) => ['ENTRY', 'EXIT'].includes(x.action));
-        check('buy on green, sell on red, real prices, no second trade on the same candle', none === 0 && e.fillPrice === 101.05 && e.triggerPrice === 101 && r.length === 2 && r[1].fillPrice === 98.95 && r[1].grossPnl === -2.1 && r[1].tradeId === r[0].tradeId && w.leg('r1') === 'SCANNING_GREEN_ENTRY' && w.decisions.some((x) => x.reason === 'SAME_CANDLE') && w.paper.netQuantity('AAA-EQ') === 0,
+        check('buy on green, sell on red, real prices, and at once the next trade on the same candle', none === 0 && e.fillPrice === 101.05 && e.triggerPrice === 101 && r.length === 3 && r[1].fillPrice === 98.95 && r[1].grossPnl === -2.1 && r[1].tradeId === r[0].tradeId && r[2].side === 'BUY' && r[2].fillPrice === 102.05 && r[2].candleTime === r[1].candleTime && w.leg('r1') === 'IN_POSITION' && w.paper.netQuantity('AAA-EQ') === 1,
             { log: w.log(), states: w.states, d: d.map((x) => [x.action, x.result, x.latencyMs, x.processingMs]), row: r[1] });
         check('times are in order', r[0].triggerAt <= r[0].orderSentAt && r[0].orderSentAt <= r[0].fillAt && d.every((x) => x.latencyMs >= 0 && x.processingMs > 0), d.map((x) => [x.latencyMs, x.processingMs]));
     },
@@ -48,7 +48,7 @@ const parts = {
         check('index candles: the price is that of the option, then the flip from CE to PE', noPrice === 0 && /no live price/.test(note) && a?.fillPrice === 120.05 && b?.fillPrice === 90.05 && !w.open('r1:CE') && w.log().length === 3, { note, log: w.log() });
     },
     async restart() {
-        const w = await start({ rules: [{ ...RULE, maxEntriesPerDay: 1, allowSameCandleReentry: true }] }); await w.tick('AAA-EQ', 100); await w.tick('AAA-EQ', 101); await w.stop(); const v = await start({ from: w }); const kept = v.open('r1'); const leg = v.leg('r1'); await v.tick('AAA-EQ', 100); await v.tick('AAA-EQ', 99);
+        const w = await start({ rules: [{ ...RULE, maxEntriesPerDay: 1 }] }); await w.tick('AAA-EQ', 100); await w.tick('AAA-EQ', 101); await w.stop(); const v = await start({ from: w }); const kept = v.open('r1'); const leg = v.leg('r1'); await v.tick('AAA-EQ', 100); await v.tick('AAA-EQ', 99);
         const closed = v.log(); await v.tick('AAA-EQ', 101); await v.tick('AAA-EQ', 102); check('after a restart the trade goes on, and the daily limit still counts', kept?.fillPrice === 101.05 && leg === 'IN_POSITION' && closed.length === 2 && closed[1][1] === 'SELL' && v.leg('r1') === 'MAX_TRADES_DONE' && v.log().length === 2, { kept, leg, log: v.log(), now: v.leg('r1') });
         await v.stop(); const u = await start({ from: v }); check('the counter is still there after one more restart', u.algo1.trades.entriesToday.get('r1') === 1 && u.leg('r1') === 'MAX_TRADES_DONE', { n: [...u.algo1.trades.entriesToday], leg: u.leg('r1') });
     },
@@ -62,7 +62,7 @@ const parts = {
         w.paper.configureSimulation({ fillDelayMs: 0 }); await w.algo1.resumeEntries(); await w.algo1.refreshScheduleStates(); await w.tick('AAA-EQ', 102); check('after Resume it trades again', w.leg('r1') === 'IN_POSITION', { leg: w.leg('r1'), d: w.decisions.slice(-2) });
     },
     async riskStop() {
-        const w = await start({ settings: { sl_enabled: true, sl_points: 2 }, rules: [{ ...RULE, exitTrigger: { mode: 'RISK_ONLY' }, allowSameCandleReentry: true }] }); await w.tick('AAA-EQ', 100); await w.tick('AAA-EQ', 101); await w.tick('AAA-EQ', 98); const log = w.log(); const leg = w.leg('r1');
+        const w = await start({ settings: { sl_enabled: true, sl_points: 2 }, rules: [{ ...RULE, exitTrigger: { mode: 'RISK_ONLY' } }] }); await w.tick('AAA-EQ', 100); await w.tick('AAA-EQ', 101); await w.tick('AAA-EQ', 98); const log = w.log(); const leg = w.leg('r1');
         check('a stop loss is booked once with its real price', log.length === 2 && log[1][3] === 97.95 && log[1][4] === 'SL_HIT' && leg === 'SCANNING_GREEN_ENTRY' && w.decisions.every((d) => d.reason !== 'SL_HIT'), { log, leg });
         await w.tick('AAA-EQ', 104); check('and the rule goes on', w.leg('r1') === 'IN_POSITION', { log: w.log(), last: w.decisions.slice(-2).map((d) => [d.action, d.reason]) });
         await w.risk.halt('TEST'); check('a halt leaves the open trade alone', w.leg('r1') === 'IN_POSITION' && !!w.open('r1'), {}); await w.tick('AAA-EQ', 90); await w.tick('AAA-EQ', 110); check('while halted nothing is bought', w.leg('r1') === 'RISK_LOCKED' && !w.open('r1'), { leg: w.leg('r1'), log: w.log() });
