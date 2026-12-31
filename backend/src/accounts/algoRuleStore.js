@@ -7,7 +7,7 @@ import { sanitizeChartParams } from '../../../shared/indicators/chartTypes.js';
 
 // `timeframe` is the candle everything in a rule reads: entry, exit, filters and indicators.
 // IMMEDIATE entry (buy at start time) and RISK_ONLY exit (hold until SL / CTC / profit lock /
-// square-off) read no candles. INDICATOR_CANDLE_CONFIRM uses confirmIndicator and exitLogic.
+// square-off) read no candles. INDICATOR_CANDLE_CONFIRM uses confirmIndicator and the trigger's priority.
 // Fields an older file lacks get their defaults, and fields that are gone are dropped.
 const STORE_VERSION = 5;
 
@@ -15,18 +15,15 @@ export const FILTER_BARS = ['auto', 'forming', 'closed'];
 
 /** The candles a rule can read. */
 export const TIMEFRAMES = ['ONE_MINUTE', 'TWO_MINUTE', 'THREE_MINUTE', 'FIVE_MINUTE', 'TEN_MINUTE', 'FIFTEEN_MINUTE', 'THIRTY_MINUTE', 'ONE_HOUR'];
-/** When an indicator, "both" or no-wick trigger acts: on every price, or once the candle has closed. */
+/** When an indicator, graph + indicator or no-wick trigger acts: on every price, or once the candle has closed. */
 export const TIMINGS = ['TICK', 'CLOSE'];
 
 export const CONFIRM_MODE = 'INDICATOR_CANDLE_CONFIRM';
 export const ENTRY_MODES = ['CANDLE_GREEN_TICK', 'CANDLE_GREEN_CLOSE', 'NOWICK_GREEN_TICK', 'INDICATOR', CONFIRM_MODE, 'IMMEDIATE'];
 export const EXIT_MODES = ['CANDLE_RED_TICK_START', 'CANDLE_RED_CLOSE', 'NOWICK_RED_TICK', 'INDICATOR', CONFIRM_MODE, 'RISK_ONLY'];
-// How INDICATOR_CANDLE_CONFIRM exits combine (for a CE / buy; a spot-read PE uses the mirror):
-//   AND            indicator bearish AND candle red (default)
-//   OR             either one
-//   INDICATOR_ONLY indicator bearish, whatever the candle
-//   CANDLE_ONLY    candle red, whatever the indicator
-export const EXIT_LOGICS = ['AND', 'OR', 'INDICATOR_ONLY', 'CANDLE_ONLY'];
+// Which one decides an INDICATOR_CANDLE_CONFIRM entry or exit; the other one is only drawn on the chart.
+export const PRIORITIES = ['INDICATOR', 'GRAPH'];
+export const priorityOf = (trigger) => (PRIORITIES.includes(trigger?.priority) ? trigger.priority : 'INDICATOR');
 
 /** A rule whose signal candles are the index (spot), which has no volume. */
 export function readsSpotCandles(rule) {
@@ -36,8 +33,9 @@ export function readsSpotCandles(rule) {
 /** MCX trades until late in the evening, everything else ends at 15:40. */
 const latestEndOf = ({ exchange }) => (String(exchange).toUpperCase() === 'MCX' ? LATEST_END_MCX : LATEST_END);
 
-export function usesConfirmMode(rule) {
-    return rule?.entryTrigger?.mode === CONFIRM_MODE || rule?.exitTrigger?.mode === CONFIRM_MODE;
+/** Does confirmIndicator decide the entry or the exit? */
+function obeysConfirmIndicator(rule) {
+    return [rule?.entryTrigger, rule?.exitTrigger].some((trigger) => trigger?.mode === CONFIRM_MODE && priorityOf(trigger) === 'INDICATOR');
 }
 
 /**
@@ -53,13 +51,9 @@ export function validateRule(rule = {}) {
             ? `${indicator === 'atr' ? 'ATR' : 'Volume'} has no bullish or bearish side, so it cannot confirm an entry or exit. Choose a directional indicator such as Supertrend (ATR and Volume still work as entry filters).`
             : `Unknown confirm indicator "${indicator}". Choose one of: ${CONFIRM_INDICATORS.join(', ')}.`);
     }
-    const logic = rule.exitLogic;
-    if (logic !== undefined && logic !== null && logic !== '' && !EXIT_LOGICS.includes(logic)) {
-        errors.push(`Unknown exit logic "${logic}". Choose one of: ${EXIT_LOGICS.join(', ')}.`);
-    }
     const chosen = CONFIRM_INDICATORS.includes(indicator) ? indicator : DEFAULT_ALGO_RULE.confirmIndicator;
     const entryMode = rule.entryTrigger?.mode;
-    if (usesConfirmMode(rule) && readsSpotCandles(rule) && entryMode !== 'IMMEDIATE' && VOLUME_INDICATORS.includes(chosen)) {
+    if (obeysConfirmIndicator(rule) && readsSpotCandles(rule) && entryMode !== 'IMMEDIATE' && VOLUME_INDICATORS.includes(chosen)) {
         errors.push(`${chosen === 'vwap' ? 'VWAP' : 'OBV'} needs volume, and index (spot) candles have none, so this rule would never trade. Read the option contract candles instead, or pick another confirm indicator.`);
     }
     return errors;
@@ -77,10 +71,8 @@ export const DEFAULT_ALGO_RULE = {
     timeframe: 'ONE_MINUTE',
     maxEntriesPerDay: 0,
     filterBar: 'auto',
-    // INDICATOR_CANDLE_CONFIRM: the indicator whose state must agree with the candle colour,
-    // and how its exit combines the two (see EXIT_LOGICS).
+    // INDICATOR_CANDLE_CONFIRM: the indicator next to the candles (see PRIORITIES).
     confirmIndicator: 'supertrend',
-    exitLogic: 'AND',
     strikeSelection: {
         enabled: false,
         underlying: 'NIFTY',
@@ -150,6 +142,9 @@ export class AlgoRuleStore {
         };
         normalized.id = String(normalized.id || 'default');
         normalized.enabled = Boolean(normalized.enabled);
+        // Set by stopAfterLoss(); switching the rule on ends it.
+        if (normalized.enabled || normalized.stoppedByLoss !== true) delete normalized.stoppedByLoss;
+        if (!normalized.enabled || !Array.isArray(normalized.stoppedSides)) delete normalized.stoppedSides;
         normalized.lots = Math.max(1, Math.floor(Number(normalized.lots) || 1));
         normalized.maxEntriesPerDay = Math.max(0, Math.floor(Number(normalized.maxEntriesPerDay) || 0));
         // Waits between two trades of older versions: a rule buys again as soon as its signal is there.
@@ -157,7 +152,10 @@ export class AlgoRuleStore {
         delete normalized.allowSameCandleReentry;
         normalized.filterBar = FILTER_BARS.includes(rule.filterBar) ? rule.filterBar : 'auto';
         normalized.confirmIndicator = CONFIRM_INDICATORS.includes(rule.confirmIndicator) ? rule.confirmIndicator : DEFAULT_ALGO_RULE.confirmIndicator;
-        normalized.exitLogic = EXIT_LOGICS.includes(rule.exitLogic) ? rule.exitLogic : DEFAULT_ALGO_RULE.exitLogic;
+        // Older versions combined the two (exitLogic). Only "candle only" meant the graph.
+        if (rule.exitLogic === 'CANDLE_ONLY') normalized.exitTrigger.priority ??= 'GRAPH';
+        delete normalized.exitLogic;
+        for (const trigger of [normalized.entryTrigger, normalized.exitTrigger]) trigger.priority = priorityOf(trigger);
         normalized.signalSource = normalized.signalSource === 'SPOT' ? 'SPOT' : 'CONTRACT';
         normalized.chartType = ALLOWED_CHART_TYPES.includes(String(normalized.chartType || '').toLowerCase())
             ? String(normalized.chartType).toLowerCase()
@@ -263,10 +261,30 @@ export class AlgoRuleStore {
         }
         const normalized = this.normalizeRule(rule);
         const index = this.rules.findIndex((item) => item.id === normalized.id);
+        // A side stopped by its loss stays so when the rule is saved again; only OFF and ON starts it.
+        const stoppedSides = normalized.enabled && normalized.strikeSelection.optionType === 'BOTH' ? this.rules[index]?.stoppedSides : null;
+        if (stoppedSides) normalized.stoppedSides = stoppedSides;
+        else delete normalized.stoppedSides;
         if (index >= 0) this.rules[index] = normalized;
         else this.rules.push(normalized);
         await this.enqueuePersist();
         return normalized;
+    }
+
+    /**
+     * Stops one side ('CE' or 'PE') of a CE + PE rule after its stop loss, at once; the promise waits for the disk.
+     * When nothing of the rule is left to trade (side null: it has one side only), the rule is switched off.
+     */
+    stopAfterLoss(rule, side = null) {
+        const stopped = new Set([...(rule.stoppedSides || []), side]);
+        if (side && stopped.size < 2) {
+            rule.stoppedSides = [...stopped];
+        } else {
+            rule.enabled = false;
+            rule.stoppedByLoss = true;
+            delete rule.stoppedSides;
+        }
+        return this.enqueuePersist();
     }
 
     async setMasterEnabled(enabled) {

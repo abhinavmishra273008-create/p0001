@@ -14,7 +14,7 @@ for (const { rule: r, symbol, token } of o.cases) {
         maxEntriesPerDay: r.max || 0, reentryDelaySec: r.delaySec || 0, allowSameCandleReentry: !!r.sameCandle, filterBar: r.filterBar || 'auto', filters: (r.filters || []).join() };
     if (r.entry.cond) want['entryTrigger.indicatorCondition'] = r.entry.cond;
     if (r.exit.cond) want['exitTrigger.indicatorCondition'] = r.exit.cond;
-    if (r.confirm) { want.confirmIndicator = r.confirm; want.exitLogic = r.logic; }
+    if (r.confirm) { want.confirmIndicator = r.confirm; for (const side of ['entry', 'exit']) want[`${side}Trigger.priority`] = r[side].priority; }
     if (r.entry.wick != null) want['entryTrigger.wickTolerancePoints'] = r.entry.wick;
     if (r.exit.wick != null) want['exitTrigger.wickTolerancePoints'] = r.exit.wick;
     if (r.buffer) want['exitTrigger.tickBufferPoints'] = r.buffer;

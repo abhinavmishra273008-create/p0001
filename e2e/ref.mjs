@@ -262,9 +262,7 @@ export function simulate({ rule, ticks, hist, settingsAt = () => DEFAULTS, start
         const want = side === 'in' ? 1 : -1;
         if (r.mode === 'INDICATOR') return (isClose || set.live) && condition(r.cond, series, set);
         if (r.mode === 'CONFIRM') {
-            const i = state(rule.confirm, series, set) === want;
-            const c = colour(series, rule.chart, rule.buffer) === want;
-            return side === 'in' ? i && c : { AND: i && c, OR: i || c, INDICATOR_ONLY: i, CANDLE_ONLY: c }[rule.logic];
+            return (r.priority === 'GRAPH' ? colour(series, rule.chart, rule.buffer) : state(rule.confirm, series, set)) === want;
         }
         const onClose = /CLOSE/.test(r.mode);
         if (r.mode === 'NONE' || onClose !== isClose) return false;

@@ -632,7 +632,7 @@ export default function App() {
 
                     {recordingMode && ['automation', 'ha-hold'].includes(activeNav) && (recordingSession ? (
                         <ApiProvider key={recordingSession.id} value={RECORDING_API}>
-                            {activeNav === 'automation' ? <AlgoAutomationPanel {...recordingFeed} /> : <HaHoldPanel {...recordingFeed} />}
+                            {activeNav === 'automation' ? <AlgoAutomationPanel {...recordingFeed} recordedContracts={recordingSession.contracts} /> : <HaHoldPanel {...recordingFeed} />}
                         </ApiProvider>
                     ) : (
                         <p className="panel text-center text-xs text-slate-400">Choose a recording above and press Open.</p>

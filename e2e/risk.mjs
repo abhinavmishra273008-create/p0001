@@ -23,6 +23,10 @@ const once = (x, reason, fill) => x.sells === 1 && x.sellOrders === 1 && new Reg
 
 await t.balance(1_000_000);
 await S.go(page, 'automation');
+// the copied data may hold entries that were paused in the real app
+await S.sleep(2000);
+const resume = page.getByRole('button', { name: 'Resume Algo 1 Entries' });
+if (await resume.count()) { await resume.click(); await S.sleep(1000); }
 // start time: saved and switched on 60+ s before 10:02
 const s0 = C[n]; n += 1;
 t.log('first rule', await U.algo1Rule(page, { ...base, symbol: s0 }));
@@ -71,15 +75,12 @@ await P(s, 100);
 
 // Max SL Hits
 msg = await U.riskRules(page, { pl: false, sl: 5, csl: 2 });
-[s] = await trade(); await P(s, 90); await exitOf(s);
-let rk = await t.get('/api/risk/status'); const after1 = { hits: rk.consecutiveSlHits, halted: rk.halted };
-[s] = await trade(); await P(s, 90); await exitOf(s);
-rk = await t.get('/api/risk/status');
-const [blocked, be] = await trade(); await S.sleep(1500); await t.shot('max-sl-halt');
-t.check('A3-CSL', 'Max SL Hits 2', 'after 1 hit still trading; after 2 in a row halted, next rule does not enter', { msg, after1, after2: { hits: rk.consecutiveSlHits, halted: rk.halted, why: rk.haltReason }, thirdEntered: !!be }, !after1.halted && rk.halted && !be, 'risk-max-sl-halt.png');
-await page.getByRole('button', { name: 'Unlock & Resume' }).click();
-const eU = await t.wait(() => pos(blocked), 6000);
-t.check('A3-unlock', 'Unlock & Resume', 'halt cleared, waiting rule enters', { entered: !!eU, halted: (await t.get('/api/risk/status')).halted }, !!eU, 'risk.log');
+const sold = (sym, k) => t.wait(async () => (await rows(sym, 'SELL')).length >= k, 5000);
+[s] = await trade({ max: 0 }); await P(s, 90); await sold(s, 1); const againAfter1 = !!(await t.wait(() => pos(s), 5000));
+await P(s, 80); await sold(s, 2); await S.sleep(1500); await t.shot('max-sl-stopped');
+let rk = await t.get('/api/risk/status'); const stoppedRule = (await t.algo1()).rules.find((r) => r.tradingsymbol === s);
+const [, other] = await trade();
+t.check('A3-CSL', 'Max SL Hits 2', 'after 1 hit it buys again; after 2 in a row this rule is OFF, the account is not halted, the next rule enters', { msg, againAfter1, buys: (await rows(s, 'BUY')).length, enabled: stoppedRule?.enabled, halted: rk.halted, otherEntered: !!other }, againAfter1 && (await rows(s, 'BUY')).length === 2 && stoppedRule?.enabled === false && stoppedRule.stoppedByLoss === true && !rk.halted && !!other, 'risk-max-sl-stopped.png');
 
 // the number a user reads before typing a day limit
 const dayNet = async () => (await t.get('/api/account/snapshot')).netDayPnl;

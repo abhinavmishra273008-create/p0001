@@ -96,7 +96,7 @@ function RiskGuide({ risk }) {
         {
             title: '5. Max SL Hits',
             on: risk.csl_enabled,
-            what: 'Counts stop-loss exits in a row. When the count reaches the limit, no new trades are taken for the rest of the day. Open trades stay protected. A profitable exit resets the count; CTC exits do not change it.',
+            what: 'Counts stop-loss exits in a row. When the count reaches the limit, no new trades are taken for the rest of the day. Algo 1 counts CE and PE each on its own and stops only that side, until its rule is switched OFF and ON; with this control off, its first SL hit does that. Open trades stay protected. A profitable exit resets the count; CTC exits do not change it.',
             example: `Limit ${risk.csl_max_count}: after ${risk.csl_max_count} SL hits in a row, no new entries until tomorrow (or "Unlock").`
         }
     ];
@@ -143,10 +143,8 @@ function Toggle({ checked, onChange, children }) {
  * (manual and automated). `risk` is the live status from the backend (settings, day P&L,
  * halt state, tracked positions); `onChanged` reloads it after an action.
  * The parent can call `ref.current.saveIfDirty()` to save unsaved edits with its own save.
- * `onFormChange(form)` reports the form as edited (saved or not), e.g. to warn about a rule
- * that relies on a stop loss.
  */
-export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ risk = null, onChanged = null, onFormChange = null }, ref) {
+export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ risk = null, onChanged = null }, ref) {
     const { apiPost } = useApi();
     // Edits that are not saved yet are still there after a refresh.
     const unsaved = useRestored('riskForm');
@@ -155,10 +153,6 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
     const [message, setMessage] = useState(null);
     const dirtyRef = useRef(Boolean(unsaved));
     useKeep('riskForm', dirtyRef.current ? form : null);
-
-    useEffect(() => {
-        onFormChange?.(form);
-    }, [form, onFormChange]);
 
     // Follow the saved settings until the user starts editing.
     useEffect(() => {
@@ -301,6 +295,9 @@ export const RiskManagementPanel = forwardRef(function RiskManagementPanel({ ris
                     <div className="mt-0.5 font-bold text-slate-200">
                         {Number(risk?.consecutiveSlHits || 0)}
                         {risk?.settings?.csl_enabled ? ` / ${risk.settings.csl_max_count} max` : ' (limit off)'}
+                        {Object.entries(risk?.legSlHits || {}).map(([leg, hits]) => (
+                            <div key={leg} className="text-[11px] font-normal text-slate-400">Algo 1 {/:(CE|PE)$/.exec(leg)?.[1] || 'rule'}: {hits}</div>
+                        ))}
                     </div>
                 </div>
             </div>

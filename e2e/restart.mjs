@@ -60,8 +60,8 @@ const flat = await t.wait(async () => (await net(M)) + (await net(A)) + (await n
 const end = { message: (await page.locator('body').innerText()).split('\n').find((l) => /^Closed:/.test(l)), positions: (await t.get('/api/risk/status')).positions.length, paused: [(await t.algo1()).entriesPaused, (await t.algo2()).entriesPaused] };
 t.check('R8', 'Exit All', 'all sold; the message names them; both algos paused', { flat: Boolean(flat), ...end }, flat && end.positions === 0 && end.paused[0] && end.paused[1] && Boolean(end.message), pic8);
 
-const table = (await page.locator('table', { hasText: 'Initial (Entry)' }).first().innerText()).replace(/\s+/g, ' ');
-t.check('R8b', 'Trade list under the chart of Algo 1', 'one row: bought at 100.05, sold at 99.95', table, /1 [\d:]+ @ ₹100\.05 [\d:]+ @ ₹99\.95 -0\.10/.test(table) && !/ 2 [\d:—]/.test(table), pic8);
+const table = (await page.locator('table', { hasText: 'Exit Reason' }).first().innerText()).replace(/\s+/g, ' ');
+t.check('R8b', 'Trade list under the chart of Algo 1', 'one row: bought at 100.05, sold at 99.95', table, /1 \S+ \d+ [\d:]+ @ ₹100\.05 [\d:]+ @ ₹99\.95/.test(table) && !/ 2 [\d:—]/.test(table), pic8);
 
 const errors = fs.readFileSync(`${s.logs}/backend.log`, 'utf8').split('\n').filter((l) => /uncaughtException|unhandledRejection|TypeError|ReferenceError/.test(l));
 t.check('R10', 'Program errors in the backend log', 'none', errors.slice(0, 5), errors.length === 0, 'log');

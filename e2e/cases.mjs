@@ -52,12 +52,12 @@ const UP = ['SMA_CROSS_UP', 'EMA_CROSS_UP', 'SUPERTREND_BUY', 'RSI_OVERSOLD_CROS
 const DOWN = ['SMA_CROSS_DOWN', 'EMA_CROSS_DOWN', 'SUPERTREND_SELL', 'RSI_OVERBOUGHT_CROSS_DOWN', 'MACD_CROSS_DOWN', 'HMA_CROSS_DOWN', 'TEMA_CROSS_DOWN', 'OBV_CROSS_DOWN', 'STOCHRSI_K_CROSS_DOWN',
     'STOCHRSI_OVERBOUGHT_CROSS_DOWN', 'PSAR_SELL', 'BB_UPPER_CROSS_DOWN', 'BB_MIDDLE_CROSS_DOWN', 'BB_LOWER_BREAKDOWN', 'VWAP_CROSS_DOWN', 'ICHIMOKU_TK_CROSS_DOWN', 'ICHIMOKU_CLOUD_BREAKDOWN', 'STOCH_K_CROSS_DOWN', 'STOCH_OVERBOUGHT_CROSS_DOWN'];
 const CONFIRM = ['supertrend', 'psar', 'hma', 'tema', 'ema', 'sma', 'rsi', 'macd', 'stochRsi', 'obv', 'bb', 'vwap', 'ichimoku', 'stoch'];
-const LOGIC = ['AND', 'OR', 'INDICATOR_ONLY', 'CANDLE_ONLY'];
+const PRIORITY = [['INDICATOR', 'INDICATOR'], ['GRAPH', 'INDICATOR'], ['INDICATOR', 'GRAPH'], ['GRAPH', 'GRAPH']];
 const close = { entry: { mode: 'CANDLE_GREEN_CLOSE' }, exit: { mode: 'CANDLE_RED_CLOSE' } };
 const tick = { entry: { mode: 'CANDLE_GREEN_TICK' }, exit: { mode: 'CANDLE_RED_TICK_START' } };
 export const RULES = [
     ...UP.map((u, i) => ({ id: `IND ${u} / ${DOWN[i]}`, group: 'indicator', entry: { mode: 'INDICATOR', cond: u }, exit: { mode: 'INDICATOR', cond: DOWN[i] }, uses: [R.indOf(u)] })),
-    ...CONFIRM.map((c, i) => ({ id: `CONFIRM ${c} ${LOGIC[i % 4]}`, group: 'confirm', entry: { mode: 'CONFIRM' }, exit: { mode: 'CONFIRM' }, confirm: c, logic: LOGIC[i % 4], max: 8, uses: [c] })),
+    ...CONFIRM.map((c, i) => ({ id: `CONFIRM ${c} ${PRIORITY[i % 4].join(' / ')}`, group: 'confirm', entry: { mode: 'CONFIRM', priority: PRIORITY[i % 4][0] }, exit: { mode: 'CONFIRM', priority: PRIORITY[i % 4][1] }, confirm: c, max: 8, uses: [c] })),
     ...[...CONFIRM, 'atr', 'volume'].map((f) => ({ id: `FILTER ${f}`, group: 'filter', ...close, filters: [f], uses: [f] })),
     { id: 'FILTER reads forming candle (ema)', group: 'filter', ...tick, filters: ['ema'], filterBar: 'forming', max: 9, uses: ['ema'] },
     { id: 'FILTER reads closed candle (ema)', group: 'filter', ...tick, filters: ['ema'], filterBar: 'closed', max: 9, uses: ['ema'] },

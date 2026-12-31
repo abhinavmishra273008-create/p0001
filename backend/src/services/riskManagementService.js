@@ -102,6 +102,9 @@ export class RiskManagementService extends EventEmitter {
         this.exitNumber = 0;
 
         this.consecutiveSlHits = 0;
+        // Strategies that stop each side (leg) by its own stop losses, and those in a row: legId -> count.
+        this.perLegStrategies = new Set();
+        this.legSlHits = {};
         this.halted = false;
         this.haltReason = null;
         this.dayKey = istDayKey();
@@ -134,6 +137,7 @@ export class RiskManagementService extends EventEmitter {
             this.halted = Boolean(saved.halted);
             this.haltReason = saved.haltReason || null;
             this.consecutiveSlHits = Number(saved.consecutiveSlHits || 0);
+            this.legSlHits = { ...saved.legSlHits };
         }
         for (const item of [...(saved?.unconfirmed || []), ...(saved?.positions || [])]) {
             if (item?.symbol && Number(item.quantity) > 0) this.unconfirmed.set(keyOf(item), savedPosition(item));
@@ -154,6 +158,7 @@ export class RiskManagementService extends EventEmitter {
             halted: this.halted,
             haltReason: this.haltReason,
             consecutiveSlHits: this.consecutiveSlHits,
+            legSlHits: this.legSlHits,
             positions: Array.from(this.positions.values()),
             unconfirmed: Array.from(this.unconfirmed.values()),
             pendingExits: Array.from(this.pendingExits.values()),
@@ -180,6 +185,7 @@ export class RiskManagementService extends EventEmitter {
         const wasHalted = this.halted;
         this.dayKey = key;
         this.consecutiveSlHits = 0;
+        this.legSlHits = {};
         this.halted = false;
         this.haltReason = null;
         this.dayPnl = null;
@@ -252,6 +258,7 @@ export class RiskManagementService extends EventEmitter {
             halted: this.halted,
             haltReason: this.haltReason,
             consecutiveSlHits: this.consecutiveSlHits,
+            legSlHits: { ...this.legSlHits },
             dayKey: this.dayKey,
             dayPnl: round2(net),
             grossDayPnl: round2(gross),
@@ -287,6 +294,7 @@ export class RiskManagementService extends EventEmitter {
         this.halted = false;
         this.haltReason = null;
         this.consecutiveSlHits = 0;
+        this.legSlHits = {};
         this.record('RISK_UNLOCKED', 'Risk halt manually reset; automation and trading resumed');
         this.emit('risk:unlocked', this.getStatus());
         return this.getStatus();
@@ -311,8 +319,29 @@ export class RiskManagementService extends EventEmitter {
         }
     }
 
-    onProfitableExit() {
-        this.consecutiveSlHits = 0;
+    onProfitableExit({ strategyId, legId }) {
+        if (this.perLegStrategies.has(strategyId)) this.forgetLosses(legId);
+        else this.consecutiveSlHits = 0;
+    }
+
+    /** The stop losses of this strategy count for the side they hit, not for the whole account. */
+    countLossesPerLeg(strategyId) {
+        this.perLegStrategies.add(strategyId);
+    }
+
+    /** Stop losses in a row after which a side of such a strategy stops: "Max SL Hits", or the first when that is off. */
+    maxLossesInARow() {
+        const settings = this.getSettings();
+        return settings.csl_enabled ? Number(settings.csl_max_count || 3) : 1;
+    }
+
+    lossesInARow(legId) {
+        return this.legSlHits[legId] || 0;
+    }
+
+    forgetLosses(legId) {
+        delete this.legSlHits[legId];
+        this.saveSoon();
     }
 
     // ---------------------------------------------------------------- who holds what
@@ -469,18 +498,23 @@ export class RiskManagementService extends EventEmitter {
         const refPrice = Number(price) || position.lastLtp || 0;
         const parts = [];
         let left = Math.min(Number(quantity) || 0, position.quantity);
-        let pnl = 0;
+        const gains = [];
         for (const owner of owners) {
             const part = Math.min(left, owner.quantity);
             if (!(part > 0)) continue;
             left -= part;
             owner.quantity -= part;
             if (owner.quantity <= 0) delete position.strategyOwners[owner.strategyId];
-            if (refPrice > 0) pnl += this.calculatePnl({ side: position.side, entryPrice: owner.entryPrice, quantity: part }, refPrice);
+            if (refPrice > 0) gains.push({ owner, pnl: this.calculatePnl({ side: position.side, entryPrice: owner.entryPrice, quantity: part }, refPrice) });
             parts.push({ strategyId: owner.strategyId, quantity: part });
         }
         if (parts.length === 0) return;
-        if (pnl > 0 && reason !== 'SL_HIT') this.onProfitableExit();
+        if (reason === 'SL_HIT' && this.perLegStrategies.has(strategyId) && !position.strategyOwners[strategyId]) {
+            // Counted before 'risk:exit', whose listener stops the side.
+            this.legSlHits[legId] = this.lossesInARow(legId) + 1;
+        } else if (reason !== 'SL_HIT') {
+            for (const { owner, pnl } of gains) if (pnl > 0) this.onProfitableExit(owner);
+        }
 
         const closed = sumQuantity(parts);
         if (Object.keys(position.strategyOwners).length === 0) {
@@ -874,8 +908,8 @@ export class RiskManagementService extends EventEmitter {
             // Somebody else closed the rest, e.g. in the broker's own app.
             this.reducePosition(key, { ...part, quantity: quantity - filledQty, price: null });
         }
-        if (filledQty > 0 && reason === 'SL_HIT') this.onSlExit();
-        if (filledQty > 0 && reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit();
+        if (filledQty > 0 && reason === 'SL_HIT' && !this.perLegStrategies.has(strategyId)) this.onSlExit();
+        if (filledQty > 0 && reason === 'PROFIT_LOCK_EXIT') this.onProfitableExit({ strategyId, legId });
         void this.save();
     }
 

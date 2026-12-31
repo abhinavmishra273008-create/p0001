@@ -11,7 +11,7 @@ import { isMarketOpen } from '../services/historicalCandleService.js';
 import { marketableLimitPrice } from '../services/limitPrice.js';
 import { extractOptionMeta, parseRecordingMeta, readRecordingBundle, readRecordingContracts } from '../stream/tickRecorder.js';
 import { waitAtMost } from '../accounts/algoManager.js';
-import { DEFAULT_ALGO_RULE, TIMEFRAMES, TIMINGS } from '../accounts/algoRuleStore.js';
+import { DEFAULT_ALGO_RULE, PRIORITIES, TIMEFRAMES, TIMINGS } from '../accounts/algoRuleStore.js';
 import { DEFAULT_HA_HOLD_RULE } from '../accounts/haHoldRuleStore.js';
 import { importRecording } from '../stream/recordingShare.js';
 import { addSeedBars, loadRecordingForReplay, minuteCandles, recordingLegs, runRecordingBacktest } from '../automation/recordingBacktest.js';
@@ -987,7 +987,6 @@ export async function registerApiRoutes(app, deps) {
             filterBar: z.enum(['auto', 'forming', 'closed']).optional(),
             // Checked by the rule store, which explains a wrong value (e.g. ATR has no direction).
             confirmIndicator: z.string().optional(),
-            exitLogic: z.string().optional(),
             signalSource: z.enum(['CONTRACT', 'SPOT']).optional(),
             chartType: z.enum(['candle', 'bar', 'heikin', 'renko', 'linebreak', 'pnf', 'line', 'area', 'baseline', 'histogram', 'mountain', 'step']).optional(),
             chartParams: z.object({
@@ -1010,8 +1009,8 @@ export async function registerApiRoutes(app, deps) {
             }).optional(),
             schedule: z.object({ startTime: z.string().optional(), noNewEntryAfter: z.string().optional(), squareOffTime: z.string().optional() }).optional(),
             // Unknown modes fall back to the default candle modes in the rule store.
-            entryTrigger: z.object({ mode: z.string().optional(), timing: z.enum(TIMINGS).optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
-            exitTrigger: z.object({ mode: z.string().optional(), timing: z.enum(TIMINGS).optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
+            entryTrigger: z.object({ mode: z.string().optional(), timing: z.enum(TIMINGS).optional(), priority: z.enum(PRIORITIES).optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
+            exitTrigger: z.object({ mode: z.string().optional(), timing: z.enum(TIMINGS).optional(), priority: z.enum(PRIORITIES).optional(), tickBufferPoints: z.number().optional(), wickTolerancePoints: z.number().min(0).optional(), indicatorCondition: z.string().optional() }).optional(),
             entryFilters: z.array(z.object({ indicator: z.string(), enabled: z.boolean().optional() })).max(20).optional()
         }).parse(request.body);
         try {

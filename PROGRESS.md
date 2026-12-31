@@ -61,9 +61,12 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 
 ## Algo 1: exact entries, timeframe, graph or indicator (31 Dec 2026, asked for by the user)
 
-- Each rule has its own timeframe (1, 2, 3, 5, 10, 15, 30 minutes, 1 hour). Entry, exit, indicators and filters all read it.
-- Entry and exit each choose what they obey: graph only, indicator only, or both; and when: at once on the live tick, or when the candle closes. This replaces the old lists and "Act on the live candle".
-- An indicator entry needs a fresh turn that the app has seen (not green already). A turn that was blocked or missed is not chased. "Both": the indicator turned in this candle and the candle has its colour.
+- Each rule has its own timeframe (1, 2, 3, 5, 10, 15, 30 minutes, 1 hour). Entry, exit and the indicator all read it.
+- One box "Buy / Sell Signal" for entry and exit: the indicator (or none) and the priority (indicator or graph decides). Green / bullish buys, red / bearish sells. Entry and exit each choose when: at once on the live tick, or when the candle closes; or start-time entry / risk-only exit.
+- Gone from the form: the separate entry and exit conditions and the entry filters. A saved rule that has them opens with the one signal, and saving clears its filters. The backend still knows the old modes. `e2e/a3.mjs` still lists such rules; the form helper refuses them, so that suite must be adapted before its next run.
+- An indicator entry buys whenever the indicator is on the buy side, also when it was so before the rule started (31 Dec 2026, choice of the user; before, it needed a fresh turn). A cross condition counts as "is above / below". After a manual exit it buys again on the next price while the indicator stays on that side.
+- Risk rules in Algo 1 (31 Dec 2026, choice of the user): stop loss, cost-to-cost, profit lock and Max SL Hits look at CE and PE each on its own; only Universal Exit looks at the total. A stop loss stops the side it hit (`stoppedSides`), the other side goes on; with nothing left to trade the rule is switched OFF (`stoppedByLoss`). Only OFF and ON starts it again. With Max SL Hits on, a side stops after that many stop losses in a row instead of the first (`legSlHits`); this no longer halts the account. Manual trades still count for the whole account. CTC and profit lock stop nothing.
+- Graph + indicator (31 Dec 2026): both are on the chart, only the one with priority decides, the same for entry and exit. "Priority graph" trades exactly like "Graph only". The old "both must agree" and AND / OR exits are gone.
 - An indicator exit fires on a turn at or after the entry. A trade bought while the indicator was red already is sold by it only after it was green and turned red.
 - Removed: the wait for the next candle after an exit, the re-entry delay (start-time rule: 30 s), one cross trade per candle. Old saved values are dropped.
 - Kept: risk rules, STOP ALL, times, lots, max trades, 30 s pause after a refused order, no entry on an incomplete candle or without history, Algo 1 and Algo 2 never on the same contract.
@@ -121,6 +124,8 @@ Their live parts need an open market. At other times: `node --import ./e2e/check
 
 ## Changed behaviour to know about
 
+- Recording mode, Algo 1 (31 Dec 2026): a new rule starts on the recorded contracts. When a rule picks a contract that was not recorded, the chart shows the recorded ones (label "Recorded"). Expired BSE contracts are read correctly; their lot size is that of the contracts listed now (SENSEX 25, was 20 until 31 Dec 2026). Checked with a made-up session (`e2e/recordingchart.mjs`), not with a real recording.
+- Algo 1 chart (31 Dec 2026): only a green arrow at the entry and a red one at the exit, no price lines and no Initial/Final strip. Below it one Trade History of today for all rules (`TradeHistory` in `AutomationChart.jsx`). The indicator with priority buys also when it is green already.
 - A new rule, or a rule after a restart, buys only from the next full minute: the first candle is incomplete.
 - "Square off open trades at end time" ticked: sells already at "Stop New Entries". Not ticked: at the Square-Off time. Same as before.
 - Paper orders are limited by the paper balance. New added accounts start with the main account's paper balance.

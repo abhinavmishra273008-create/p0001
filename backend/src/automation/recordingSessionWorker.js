@@ -109,6 +109,11 @@ const sideOf = (symbol) => /(CE|PE)$/.exec(symbol)?.[1] || null;
 const isOption = ({ symbol, strike }) => sideOf(symbol) && strike > 0;
 const options = instrumentService.symbols.filter(isOption);
 
+// For the Algo 1 tab: its form and its chart start with these.
+const recordedContracts = options.map(({ symbol, token, exchange, name: underlying, expiry, strike, lotSize }) => (
+    { symbol, token, exchange, underlying, expiry, strike, lotSize, optionType: sideOf(symbol) }
+));
+
 const strikesOf = (underlying, expiry) => listedStrikes[`${underlying}|${expiry}`] || [];
 
 /** The index price at this moment of the recording. Before Play it is the first one, so that the strikes can be shown. */
@@ -292,7 +297,7 @@ const isEnded = () => clock.get() >= endMs;
 function sendState() {
     post({
         state: {
-            id: sessionId, name, day, symbols: Array.from(firstTickAt.keys()), speeds: SPEEDS,
+            id: sessionId, name, day, symbols: Array.from(firstTickAt.keys()), contracts: recordedContracts, speeds: SPEEDS,
             playing, speed, ended: isEnded(), now: Math.min(clock.get(), endMs), from: fromMs, until: lastMs
         }
     });

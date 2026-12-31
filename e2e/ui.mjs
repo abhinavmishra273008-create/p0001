@@ -1,16 +1,13 @@
 // Fills the app's own forms in the browser, the way a user would.
 import { field, sleep } from './stack.mjs';
 
-const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const FILTER_LABEL = { supertrend: 'Supertrend', psar: 'Parabolic SAR', hma: 'Hull MA', tema: 'Triple EMA', ema: 'EMA', sma: 'SMA', rsi: 'RSI', macd: 'MACD', stochRsi: 'Stochastic RSI', obv: 'On Balance Volume', bb: 'Bollinger Bands', vwap: 'VWAP', ichimoku: 'Ichimoku Cloud', stoch: 'Stochastic', atr: 'ATR (volatility)', volume: 'Volume' };
 const MODE = { CONFIRM: 'INDICATOR_CANDLE_CONFIRM', NONE: 'RISK_ONLY' };
-export const filterBox = (page, key) => page.locator('label').filter({ hasText: new RegExp(`^\\s*${esc(FILTER_LABEL[key])}Buy / CE`) }).locator('input');
 
 /** "Enter on" / "Exit on", the candle shape and "When", from a mode name of the backend. */
 async function trigger(page, side, { mode, timing }) {
     const box = page.locator('div.space-y-2').filter({ has: page.getByRole('heading', { name: side === 'entry' ? 'Entry' : 'Exit', exact: true }) }).last();
     const m = MODE[mode] || mode, candle = /^(CANDLE|NOWICK)_/.test(m);
-    await field(box, side === 'entry' ? 'Enter on' : 'Exit on', 'select').selectOption(candle ? 'CANDLE' : m);
+    await field(box, side === 'entry' ? 'Enter on' : 'Exit on', 'select').selectOption(['IMMEDIATE', 'RISK_ONLY'].includes(m) ? m : 'SIGNAL');
     if (candle) await field(box, 'Candle', 'select').selectOption(m.startsWith('NOWICK') ? 'NOWICK' : 'NORMAL');
     if (!['IMMEDIATE', 'RISK_ONLY'].includes(m)) await field(box, 'When', 'select').selectOption(timing || (m.endsWith('_CLOSE') ? 'CLOSE' : 'TICK'));
 }
@@ -48,22 +45,23 @@ export async function algo1Rule(page, r, { edit = false, save = 'Save & Enable R
         if (type === 'linebreak') await field(page, 'Lines to break').fill(a);
         if (type === 'pnf') { await field(page, 'P&F box size').fill(a); await page.locator('label').filter({ hasText: /^\s*Reversal \(boxes\)/ }).locator('input').last().fill(b); } // the chart above has a locked field with the same label
     }
+    if (r.entry?.cond || r.exit?.cond || r.filters || r.filterBar || (r.confirm && r.entry.priority !== r.exit.priority)) throw new Error('The form has one signal for entry and exit: no separate conditions, priorities or filters');
+    if (r.entry || r.exit || r.confirm) {
+        const signal = page.locator('div.space-y-2').filter({ has: page.getByRole('heading', { name: 'Buy / Sell Signal', exact: true }) }).last();
+        const pick = field(signal, 'Indicator', 'select');
+        if (await pick.isEnabled()) await pick.selectOption(r.confirm || '');
+        if (r.confirm) await field(signal, 'Priority', 'select').selectOption(r.entry.priority);
+    }
     if (r.entry) {
         await trigger(page, 'entry', r.entry);
-        if (r.entry.cond) await field(page, 'Entry Indicator Condition', 'select').selectOption(r.entry.cond);
     }
     if (r.exit) {
         await trigger(page, 'exit', r.exit);
-        if (r.exit.cond) await field(page, 'Exit Indicator Condition', 'select').selectOption(r.exit.cond);
     }
-    if (r.confirm) await field(page, 'Confirm indicator', 'select').selectOption(r.confirm);
-    if (r.logic && r.exit?.mode === 'CONFIRM') await field(page, 'Exit when', 'select').selectOption(r.logic);
     const wick = page.locator('label').filter({ hasText: /^\s*Wick Tolerance/ }).locator('input');
     if (r.entry?.wick != null) await wick.nth(0).fill(String(r.entry.wick));
     if (r.exit?.wick != null) await wick.last().fill(String(r.exit.wick));
     if (r.buffer != null) await field(page, 'Anti-Whipsaw Buffer').fill(String(r.buffer));
-    if (r.filterBar) await field(page, 'Filters read', 'select').selectOption(r.filterBar);
-    for (const f of r.filters || []) await filterBox(page, f).check();
     await before?.();
     return press(page, save, 'Saved:');
 }

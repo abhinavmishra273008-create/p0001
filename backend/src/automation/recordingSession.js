@@ -30,22 +30,34 @@ const problem = (statusCode, message) => Object.assign(new Error(message), { sta
 
 export const isSessionRoute = (url) => SESSION_ROUTES.some((route) => route.test(String(url).split('?')[0]));
 
+/** { name, expiry, strike } of an option that the broker no longer lists, or null. */
+function expiredOption(instrumentService, symbol, tick) {
+    // The recorded price says it. A BSE name cannot be split: SENSEX26DEC82400CE has no day in it.
+    const strike = Number(tick?.strike);
+    if (strike > 0 && /^\d{2}[A-Z]{3}\d{4}$/.test(tick.expiry || '')) {
+        const [name] = [...instrumentService.options.keys()].filter((item) => symbol.startsWith(item)).sort((a, b) => b.length - a.length);
+        if (name) return { name, expiry: tick.expiry, strike };
+    }
+    // Recordings without it: the NSE name, NIFTY29DEC2625900CE.
+    const match = OPTION_SYMBOL.exec(symbol);
+    return match && { name: match[1], expiry: `${match[2]}20${match[3]}`, strike: Number(match[4]) };
+}
+
 /**
- * The contract of a recording. One that has expired is no longer in the broker's list: its name says what it is, and its
- * lot size is taken from the listed contracts of the same underlying.
+ * The contract of a recording. For one that has expired, the lot size is taken from the listed contracts of the same underlying.
  */
-function recordedInstrument(instrumentService, symbol) {
+export function recordedInstrument(instrumentService, symbol, tick) {
     const listed = instrumentService.getBySymbol(symbol);
     if (listed) return listed;
-    const match = OPTION_SYMBOL.exec(symbol);
-    if (!match) return null;
-    const [, name, dayMonth, year, strike] = match;
+    const option = expiredOption(instrumentService, symbol, tick);
+    if (!option) return null;
+    const { name, expiry, strike } = option;
     const [sibling] = instrumentService.options.get(name)?.values().next().value || [];
     return {
         symbol,
         name,
-        expiry: `${dayMonth}20${year}`,
-        strike: Number(strike),
+        expiry,
+        strike,
         lotSize: sibling?.lotSize || 1,
         instrumentType: sibling?.instrumentType || 'OPTIDX'
     };
@@ -102,7 +114,7 @@ export class RecordingSession {
         return this.inTurn(async () => {
             const recording = await loadRecordingForReplay({
                 filePath: path.join(this.dir, name),
-                instrumentFor: (symbol) => recordedInstrument(this.instrumentService, symbol)
+                instrumentFor: (symbol, tick) => recordedInstrument(this.instrumentService, symbol, tick)
             }).catch((error) => { throw problem(404, error?.code === 'ENOENT' ? 'Recording not found' : error.message); });
             await addSeedBars(recording, this.historicalCandleService);
             const config = this.worker ? await this.ask({ type: 'export' }) : this.readLiveConfig();

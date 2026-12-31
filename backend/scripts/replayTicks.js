@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { readTickFile } from '../src/stream/tickRecorder.js';
 import { runReplay, istClock } from '../src/automation/replayEngine.js';
 import { AlgoRuleStore } from '../src/accounts/algoRuleStore.js';
-import { confirmLogLine, CONFIRM_MODE } from '../src/accounts/signalManager.js';
+import { confirmLogLine } from '../src/accounts/signalManager.js';
 
 function parseArgs(argv) {
     const out = { ticks: [], seed: [] };
@@ -105,7 +105,7 @@ async function writeOutputs(result, outDir, { day, tickFiles, synthetic }) {
     lines.push('');
     lines.push('Entry / exit decisions:');
     for (const d of result.decisions.filter((x) => x.action === 'ENTRY' || x.action === 'EXIT')) {
-        if (d.trigger?.mode === CONFIRM_MODE) {
+        if (d.trigger?.indicator) {
             lines.push(`  ${confirmLogLine(d)} [${d.eventKind}]`);
             continue;
         }
@@ -117,7 +117,7 @@ async function writeOutputs(result, outDir, { day, tickFiles, synthetic }) {
     const byReason = skips.reduce((m, d) => ({ ...m, [d.reason]: (m[d.reason] || 0) + 1 }), {});
     lines.push(`Skipped / blocked signals: ${skips.length} ${JSON.stringify(byReason)} (first 200; all in decisions.jsonl)`);
     for (const d of skips.slice(0, 200)) {
-        if (d.trigger?.mode === CONFIRM_MODE) {
+        if (d.trigger?.indicator) {
             lines.push(`  ${confirmLogLine({ ...d, action: `NO_${d.trigger.side}` })} [${d.action}]`);
             continue;
         }

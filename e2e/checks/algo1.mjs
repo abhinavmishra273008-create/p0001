@@ -63,9 +63,9 @@ const parts = {
     },
     async riskStop() {
         const w = await start({ settings: { sl_enabled: true, sl_points: 2 }, rules: [{ ...RULE, exitTrigger: { mode: 'RISK_ONLY' } }] }); await w.tick('AAA-EQ', 100); await w.tick('AAA-EQ', 101); await w.tick('AAA-EQ', 98); const log = w.log(); const leg = w.leg('r1');
-        check('a stop loss is booked once with its real price', log.length === 2 && log[1][3] === 97.95 && log[1][4] === 'SL_HIT' && leg === 'SCANNING_GREEN_ENTRY' && w.decisions.every((d) => d.reason !== 'SL_HIT'), { log, leg });
-        await w.tick('AAA-EQ', 104); check('and the rule goes on', w.leg('r1') === 'IN_POSITION', { log: w.log(), last: w.decisions.slice(-2).map((d) => [d.action, d.reason]) });
-        await w.risk.halt('TEST'); check('a halt leaves the open trade alone', w.leg('r1') === 'IN_POSITION' && !!w.open('r1'), {}); await w.tick('AAA-EQ', 90); await w.tick('AAA-EQ', 110); check('while halted nothing is bought', w.leg('r1') === 'RISK_LOCKED' && !w.open('r1'), { leg: w.leg('r1'), log: w.log() });
+        check('a stop loss is booked once with its real price', log.length === 2 && log[1][3] === 97.95 && log[1][4] === 'SL_HIT' && leg === 'DISABLED' && w.decisions.every((d) => d.reason !== 'SL_HIT'), { log, leg });
+        const on = () => w.algo1.saveRule({ ...w.algo1.getStatus().rules[0], enabled: true }); await w.tick('AAA-EQ', 104); const bought = w.log().length; await on(); await w.tick('AAA-EQ', 103); await w.tick('AAA-EQ', 104); check('nothing is bought until the rule is switched ON again', bought === 2 && w.leg('r1') === 'IN_POSITION', { log: w.log(), last: w.decisions.slice(-2).map((d) => [d.action, d.reason]) });
+        await w.risk.halt('TEST'); check('a halt leaves the open trade alone', w.leg('r1') === 'IN_POSITION' && !!w.open('r1'), {}); await w.tick('AAA-EQ', 90); await on(); await w.tick('AAA-EQ', 110); check('while halted nothing is bought', w.leg('r1') === 'RISK_LOCKED' && !w.open('r1'), { leg: w.leg('r1'), log: w.log() });
         await w.risk.resetHalt(); await w.algo1.refreshScheduleStates(); await w.tick('AAA-EQ', 111); check('after the reset it trades again', w.leg('r1') === 'IN_POSITION', { leg: w.leg('r1') });
     },
     async newDay() {

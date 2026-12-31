@@ -18,7 +18,7 @@ const HOLDERS = { algo1: 'Algo 1 (or it was bought by hand)', haHold: 'Algo 2' }
 // A CE+PE rule shows the first of these states that one of its legs has.
 const PAIR_STATES = [
     'IN_POSITION', 'ENTERING', 'EXITING', 'PAUSED', 'RISK_LOCKED', 'WAITING_BROKER_SYNC', 'SCANNING_GREEN_ENTRY',
-    'SQUARED_OFF', 'NO_NEW_ENTRIES', 'PROFIT_TARGET_DONE', 'WAITING_FOR_START_TIME', 'MAX_TRADES_DONE', 'DISABLED'
+    'SQUARED_OFF', 'NO_NEW_ENTRIES', 'PROFIT_TARGET_DONE', 'WAITING_FOR_START_TIME', 'MAX_TRADES_DONE', 'STOPPED_BY_LOSS', 'DISABLED'
 ];
 
 // Look-ups that fail for a moment only: a rule is saved although its strike cannot be chosen yet.
@@ -184,9 +184,6 @@ export class AlgoManager extends EventEmitter {
     tradeLevels() {
         return {};
     }
-
-    /** The entry rule does not fire on this event. */
-    noEntrySignal() {}
 
     tryLegExit() {
         return null;
@@ -1028,10 +1025,7 @@ export class AlgoManager extends EventEmitter {
             return null;
         }
         const trigger = {};
-        if (!this.entrySignal(rule, candle, tickMode, signalSymbol, direction, trigger, legKey, eventMeta)) {
-            this.noEntrySignal(check, trigger);
-            return null;
-        }
+        if (!this.entrySignal(rule, candle, tickMode, signalSymbol, direction, trigger, legKey, eventMeta)) return null;
         const block = (reason, more = {}) => {
             this.emitSkipOnce({ ...base, action: 'BLOCKED', reason, trigger, ...more });
             return null;

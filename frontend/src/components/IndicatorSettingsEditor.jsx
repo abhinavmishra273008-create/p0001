@@ -237,13 +237,13 @@ function setAt(obj, path, value) {
  * `ref.current.saveIfDirty()`, so edits here are never lost by saving only the rule.
  */
 export const IndicatorSettingsEditor = forwardRef(function IndicatorSettingsEditor(
-    { conditions = [], indicators = [], onSaved = null },
+    { indicators = [], onSaved = null },
     ref
 ) {
     const { apiGet, apiPut } = useApi();
     const keys = useMemo(
-        () => [...new Set([...conditions.map(indicatorKeyForCondition), ...indicators].filter(Boolean))],
-        [conditions.join('|'), indicators.join('|')] // eslint-disable-line react-hooks/exhaustive-deps
+        () => [...new Set(indicators)],
+        [indicators.join('|')] // eslint-disable-line react-hooks/exhaustive-deps
     );
     // Edits that are not saved yet are still there after a refresh.
     const unsaved = useRestored('indicatorSettings');

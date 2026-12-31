@@ -99,7 +99,7 @@ export async function loadRecordingForReplay({ filePath, instrumentFor = () => n
     const bundle = await readRecordingBundle(filePath);
     const describe = ({ symbol, ticks }) => {
         const [first] = ticks;
-        const instrument = instrumentFor(symbol);
+        const instrument = instrumentFor(symbol, first);
         return {
             symbol,
             ...extractOptionMeta(first, symbol),

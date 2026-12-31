@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useApi } from '../lib/apiContext';
 import { useKeep, useRestored } from '../lib/keptState';
-import { AutomationChart } from './AutomationChart';
+import { AutomationChart, TradeHistory } from './AutomationChart';
 import { UNDERLYING_KEY } from './OptionChain';
 import { sameSymbol } from '../lib/symbols';
 import { chartOverrideFromSettings, FILTER_OPTIONS, IndicatorSettingsEditor, indicatorKeyForCondition } from './IndicatorSettingsEditor';
@@ -19,12 +19,8 @@ const DEFAULT_RULE = {
     tradingsymbol: '',
     timeframe: 'ONE_MINUTE',
     maxEntriesPerDay: 0,
-    // Which bar entry filters judge: 'auto' = the bar the signal uses, 'forming', or 'closed'.
-    filterBar: 'auto',
-    // Indicator + Candle Confirm mode: the indicator whose state must match the candle colour,
-    // and how its exit combines the two.
+    // The indicator next to the candles, once one is chosen. The trigger's priority says which of the two decides.
     confirmIndicator: 'supertrend',
-    exitLogic: 'AND',
     strikeSelection: {
         enabled: false,
         underlying: 'NIFTY',
@@ -38,12 +34,23 @@ const DEFAULT_RULE = {
     schedule: { startTime: '09:20', noNewEntryAfter: '14:45', squareOffTime: '15:15' },
     entryTrigger: { mode: 'CANDLE_GREEN_TICK', timing: 'TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_UP' },
     exitTrigger: { mode: 'CANDLE_RED_TICK_START', timing: 'TICK', tickBufferPoints: 0, indicatorCondition: 'SMA_CROSS_DOWN' },
-    // Every enabled filter must agree before the rule enters, e.g. Supertrend red -> no CE entry.
-    entryFilters: [],
     // Renko / Line Break / Point & Figure settings (box size 0 = automatic)
     chartParams: { renkoBoxSize: 0, lineBreakLines: 3, pnfBoxSize: 0, pnfReversal: 3 }
 };
 
+/** What a new rule starts with. With a recording: its contracts, any other one has no prices there. */
+function newRuleFor(recorded) {
+    if (recorded.length === 0) return DEFAULT_RULE;
+    const [{ underlying, expiry, strike, optionType }] = recorded;
+    const both = recorded.some((item) => item.strike === strike && item.expiry === expiry && item.optionType !== optionType);
+    return {
+        ...DEFAULT_RULE,
+        strikeSelection: {
+            ...DEFAULT_RULE.strikeSelection,
+            enabled: true, underlying, expiry, optionType: both ? 'BOTH' : optionType, mode: 'EXACT_STRIKE', strikePrice: strike
+        }
+    };
+}
 
 const FALLBACK_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX'];
 
@@ -81,6 +88,7 @@ const STATE_TEXT = {
     SQUARED_OFF: 'Squared off today',
     RISK_LOCKED: 'Risk locked',
     MAX_TRADES_DONE: 'Daily trade limit reached',
+    STOPPED_BY_LOSS: 'Stopped by its stop loss (rule OFF and ON starts it again)',
     PROFIT_TARGET_DONE: 'Profit target of the day reached',
     WAITING_BROKER_SYNC: 'Waiting for the positions of the broker',
     PAUSED: 'Paused (entries blocked)',
@@ -115,60 +123,12 @@ const CHART_TYPE_OPTIONS = [
     { value: 'step', label: 'Step Line' }
 ];
 
-const ENTRY_INDICATOR_CONDITIONS = [
-    { value: 'SMA_CROSS_UP', label: 'SMA Cross Up' },
-    { value: 'EMA_CROSS_UP', label: 'EMA Cross Up' },
-    { value: 'SUPERTREND_BUY', label: 'Supertrend Flip Bullish' },
-    { value: 'RSI_OVERSOLD_CROSS_UP', label: 'RSI Crosses Above Oversold' },
-    { value: 'MACD_CROSS_UP', label: 'MACD Cross Above Signal' },
-    { value: 'HMA_CROSS_UP', label: 'Price Crosses Above Hull MA' },
-    { value: 'TEMA_CROSS_UP', label: 'Price Crosses Above Triple EMA' },
-    { value: 'OBV_CROSS_UP', label: 'OBV Crosses Above Its Signal (needs volume)' },
-    { value: 'STOCHRSI_K_CROSS_UP', label: 'Stoch RSI %K Crosses Above %D' },
-    { value: 'STOCHRSI_OVERSOLD_CROSS_UP', label: 'Stoch RSI %K Crosses Above Oversold' },
-    { value: 'PSAR_BUY', label: 'Parabolic SAR Flips Below Price' },
-    { value: 'BB_LOWER_CROSS_UP', label: 'Bollinger: Price Crosses Back Above Lower Band' },
-    { value: 'BB_MIDDLE_CROSS_UP', label: 'Bollinger: Price Crosses Above Middle Band' },
-    { value: 'BB_UPPER_BREAKOUT', label: 'Bollinger: Price Breaks Above Upper Band' },
-    { value: 'VWAP_CROSS_UP', label: 'Price Crosses Above VWAP (needs volume)' },
-    { value: 'ICHIMOKU_TK_CROSS_UP', label: 'Ichimoku: Tenkan Crosses Above Kijun' },
-    { value: 'ICHIMOKU_CLOUD_BREAKOUT', label: 'Ichimoku: Price Breaks Above the Cloud' },
-    { value: 'STOCH_K_CROSS_UP', label: 'Stochastic %K Crosses Above %D' },
-    { value: 'STOCH_OVERSOLD_CROSS_UP', label: 'Stochastic %K Crosses Above Oversold' }
-];
-
-const EXIT_INDICATOR_CONDITIONS = [
-    { value: 'SMA_CROSS_DOWN', label: 'SMA Cross Down' },
-    { value: 'EMA_CROSS_DOWN', label: 'EMA Cross Down' },
-    { value: 'SUPERTREND_SELL', label: 'Supertrend Flip Bearish' },
-    { value: 'RSI_OVERBOUGHT_CROSS_DOWN', label: 'RSI Crosses Below Overbought' },
-    { value: 'MACD_CROSS_DOWN', label: 'MACD Cross Below Signal' },
-    { value: 'HMA_CROSS_DOWN', label: 'Price Crosses Below Hull MA' },
-    { value: 'TEMA_CROSS_DOWN', label: 'Price Crosses Below Triple EMA' },
-    { value: 'OBV_CROSS_DOWN', label: 'OBV Crosses Below Its Signal (needs volume)' },
-    { value: 'STOCHRSI_K_CROSS_DOWN', label: 'Stoch RSI %K Crosses Below %D' },
-    { value: 'STOCHRSI_OVERBOUGHT_CROSS_DOWN', label: 'Stoch RSI %K Crosses Below Overbought' },
-    { value: 'PSAR_SELL', label: 'Parabolic SAR Flips Above Price' },
-    { value: 'BB_UPPER_CROSS_DOWN', label: 'Bollinger: Price Crosses Back Below Upper Band' },
-    { value: 'BB_MIDDLE_CROSS_DOWN', label: 'Bollinger: Price Crosses Below Middle Band' },
-    { value: 'BB_LOWER_BREAKDOWN', label: 'Bollinger: Price Breaks Below Lower Band' },
-    { value: 'VWAP_CROSS_DOWN', label: 'Price Crosses Below VWAP (needs volume)' },
-    { value: 'ICHIMOKU_TK_CROSS_DOWN', label: 'Ichimoku: Tenkan Crosses Below Kijun' },
-    { value: 'ICHIMOKU_CLOUD_BREAKDOWN', label: 'Ichimoku: Price Breaks Below the Cloud' },
-    { value: 'STOCH_K_CROSS_DOWN', label: 'Stochastic %K Crosses Below %D' },
-    { value: 'STOCH_OVERBOUGHT_CROSS_DOWN', label: 'Stochastic %K Crosses Below Overbought' }
-];
-
 const CONFIRM_MODE = 'INDICATOR_CANDLE_CONFIRM';
 // Directional indicators only: ATR and Volume have no bullish / bearish side.
 const CONFIRM_INDICATOR_OPTIONS = FILTER_OPTIONS.filter((opt) => !['atr', 'volume'].includes(opt.value));
 const VOLUME_ONLY_INDICATORS = ['vwap', 'obv'];
-const EXIT_LOGIC_OPTIONS = [
-    { value: 'AND', label: 'Indicator bearish AND candle red (both)' },
-    { value: 'OR', label: 'Indicator bearish OR candle red (either)' },
-    { value: 'INDICATOR_ONLY', label: 'Indicator bearish only (ignore the candle)' },
-    { value: 'CANDLE_ONLY', label: 'Candle red only (ignore the indicator)' }
-];
+const priorityOf = (trigger) => (trigger?.priority === 'GRAPH' ? 'GRAPH' : 'INDICATOR');
+const indicatorHasPriority = (trigger) => trigger?.mode === CONFIRM_MODE && priorityOf(trigger) === 'INDICATOR';
 const confirmLabel = (value) => CONFIRM_INDICATOR_OPTIONS.find((opt) => opt.value === value)?.label || value;
 
 const TIMEFRAME_OPTIONS = [
@@ -188,21 +148,18 @@ const CANDLE_MODES = {
     entry: { TICK: 'CANDLE_GREEN_TICK', CLOSE: 'CANDLE_GREEN_CLOSE', noWick: 'NOWICK_GREEN_TICK' },
     exit: { TICK: 'CANDLE_RED_TICK_START', CLOSE: 'CANDLE_RED_CLOSE', noWick: 'NOWICK_RED_TICK' }
 };
+const SIGNAL = 'SIGNAL';
 const BASIS_OPTIONS = {
     entry: [
-        { value: 'CANDLE', label: 'Graph only (candle colour)' },
-        { value: 'INDICATOR', label: 'Indicator only' },
-        { value: CONFIRM_MODE, label: 'Graph + indicator (both)' },
-        { value: 'IMMEDIATE', label: 'Start time (no candle, no indicator)' }
+        { value: SIGNAL, label: 'Buy signal' },
+        { value: 'IMMEDIATE', label: 'Start time (no signal)' }
     ],
     exit: [
-        { value: 'CANDLE', label: 'Graph only (candle colour)' },
-        { value: 'INDICATOR', label: 'Indicator only' },
-        { value: CONFIRM_MODE, label: 'Graph + indicator' },
+        { value: SIGNAL, label: 'Sell signal' },
         { value: 'RISK_ONLY', label: 'Risk Management / Square-Off only' }
     ]
 };
-const basisOf = (side, mode) => (BASIS_OPTIONS[side].some((opt) => opt.value === mode) ? mode : 'CANDLE');
+const basisOf = (side, mode) => (BASIS_OPTIONS[side].some((opt) => opt.value === mode) ? mode : SIGNAL);
 const atClose = (trigger) => {
     if (['CANDLE_GREEN_CLOSE', 'CANDLE_RED_CLOSE'].includes(trigger?.mode)) return true;
     if (['CANDLE_GREEN_TICK', 'CANDLE_RED_TICK_START'].includes(trigger?.mode)) return false;
@@ -210,9 +167,35 @@ const atClose = (trigger) => {
 };
 
 /** The trigger with another basis, candle shape or timing; what is not given stays as it is. */
-function withTrigger(side, trigger, { basis = basisOf(side, trigger.mode), noWick = trigger.mode === CANDLE_MODES[side].noWick, timing = atClose(trigger) ? 'CLOSE' : 'TICK' }) {
+function withTrigger(side, trigger, { basis = basisOf(side, trigger.mode), indicator = trigger.mode === CONFIRM_MODE, noWick = trigger.mode === CANDLE_MODES[side].noWick, timing = atClose(trigger) ? 'CLOSE' : 'TICK' }) {
     const candleMode = CANDLE_MODES[side][noWick ? 'noWick' : timing];
-    return { ...trigger, timing, mode: basis === 'CANDLE' ? candleMode : basis };
+    return { ...trigger, timing, mode: basis !== SIGNAL ? basis : indicator ? CONFIRM_MODE : candleMode };
+}
+
+/** The one signal of a rule: its indicator ('' = candles only) and which of the two decides. */
+function signalOf(rule) {
+    const trigger = [rule.entryTrigger, rule.exitTrigger].find((item) => item?.mode === CONFIRM_MODE);
+    return { indicator: trigger ? rule.confirmIndicator || 'supertrend' : '', priority: priorityOf(trigger) };
+}
+
+/** The rule with one signal for entry and exit. "Start time" and "Risk Management only" stay. */
+function withSignal(rule, { indicator, priority }) {
+    const side = (name, trigger) => ({ ...withTrigger(name, trigger, { indicator: Boolean(indicator) }), priority });
+    return {
+        ...rule,
+        confirmIndicator: indicator || rule.confirmIndicator,
+        entryTrigger: side('entry', rule.entryTrigger),
+        exitTrigger: side('exit', rule.exitTrigger)
+    };
+}
+
+/** A rule saved with the earlier separate conditions and filters, as the form shows it now: one signal, no hidden filter. */
+function withOneSignal(rule) {
+    const old = [rule.entryTrigger, rule.exitTrigger].find((trigger) => ['INDICATOR', CONFIRM_MODE].includes(trigger.mode));
+    const signal = old?.mode === 'INDICATOR'
+        ? { indicator: indicatorKeyForCondition(old.indicatorCondition) || 'supertrend', priority: 'INDICATOR' }
+        : signalOf(rule);
+    return { ...withSignal(rule, signal), entryFilters: [], filterBar: 'auto' };
 }
 
 /** What the trigger obeys, on which candle shape, and when it acts. */
@@ -220,7 +203,7 @@ function TriggerFields({ rule, updateRuleField, side }) {
     const field = `${side}Trigger`;
     const trigger = rule[field];
     const basis = basisOf(side, trigger.mode);
-    const change = (next) => updateRuleField((current) => ({ ...current, [field]: withTrigger(side, current[field], next) }));
+    const change = (next) => updateRuleField((current) => ({ ...current, [field]: withTrigger(side, current[field], { indicator: Boolean(signalOf(current).indicator), ...next }) }));
     const [colour, noWickText] = side === 'entry' ? ['Green', 'open = low, close = high'] : ['Red', 'open = high, close = low'];
     return (
         <>
@@ -229,7 +212,7 @@ function TriggerFields({ rule, updateRuleField, side }) {
                     {BASIS_OPTIONS[side].map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
                 </select>
             </label>
-            {basis === 'CANDLE' && (
+            {basis === SIGNAL && trigger.mode !== CONFIRM_MODE && (
                 <label className="block text-[11px] text-slate-400">Candle
                     <select value={trigger.mode === CANDLE_MODES[side].noWick ? 'NOWICK' : 'NORMAL'} onChange={(event) => change({ noWick: event.target.value === 'NOWICK' })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                         <option value="NORMAL">{colour} candle</option>
@@ -237,7 +220,7 @@ function TriggerFields({ rule, updateRuleField, side }) {
                     </select>
                 </label>
             )}
-            {!['IMMEDIATE', 'RISK_ONLY'].includes(basis) && (
+            {basis === SIGNAL && (
                 <label className="block text-[11px] text-slate-400">When
                     <select value={atClose(trigger) ? 'CLOSE' : 'TICK'} onChange={(event) => change({ timing: event.target.value })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                         <option value="TICK">At once, on the live tick</option>
@@ -253,8 +236,8 @@ function triggerText(side, trigger) {
     if (trigger?.mode === 'IMMEDIATE') return 'start-time entry';
     if (trigger?.mode === 'RISK_ONLY') return 'risk/time exit';
     const colour = side === 'entry' ? 'green' : 'red';
-    const what = { INDICATOR: 'indicator', [CONFIRM_MODE]: 'candle + indicator' }[trigger?.mode]
-        || `${trigger?.mode === CANDLE_MODES[side].noWick ? 'no-wick ' : ''}${colour} candle`;
+    const what = (trigger?.mode === 'INDICATOR' || indicatorHasPriority(trigger)) ? 'indicator'
+        : `${trigger?.mode === CANDLE_MODES[side].noWick ? 'no-wick ' : ''}${colour} candle`;
     return `${what} ${side} (${atClose(trigger) ? 'candle close' : 'live'})`;
 }
 
@@ -269,8 +252,10 @@ function scanningText(rule) {
     switch (rule?.entryTrigger?.mode) {
         case 'IMMEDIATE': return 'Entering at the next live price';
         case 'NOWICK_GREEN_TICK': return `Waiting for a green ${candle} with no wicks (open = low, close = high)${when}`;
-        case 'INDICATOR': return `Waiting for the entry indicator to turn on the ${candle}s${when}`;
-        case CONFIRM_MODE: return `Waiting for ${confirmLabel(rule.confirmIndicator || 'supertrend')} to turn bullish on a green ${candle}${when}`;
+        case 'INDICATOR': return `Waiting for the entry indicator to be on the buy side on the ${candle}s${when}`;
+        case CONFIRM_MODE: return indicatorHasPriority(rule.entryTrigger)
+            ? `Waiting for ${confirmLabel(rule.confirmIndicator || 'supertrend')} to be bullish on the ${candle}s${when}`
+            : `Waiting for a green ${candle}${when}`;
         default: return `Waiting for a green ${candle}${when}`;
     }
 }
@@ -283,48 +268,70 @@ function holdText(rule) {
         case 'NOWICK_RED_TICK': return `exits on a red candle with no wicks (open = high, close = low; ${when}), risk rules or ${squareOff}`;
         case 'INDICATOR': return `exits on the indicator signal (${when}), risk rules or ${squareOff}`;
         case CONFIRM_MODE: {
-            const name = confirmLabel(rule.confirmIndicator || 'supertrend');
-            const how = {
-                OR: `${name} bearish or a red candle`,
-                INDICATOR_ONLY: `${name} bearish`,
-                CANDLE_ONLY: 'a red candle'
-            }[rule.exitLogic] || `${name} bearish and a red candle`;
+            const how = indicatorHasPriority(rule.exitTrigger) ? `${confirmLabel(rule.confirmIndicator || 'supertrend')} turning bearish` : 'a red candle';
             return `exits on ${how} (${when}), risk rules or ${squareOff}`;
         }
         default: return `exits on a red candle (${when}), risk rules or ${squareOff}`;
     }
 }
 
-/** Picker for the Indicator + Candle Confirm indicator (shared by the entry and exit modes). */
-function ConfirmIndicatorField({ rule, updateRuleField, side }) {
-    const value = rule.confirmIndicator || 'supertrend';
-    const chosen = CONFIRM_INDICATOR_OPTIONS.find((opt) => opt.value === value) || CONFIRM_INDICATOR_OPTIONS[0];
-    const readsSpot = Boolean(rule.strikeSelection?.enabled) && rule.signalSource === 'SPOT' && rule.entryTrigger?.mode !== 'IMMEDIATE';
-    const volumeOnSpot = readsSpot && VOLUME_ONLY_INDICATORS.includes(value);
+/** The one place that says what buys and what sells: the indicator or the candles. */
+function SignalFields({ rule, updateRuleField }) {
+    const { indicator, priority } = signalOf(rule);
+    const change = (next) => updateRuleField((current) => withSignal(current, { ...signalOf(current), ...next }));
+    const chosen = CONFIRM_INDICATOR_OPTIONS.find((opt) => opt.value === indicator);
+    const buys = basisOf('entry', rule.entryTrigger.mode) === SIGNAL;
+    const sells = basisOf('exit', rule.exitTrigger.mode) === SIGNAL;
+    const used = buys || sells;
+    const readsSpot = Boolean(rule.strikeSelection?.enabled) && rule.signalSource === 'SPOT' && rule.entryTrigger.mode !== 'IMMEDIATE';
+    // On spot candles a PE is bought on the bearish side; every other contract on the bullish side of its own candles.
+    const type = readsSpot ? rule.strikeSelection.optionType : '';
+    const [call, put] = [type !== 'PE' && (type ? ' CE' : ' '), ['PE', 'BOTH'].includes(type) && ' PE'];
+    const byIndicator = Boolean(chosen) && priority === 'INDICATOR';
+    const [up, down] = byIndicator ? [`${chosen.label} ${chosen.bull}`, `${chosen.label} ${chosen.bear}`] : ['Green candle', 'Red candle'];
+    const does = (buy, sell) => [buys && buy && `BUY${buy}`, sells && sell && `SELL${sell}`].filter(Boolean).join(', ');
+    const onUp = does(call, put);
+    const onDown = does(put, call);
     return (
-        <label className="block text-[11px] text-slate-400">Confirm indicator
-            <select
-                value={value}
-                onChange={(event) => updateRuleField((current) => ({ ...current, confirmIndicator: event.target.value }))}
-                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-            >
-                {CONFIRM_INDICATOR_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                ))}
-            </select>
-            <span className="mt-0.5 block text-[10px] text-slate-500">
-                {side === 'entry'
-                    ? `Enters when ${chosen.label} has just turned (${chosen.bull}) and the candle of that turn is green. If it was so already, the rule waits for the next turn.`
-                    : `Exit reads ${chosen.label}: bearish = ${chosen.bear}.`}
-                {' '}Equal values or too little history count as neither side; a doji candle is neither green nor red.
-            </span>
-            {volumeOnSpot && (
+        <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+            <h3 className="text-xs font-bold text-slate-300">Buy / Sell Signal</h3>
+            <div className="grid gap-2 sm:grid-cols-2">
+                <label className="block text-[11px] text-slate-400">Indicator
+                    <select value={indicator} disabled={!used} onChange={(event) => change({ indicator: event.target.value })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100 disabled:opacity-50">
+                        <option value="">No indicator (graph only)</option>
+                        {CONFIRM_INDICATOR_OPTIONS.map((opt) => (
+                            <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                    </select>
+                </label>
+                {chosen && (
+                    <label className="block text-[11px] text-slate-400">Priority
+                        <select value={priority} onChange={(event) => change({ priority: event.target.value })} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
+                            <option value="INDICATOR">Indicator decides</option>
+                            <option value="GRAPH">Graph decides (candle colour)</option>
+                        </select>
+                    </label>
+                )}
+            </div>
+            <p className="text-[11px] leading-snug text-slate-300">
+                {onUp && <span className="block">{up} → <b className="text-emerald-300">{onUp}</b></span>}
+                {onDown && <span className="block">{down} → <b className="text-rose-300">{onDown}</b></span>}
+                {!used && 'Not used: the entry is at the start time and the exit is by Risk Management / Square-Off only.'}
+            </p>
+            {chosen && (
+                <p className="text-[10px] leading-snug text-slate-500">
+                    {byIndicator
+                        ? `${buys ? 'Buys as long as the indicator is on the buy side, also when it was so already. ' : ''}The candle colour is only shown.`
+                        : `${chosen.label} is only shown on the chart.`}
+                </p>
+            )}
+            {readsSpot && byIndicator && VOLUME_ONLY_INDICATORS.includes(indicator) && (
                 <span className="mt-1 block rounded border border-rose-500/40 bg-rose-950/30 px-2 py-1 text-[11px] text-rose-200">
                     {chosen.label} needs volume, and index (spot) candles have none, so this rule would never trade. Use option contract
                     candles or another indicator. Saving is refused.
                 </span>
             )}
-        </label>
+        </div>
     );
 }
 
@@ -352,17 +359,18 @@ export function AlgoAutomationPanel({
     ticks = {},
     subscribeChart,
     unsubscribeChart,
-    addCandleListener
+    addCandleListener,
+    recordedContracts = []
 }) {
     const { apiDelete, apiGet, apiPost } = useApi();
     const [status, setStatus] = useState({ enabled: false, masterEnabled: false, activeRuleCount: 0, stopAll: false, ruleStates: {}, legContracts: {}, entriesToday: {}, risk: null, rules: [] });
     const [statusLoaded, setStatusLoaded] = useState(false);
     // After a refresh the same rule is open, with the edits that are not saved yet.
     const before = useRestored('algo1Form');
-    const [rule, setRule] = useState(before?.dirty ? before.rule : { ...DEFAULT_RULE, tradingsymbol: selectedSymbol });
+    const [recorded] = useState(recordedContracts); // they stay the same while a recording is open
+    const [newRule] = useState(() => newRuleFor(recorded));
+    const [rule, setRule] = useState(before?.dirty ? withOneSignal(before.rule) : { ...newRule, tradingsymbol: selectedSymbol });
     const [automationIndicatorSettings, setAutomationIndicatorSettings] = useState(null);
-    // Risk rules as edited in the risk panel (saved or not), for the "no stop loss" warning.
-    const [riskForm, setRiskForm] = useState(null);
     const [underlyings, setUnderlyings] = useState(FALLBACK_UNDERLYINGS);
     const [underlyingQuery, setUnderlyingQuery] = useState('');
     const [expiries, setExpiries] = useState([]);
@@ -396,14 +404,14 @@ export function AlgoAutomationPanel({
 
     const applyStoredRule = (stored) => {
         if (!stored) return;
-        setRule({
+        setRule(withOneSignal({
             ...DEFAULT_RULE,
             ...stored,
             strikeSelection: { ...DEFAULT_RULE.strikeSelection, ...(stored.strikeSelection || {}) },
             schedule: { ...DEFAULT_RULE.schedule, ...(stored.schedule || {}) },
             entryTrigger: { ...DEFAULT_RULE.entryTrigger, ...(stored.entryTrigger || {}) },
             exitTrigger: { ...DEFAULT_RULE.exitTrigger, ...(stored.exitTrigger || {}) }
-        });
+        }));
     };
 
     const loadUnderlyings = async () => {
@@ -663,31 +671,20 @@ export function AlgoAutomationPanel({
         return () => { active = false; };
     }, []);
 
-    const usesConfirm = rule.entryTrigger?.mode === CONFIRM_MODE || rule.exitTrigger?.mode === CONFIRM_MODE;
-    // Entry filters plus the confirm indicator: their settings are editable below and drawn on the chart.
-    const activeFilterKeys = useMemo(() => {
-        const keys = (rule.entryFilters || []).filter((f) => f.enabled !== false).map((f) => f.indicator);
-        if (usesConfirm && !keys.includes(rule.confirmIndicator || 'supertrend')) keys.push(rule.confirmIndicator || 'supertrend');
-        return keys;
-    }, [rule.entryFilters, usesConfirm, rule.confirmIndicator]);
-    const riskNow = riskForm || status.risk?.settings || {};
-    const stopLossOn = Boolean(riskNow.sl_enabled) && Number(riskNow.sl_points) > 0;
+    // The indicator of the signal: its settings are editable below and it is drawn on the chart.
+    const { indicator: signalIndicator } = signalOf(rule);
+    const signalIndicators = useMemo(() => (signalIndicator ? [signalIndicator] : []), [signalIndicator]);
 
-    // Like the chart type, the automation chart shows the indicators this rule uses:
-    // its entry filters and its indicator entry/exit conditions.
+    // Like the chart type, the automation chart shows the indicator this rule uses.
     const chartIndicatorOverride = useMemo(() => {
-        const keys = new Set(activeFilterKeys);
-        if (rule.entryTrigger?.mode === 'INDICATOR') keys.add(indicatorKeyForCondition(rule.entryTrigger.indicatorCondition));
-        if (rule.exitTrigger?.mode === 'INDICATOR') keys.add(indicatorKeyForCondition(rule.exitTrigger.indicatorCondition));
-        keys.delete(null);
-        const base = chartOverrideFromSettings([...keys], automationIndicatorSettings || {}) || { enabled: {}, params: {} };
+        const base = chartOverrideFromSettings(signalIndicators, automationIndicatorSettings || {}) || { enabled: {}, params: {} };
         // Renko / Line Break / P&F on the automation chart use this rule's own settings.
         const cp = { ...DEFAULT_RULE.chartParams, ...(rule.chartParams || {}) };
         return {
             enabled: base.enabled,
             params: { ...base.params, renkoBox: cp.renkoBoxSize, lbLines: cp.lineBreakLines, pnfBox: cp.pnfBoxSize, pnfReversal: cp.pnfReversal }
         };
-    }, [activeFilterKeys, rule.entryTrigger, rule.exitTrigger, rule.chartParams, automationIndicatorSettings]);
+    }, [signalIndicators, rule.chartParams, automationIndicatorSettings]);
 
     const ruleTrades = useMemo(() => {
         const all = Array.isArray(status.tradeLog) ? status.tradeLog : [];
@@ -810,8 +807,21 @@ export function AlgoAutomationPanel({
                 });
             }
         }
+        // The rule picks a contract that is not in the recording: the recorded ones are shown.
+        if (recorded.length > 0 && !list.some((item) => recorded.some(({ symbol }) => sameSymbol(symbol, item.symbol)))) {
+            return [
+                ...recorded.map((contract, index) => ({
+                    ...contract,
+                    key: recorded.findIndex(({ optionType }) => optionType === contract.optionType) === index ? contract.optionType : contract.symbol,
+                    label: `Recorded · ${contract.underlying} ${contract.strike} ${contract.optionType}`,
+                    position: null
+                })),
+                ...list.filter((item) => item.key === 'SPOT')
+            ];
+        }
         return list;
     }, [
+        recorded,
         rule.id,
         rule.tradingsymbol,
         rule.symboltoken,
@@ -832,7 +842,7 @@ export function AlgoAutomationPanel({
         if (status.entriesPaused) return `Paused — ${status.pauseReason || 'Manual Exit All'} (exits keep running)`;
         if (!savedRule) return 'Not saved yet';
         if (!masterOn) return 'Paused — Automation master is OFF';
-        if (!savedRule.enabled) return 'This rule is OFF';
+        if (!savedRule.enabled) return savedRule.stoppedByLoss ? 'Stopped: the stop loss was hit. Switch the rule ON to trade again' : 'This rule is OFF';
         const exitText = holdText(savedRule);
         if (currentState === 'WAITING_FOR_START_TIME') return `Waiting for ${savedRule.schedule?.startTime} IST`;
         if (currentState === 'NO_NEW_ENTRIES') return `No new entries after ${savedRule.schedule?.noNewEntryAfter} IST`;
@@ -1004,7 +1014,7 @@ export function AlgoAutomationPanel({
             await apiDelete(`/api/algo/rules/${encodeURIComponent(id)}`);
             if (rule.id === id) {
                 markDirty(false);
-                setRule({ ...DEFAULT_RULE, id: 'default', tradingsymbol: selectedSymbol });
+                setRule({ ...newRule, id: 'default', tradingsymbol: selectedSymbol });
             }
             await refresh(null);
         } catch (err) {
@@ -1019,7 +1029,7 @@ export function AlgoAutomationPanel({
         setError('');
         setSavedMsg('');
         setRule({
-            ...DEFAULT_RULE,
+            ...newRule,
             id: makeRuleId('rule'),
             tradingsymbol: ''
         });
@@ -1195,15 +1205,13 @@ export function AlgoAutomationPanel({
                 </div>
             )}
 
-            {/* Live chart of the exact chosen strike(s) / instrument with Initial & Final markings */}
+            {/* Live chart of the exact chosen strike(s) / instrument with an arrow at every entry and exit */}
             <AutomationChart
                 instruments={chartInstruments}
                 defaultInterval={rule.timeframe || 'ONE_MINUTE'}
                 chartType={rule.chartType || 'candle'}
                 indicatorOverride={chartIndicatorOverride}
                 trades={ruleTrades}
-                risk={status.risk}
-                schedule={rule.schedule}
                 resolving={resolvingStrike}
                 feedState={feedState}
                 ticks={ticks}
@@ -1212,8 +1220,10 @@ export function AlgoAutomationPanel({
                 addCandleListener={addCandleListener}
             />
 
+            <TradeHistory trades={status.tradeLog} activeEntries={status.activeEntries} ticks={ticks} />
+
             {/* Risk rules: one editor for every position, manual and automated */}
-            <RiskManagementPanel ref={riskPanelRef} risk={status.risk} onChanged={() => refresh(null)} onFormChange={setRiskForm} />
+            <RiskManagementPanel ref={riskPanelRef} risk={status.risk} onChanged={() => refresh(null)} />
 
             {/* Strike Selection & Symbol/IPO Setup */}
             <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
@@ -1485,6 +1495,8 @@ export function AlgoAutomationPanel({
                 )}
             </div>
 
+            <SignalFields rule={rule} updateRuleField={updateRuleField} />
+
             <div className="grid gap-3 lg:grid-cols-3">
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
                     <h3 className="text-xs font-bold text-slate-300">IST Scheduler &amp; Lots</h3>
@@ -1546,7 +1558,7 @@ export function AlgoAutomationPanel({
                             </select>
                         </label>
                     )}
-                    <label className="block text-[11px] text-slate-400">Timeframe (entry, exit, indicators and filters)
+                    <label className="block text-[11px] text-slate-400">Timeframe (entry, exit and indicator)
                         <select value={rule.timeframe || 'ONE_MINUTE'} onChange={(event) => updateRuleField((current) => ({ ...current, timeframe: event.target.value }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
                             {TIMEFRAME_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
                         </select>
@@ -1595,20 +1607,6 @@ export function AlgoAutomationPanel({
                         </div>
                     )}
                     <TriggerFields rule={rule} updateRuleField={updateRuleField} side="entry" />
-                    {rule.entryTrigger.mode === CONFIRM_MODE && (
-                        <ConfirmIndicatorField rule={rule} updateRuleField={updateRuleField} side="entry" />
-                    )}
-                    {rule.entryTrigger.mode === 'INDICATOR' && (
-                        <label className="block text-[11px] text-slate-400">Entry Indicator Condition
-                            <select value={rule.entryTrigger.indicatorCondition} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, indicatorCondition: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                                {ENTRY_INDICATOR_CONDITIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                            </select>
-                            <span className="mt-0.5 block text-[10px] text-slate-500">Enters only when the indicator turns now. If it was so already, the rule waits for the next turn.</span>
-                        </label>
-                    )}
-
                     {rule.entryTrigger.mode === 'NOWICK_GREEN_TICK' && (
                         <label className="block text-[11px] text-slate-400">Wick Tolerance (points)
                             <input type="number" min="0" step="0.05" value={rule.entryTrigger.wickTolerancePoints ?? 0} onChange={(event) => updateRuleField((current) => ({ ...current, entryTrigger: { ...current.entryTrigger, wickTolerancePoints: Math.max(0, Number(event.target.value) || 0) } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100" />
@@ -1616,45 +1614,13 @@ export function AlgoAutomationPanel({
                         </label>
                     )}
                     <p className="text-[10px] leading-snug text-slate-500">
-                        Entry, exit, indicators and filters all read the {timeframeLabel(rule)} candles of this chart type. After an exit the rule can enter again at once, also in the same candle.
+                        Entry, exit and the indicator all read the {timeframeLabel(rule)} candles of this chart type. After an exit the rule can enter again at once, also in the same candle.
                     </p>
                 </div>
 
                 <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
                     <h3 className="text-xs font-bold text-slate-300">Exit</h3>
                     <TriggerFields rule={rule} updateRuleField={updateRuleField} side="exit" />
-                    {rule.exitTrigger.mode === CONFIRM_MODE && rule.entryTrigger.mode !== CONFIRM_MODE && (
-                        <ConfirmIndicatorField rule={rule} updateRuleField={updateRuleField} side="exit" />
-                    )}
-                    {rule.exitTrigger.mode === CONFIRM_MODE && (
-                        <label className="block text-[11px] text-slate-400">Exit when
-                            <select
-                                value={rule.exitLogic || 'AND'}
-                                onChange={(event) => updateRuleField((current) => ({ ...current, exitLogic: event.target.value }))}
-                                className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                            >
-                                {EXIT_LOGIC_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-                            </select>
-                            <span className="mt-0.5 block text-[10px] text-slate-500">
-                                For a CE / buy. A PE read from spot candles uses the mirror (indicator bullish / green candle).
-                            </span>
-                        </label>
-                    )}
-                    {rule.exitTrigger.mode === CONFIRM_MODE && (rule.exitLogic || 'AND') === 'AND' && !stopLossOn && (
-                        <p className="rounded border border-amber-500/40 bg-amber-950/30 px-2 py-1.5 text-[11px] text-amber-200">
-                            Stop loss is off. With &quot;both&quot; the trade can stay open through red candles while the indicator is still
-                            bullish, with nothing limiting the loss but square-off. Turn on the Stop Loss in Risk Management, or exit on either.
-                        </p>
-                    )}
-                    {rule.exitTrigger.mode === 'INDICATOR' && (
-                        <label className="block text-[11px] text-slate-400">Exit Indicator Condition
-                            <select value={rule.exitTrigger.indicatorCondition} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, indicatorCondition: event.target.value } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100">
-                                {EXIT_INDICATOR_CONDITIONS.map((opt) => (
-                                    <option key={opt.value} value={opt.value}>{opt.label}</option>
-                                ))}
-                            </select>
-                        </label>
-                    )}
                     {rule.exitTrigger.mode === 'NOWICK_RED_TICK' && (
                         <label className="block text-[11px] text-slate-400">Wick Tolerance (points)
                             <input type="number" min="0" step="0.05" value={rule.exitTrigger.wickTolerancePoints ?? 0} onChange={(event) => updateRuleField((current) => ({ ...current, exitTrigger: { ...current.exitTrigger, wickTolerancePoints: Math.max(0, Number(event.target.value) || 0) } }))} className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100" />
@@ -1670,55 +1636,9 @@ export function AlgoAutomationPanel({
                 </div>
             </div>
 
-            <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-                <h3 className="text-xs font-bold text-slate-300">Trade Only When (Entry Filters)</h3>
-                <p className="text-[10px] leading-snug text-slate-500">
-                    The entry rule still decides when to trade, but every ticked indicator must also agree, or the trade is skipped
-                    and the rule keeps scanning. A bullish entry (normal / CE) needs the bullish side; the PE side of a Spot CE/PE flip
-                    needs the bearish side. Checked on this rule's own candles and chart type. Exits and Risk Management are not affected.
-                </p>
-                <label className="block text-[11px] text-slate-400">Filters read
-                    <select
-                        value={rule.filterBar || 'auto'}
-                        onChange={(event) => updateRuleField((current) => ({ ...current, filterBar: event.target.value }))}
-                        className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-slate-100"
-                    >
-                        <option value="auto">The same bar as the entry signal (default)</option>
-                        <option value="forming">The forming candle</option>
-                        <option value="closed">The last closed candle only</option>
-                    </select>
-                </label>
-                <div className="grid gap-1.5 sm:grid-cols-2">
-                    {FILTER_OPTIONS.map((opt) => {
-                        const checked = (rule.entryFilters || []).some((f) => f.indicator === opt.value && f.enabled !== false);
-                        return (
-                            <label key={opt.value} className={`flex items-start gap-2 rounded border px-2 py-1.5 text-[11px] ${checked ? 'border-cyan-500/40 bg-cyan-500/5 text-slate-200' : 'border-slate-800 text-slate-400'}`}>
-                                <input
-                                    type="checkbox"
-                                    className="mt-0.5"
-                                    checked={checked}
-                                    onChange={(event) => updateRuleField((current) => {
-                                        const rest = (current.entryFilters || []).filter((f) => f.indicator !== opt.value);
-                                        return { ...current, entryFilters: event.target.checked ? [...rest, { indicator: opt.value, enabled: true }] : rest };
-                                    })}
-                                />
-                                <span>
-                                    <span className="font-semibold">{opt.label}</span>
-                                    <span className="block text-[10px] text-slate-500">Buy / CE: {opt.bull} · PE: {opt.bear}</span>
-                                </span>
-                            </label>
-                        );
-                    })}
-                </div>
-            </div>
-
             <IndicatorSettingsEditor
                 ref={indicatorEditorRef}
-                conditions={[
-                    rule.entryTrigger.mode === 'INDICATOR' ? rule.entryTrigger.indicatorCondition : null,
-                    rule.exitTrigger.mode === 'INDICATOR' ? rule.exitTrigger.indicatorCondition : null
-                ].filter(Boolean)}
-                indicators={activeFilterKeys}
+                indicators={signalIndicators}
                 onSaved={setAutomationIndicatorSettings}
             />
 
