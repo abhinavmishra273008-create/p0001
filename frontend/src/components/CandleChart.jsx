@@ -1,5 +1,9 @@
 import { createChart, LineStyle } from 'lightweight-charts';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { RECORDING_API, useApi } from '../lib/apiContext';
+import { saveZoom, takeZoom, viewOf, zoomOf } from '../lib/chartCache';
+import { createStore, useStore } from '../lib/chartStore';
+import { applyRows } from '../lib/chartSeries';
 import {
     atr,
     bollinger,
@@ -16,7 +20,6 @@ import {
     obvSignal,
     psar,
     rsi,
-    sameBar,
     sma,
     stochastic,
     stochRsi,
@@ -223,12 +226,17 @@ function loadPrefs() {
     }
 }
 
-function CandleChartView({
-    candles = [],
-    liveCandle = null,
+const NO_CANDLES = [];
+const NOTHING_DRAWN = { symbol: '', interval: '', chartType: '', bars: [], rows: {}, marks: null, lines: null, series: null };
+
+// Draws from `inputStore`, outside React: prices never render it again, only its settings and another symbol do.
+const CandleChartView = memo(function CandleChartView({
+    // { candles, liveCandle, barColorOverrides }
+    inputStore,
+    lastTickStore,
     interval = 'ONE_MINUTE',
     onIntervalChange,
-    feedState = null,
+    feedConnection = 'DISCONNECTED',
     symbol = '',
     notice = '',
     // Optional trade marks: [{ time (UTC sec), position: 'belowBar'|'aboveBar', color, shape, text }]
@@ -244,15 +252,24 @@ function CandleChartView({
     // holdDisplayMode: 'REAL_WITH_SHADING' | 'PAINT_GREEN' | null
     // holdRanges: [{ startTime (UTC sec), endTime (UTC sec | null) }]
     holdDisplayMode = null,
-    holdRanges = null,
-    // Optional per-bar visual color overrides: { [timeSec]: 'green' | 'red' | 'grey' }
-    barColorOverrides = null
+    // When the chart gets narrower or wider, the same candles stay in view.
+    keepBarsOnResize = false,
+    holdRanges = null
 }) {
     const hostRef = useRef(null);
     const chartRef = useRef(null);
     const bagRef = useRef({ price: null, priceKind: null, extras: {} });
     const fitKeyRef = useRef('');
-    const syncRef = useRef({ key: '', bars: [], lastTime: 0 }); // what is drawn now
+    const keepBarsRef = useRef(keepBarsOnResize);
+    keepBarsRef.current = keepBarsOnResize;
+    const drawnRef = useRef(NOTHING_DRAWN); // what is on the chart now: its bars, and the rows of each series
+    const drawRef = useRef(null);
+    const zoomTimerRef = useRef(0);
+    const hoverStore = useRef(null);
+    hoverStore.current ||= createStore(null);
+    const shownStore = useRef(null); // what the texts around the chart need of the drawing
+    shownStore.current ||= createStore({ hasData: false, held: '', latest: null, readouts: [], autoBox: null });
+    const keepsZoom = useApi() !== RECORDING_API;
     const layoutRef = useRef('');
     const styleKeyRef = useRef('');
     const hoverFrameRef = useRef(0);
@@ -278,57 +295,13 @@ function CandleChartView({
     const LOCK_HINT = 'Used by the automation rule. Change it in Automation → Indicator Settings.';
     const [indicatorStyles, setIndicatorStyles] = useState(saved?.styles || DEFAULT_INDICATOR_STYLES);
     const [chartReady, setChartReady] = useState(0);
-    const [hover, setHover] = useState(null);
     const [indicatorSettingsOpen, setIndicatorSettingsOpen] = useState(false);
     const [settingsIndicator, setSettingsIndicator] = useState('supertrend');
     const [settingsTab, setSettingsTab] = useState('inputs');
 
-    const data = useMemo(
-        () => mergeLiveCandle(candles, liveCandle, INTERVAL_SECONDS[interval] || 60),
-        [candles, liveCandle, interval]
-    );
-    const volumeAvailable = useMemo(() => hasVolume(data), [data]);
+    // While the next chart loads there are no bars: the volume pane stays, so the page does not jump.
+    const hadVolumeRef = useRef(false);
     const isPriceChart = PRICE_CHART_TYPES.includes(chartType);
-    // The bars actually drawn: Heikin Ashi, Renko bricks, Line Break lines, P&F columns or the candles.
-    const display = useMemo(() => {
-        if (chartType === 'heikin') return heikinAshi(data);
-        return priceChartBars(data, chartType, {
-            renkoBoxSize: params.renkoBox,
-            lineBreakLines: params.lbLines,
-            pnfBoxSize: params.pnfBox,
-            pnfReversal: params.pnfReversal
-        }) || data;
-    }, [data, chartType, params.renkoBox, params.lbLines, params.pnfBox, params.pnfReversal]);
-
-    // On a Heikin Ashi chart the indicators read Heikin Ashi candles, exactly like the automation.
-    const studies = useMemo(() => {
-        // Indicators read the bars on screen (Heikin Ashi, Renko, ...), exactly like the automation.
-        const src = display;
-        return ({
-        sma: enabled.sma ? sma(src, params.sma) : [],
-        ema: enabled.ema ? ema(src, params.ema) : [],
-        // Slow line, drawn when the automation crosses fast vs slow (set by its indicator settings).
-        sma2: enabled.sma && Number(params.sma2) > 0 ? sma(src, params.sma2) : [],
-        ema2: enabled.ema && Number(params.ema2) > 0 ? ema(src, params.ema2) : [],
-        bb: enabled.bb ? bollinger(src, params.bbPeriod, params.bbMult) : null,
-        vwap: enabled.vwap && volumeAvailable ? vwap(src) : [],
-        supertrend: enabled.supertrend ? supertrend(src, params.stPeriod, params.stMult) : null,
-        ichimoku: enabled.ichimoku ? ichimoku(src, params.ichTenkan, params.ichKijun, params.ichSenkou, params.ichDisplacement) : null,
-        rsi: enabled.rsi ? rsi(src, params.rsi) : [],
-        macd: enabled.macd ? macd(src, params.macdFast, params.macdSlow, params.macdSignal) : null,
-        stoch: enabled.stoch ? stochastic(src, params.stochK, params.stochD) : null,
-        atr: enabled.atr ? atr(src, params.atr) : [],
-        obv: enabled.obv ? obv(src) : [],
-        obvSignal: enabled.obv ? obvSignal(src, params.obvSignal) : [],
-        hma: enabled.hma ? hma(src, params.hma) : [],
-        tema: enabled.tema ? tema(src, params.tema) : [],
-        psar: enabled.psar ? psar(src, params.psarStart, params.psarIncrement, params.psarMax) : [],
-        stochRsi: enabled.stochRsi
-            ? stochRsi(src, { rsiPeriod: params.srsiRsi, stochPeriod: params.srsiStoch, kSmoothing: params.srsiK, dSmoothing: params.srsiD })
-            : null,
-        volume: enabled.volume ? volumeBars(isPriceChart ? src : data) : []
-        });
-    }, [data, display, isPriceChart, enabled, params, volumeAvailable, chartType]);
 
     useEffect(() => {
         // Only the user's own choices are remembered, never an automation override.
@@ -382,43 +355,104 @@ function CandleChartView({
                 hoverFrameRef.current = 0;
                 const priceSeries = bagRef.current.price;
                 if (!param?.time || !priceSeries) {
-                    setHover((prev) => (prev === null ? prev : null));
+                    hoverStore.current.set(null);
                     return;
                 }
                 const bar = param.seriesData.get(priceSeries);
                 if (!bar) {
-                    setHover((prev) => (prev === null ? prev : null));
+                    hoverStore.current.set(null);
                     return;
                 }
-                setHover({ time: param.time, bar });
+                hoverStore.current.set({ time: param.time, bar });
             });
+        });
+
+        const keepZoom = () => {
+            const { symbol: of, interval: every, chartType: type, bars } = drawnRef.current;
+            const range = bars.length ? chart.timeScale().getVisibleLogicalRange() : null;
+            if (!range) return;
+            saveZoom(`${of}|${every}|${type}`, zoomOf(bars, range));
+        };
+        chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+            clearTimeout(zoomTimerRef.current);
+            if (keepsZoom) zoomTimerRef.current = setTimeout(keepZoom, 300);
         });
 
         const resizeObserver = new ResizeObserver((entries) => {
             const width = entries[0]?.contentRect?.width || 0;
-            if (width > 0) chart.applyOptions({ width });
+            if (!(width > 0)) return;
+            const bars = keepBarsRef.current ? chart.timeScale().getVisibleLogicalRange() : null;
+            chart.applyOptions({ width });
+            if (bars) chart.timeScale().setVisibleLogicalRange(bars);
         });
         resizeObserver.observe(hostRef.current);
         setChartReady((value) => value + 1);
 
         return () => {
             if (hoverFrameRef.current) cancelAnimationFrame(hoverFrameRef.current);
+            clearTimeout(zoomTimerRef.current);
             resizeObserver.disconnect();
             chart.remove();
             chartRef.current = null;
             bagRef.current = { price: null, priceKind: null, extras: {} };
             fitKeyRef.current = '';
-            syncRef.current = { key: '', bars: [], lastTime: 0 };
+            drawnRef.current = NOTHING_DRAWN;
             layoutRef.current = '';
             styleKeyRef.current = '';
         };
-    }, []);
+    }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-    useEffect(() => {
+    const draw = () => {
         const chart = chartRef.current;
-        if (!chart || !chartReady) return;
+        if (!chart) return;
+
+        const { candles, liveCandle, barColorOverrides } = inputStore.get();
+        const data = mergeLiveCandle(candles, liveCandle, INTERVAL_SECONDS[interval] || 60);
+        const before = drawnRef.current;
+        // The next chart is still loading: the last one stays, and says so.
+        if (!data.length && symbol && before.bars.length && isLoadingText(notice)) {
+            const held = `${before.symbol} ${INTERVALS.find(({ value }) => value === before.interval)?.label || ''}`.trim();
+            shownStore.current.set({ ...shownStore.current.get(), held });
+            return;
+        }
+        if (data.length > 0) hadVolumeRef.current = hasVolume(data);
+        const volumeAvailable = hadVolumeRef.current;
+        // The bars actually drawn: Heikin Ashi, Renko bricks, Line Break lines, P&F columns or the candles.
+        const display = chartType === 'heikin' ? heikinAshi(data) : priceChartBars(data, chartType, {
+            renkoBoxSize: params.renkoBox,
+            lineBreakLines: params.lbLines,
+            pnfBoxSize: params.pnfBox,
+            pnfReversal: params.pnfReversal
+        }) || data;
+        // Indicators read the bars on screen (Heikin Ashi, Renko, ...), exactly like the automation.
+        const src = display;
+        const studies = {
+            sma: enabled.sma ? sma(src, params.sma) : [],
+            ema: enabled.ema ? ema(src, params.ema) : [],
+            // Slow line, drawn when the automation crosses fast vs slow (set by its indicator settings).
+            sma2: enabled.sma && Number(params.sma2) > 0 ? sma(src, params.sma2) : [],
+            ema2: enabled.ema && Number(params.ema2) > 0 ? ema(src, params.ema2) : [],
+            bb: enabled.bb ? bollinger(src, params.bbPeriod, params.bbMult) : null,
+            vwap: enabled.vwap && volumeAvailable ? vwap(src) : [],
+            supertrend: enabled.supertrend ? supertrend(src, params.stPeriod, params.stMult) : null,
+            ichimoku: enabled.ichimoku ? ichimoku(src, params.ichTenkan, params.ichKijun, params.ichSenkou, params.ichDisplacement) : null,
+            rsi: enabled.rsi ? rsi(src, params.rsi) : [],
+            macd: enabled.macd ? macd(src, params.macdFast, params.macdSlow, params.macdSignal) : null,
+            stoch: enabled.stoch ? stochastic(src, params.stochK, params.stochD) : null,
+            atr: enabled.atr ? atr(src, params.atr) : [],
+            obv: enabled.obv ? obv(src) : [],
+            obvSignal: enabled.obv ? obvSignal(src, params.obvSignal) : [],
+            hma: enabled.hma ? hma(src, params.hma) : [],
+            tema: enabled.tema ? tema(src, params.tema) : [],
+            psar: enabled.psar ? psar(src, params.psarStart, params.psarIncrement, params.psarMax) : [],
+            stochRsi: enabled.stochRsi
+                ? stochRsi(src, { rsiPeriod: params.srsiRsi, stochPeriod: params.srsiStoch, kSmoothing: params.srsiK, dSmoothing: params.srsiD })
+                : null,
+            volume: enabled.volume ? volumeBars(isPriceChart ? src : data) : []
+        };
 
         const bag = bagRef.current;
+        const rows = {}; // series -> its rows, to change only what is new next time
         const kind = chartType === 'heikin' || chartType === 'candle' || isPriceChart ? 'candle' : chartType;
         // Each bar is coloured by the shared rule the automation trades on: green only when
         // close > open, red only when close < open, grey for a doji (the library alone would
@@ -466,26 +500,12 @@ function CandleChartView({
             bag.price = createPriceSeries(chart, kind, data[0]?.close ?? 0);
             bag.priceKind = kind;
         }
-        const holdRangesKey = JSON.stringify(holdRanges || []);
-        const overrideKeyStr = barColorOverrides ? Object.keys(barColorOverrides).length : 0;
-        const structureKey = `${symbol}|${interval}|${chartType}|${data[0]?.time || 0}|${studyKey(enabled, params)}|${holdDisplayMode || ''}|${holdRangesKey}|${overrideKeyStr}`;
-        // Patch only the last bar when at most one bar was added (Renko can add several at once), and no bar
-        // before it changed: the server can replace a closed candle later on.
-        const lastTime = display[display.length - 1]?.time || 0;
-        const drawn = syncRef.current.bars;
-        const canLivePatch = !barColorOverrides
-            && syncRef.current.key === structureKey
-            && bag.priceKind === kind
-            && display.length > 0
-            && drawn.length > 0
-            && display.length >= drawn.length
-            && display.length - drawn.length <= 1
-            && lastTime >= syncRef.current.lastTime
-            && display.slice(0, -1).every((bar, i) => sameBar(bar, drawn[i]));
-        if (kind === 'baseline' && data[0] && !canLivePatch) {
+        const newSeries = before.series !== bag.price;
+        const redrawn = applyRows(bag.price, newSeries ? null : before.rows.price, pricePoints);
+        rows.price = pricePoints;
+        if (kind === 'baseline' && data[0] && redrawn) {
             bag.price.applyOptions({ baseValue: { type: 'price', price: data[0].close } });
         }
-        safeApplySeries(bag.price, pricePoints, canLivePatch);
 
         const wanted = new Map();
         if (holdDisplayMode === 'REAL_WITH_SHADING' && Array.isArray(holdRanges) && holdRanges.length > 0 && display.length > 0) {
@@ -655,7 +675,8 @@ function CandleChartView({
             } else if (stylesChanged) {
                 bag.extras[key].applyOptions(spec.options);
             }
-            safeApplySeries(bag.extras[key], spec.data, canLivePatch && !created && !stylesChanged);
+            rows[key] = spec.data || [];
+            applyRows(bag.extras[key], created ? null : before.rows[key], rows[key]);
         }
         if (bag.extras.holdShade) {
             bag.extras.holdShade.priceScale().applyOptions({
@@ -686,147 +707,72 @@ function CandleChartView({
             layoutRef.current = layoutKey;
         }
 
-        syncRef.current = { key: structureKey, bars: display, lastTime };
         // Re-zoom on a new symbol / timeframe, or when switching to or from a brick chart (bar count changes).
         const fitKey = `${symbol}|${interval}|${isPriceChart ? chartType : 'time'}|${data[0]?.time || 0}`;
-        if (display.length && fitKeyRef.current !== fitKey) {
+        if (!display.length) {
+            fitKeyRef.current = '';
+        } else if (fitKeyRef.current && fitKeyRef.current !== fitKey && sameChartWithMorePast(fitKeyRef.current, fitKey, before.bars, display)) {
+            // Older bars came in front of the drawn ones: the view stays where the user has it.
+            fitKeyRef.current = fitKey;
+        } else if (fitKeyRef.current !== fitKey) {
             chart.timeScale().applyOptions({ tickMarkFormatter: tickFormatterFor(interval) });
-            showLatestBars(chart, display.length, interval);
+            const zoom = keepsZoom ? takeZoom(`${symbol}|${interval}|${chartType}`) : null;
+            if (!zoom || !showZoom(chart, display, zoom)) showLatestBars(chart, display.length, interval);
             fitKeyRef.current = fitKey;
         }
-    }, [chartReady, chartType, data, display, isPriceChart, enabled, studies, symbol, interval, indicatorStyles, holdDisplayMode, holdRanges, barColorOverrides]); // eslint-disable-line react-hooks/exhaustive-deps
+
+        const marks = `${markersKey}|${display.length}|${display[0]?.time}|${display[display.length - 1]?.time}`;
+        if (newSeries || before.marks !== marks) applyMarkers(bag.price, display, markers);
+        const lines = newSeries || before.lines?.key !== priceLinesKey
+            ? { key: priceLinesKey, drawn: applyPriceLines(bag.price, newSeries ? [] : before.lines?.drawn, priceLines) }
+            : before.lines;
+
+        drawnRef.current = { symbol, interval, chartType, series: bag.price, bars: display, rows, marks, lines };
+        const readouts = [
+            enabled.sma ? ['SMA', fmt(lastValue(studies.sma))] : null,
+            enabled.ema ? ['EMA', fmt(lastValue(studies.ema))] : null,
+            studies.sma2.length ? ['SMA slow', fmt(lastValue(studies.sma2))] : null,
+            studies.ema2.length ? ['EMA slow', fmt(lastValue(studies.ema2))] : null,
+            enabled.bb ? ['BB', fmt(lastValue(studies.bb?.middle))] : null,
+            enabled.vwap ? ['VWAP', volumeAvailable ? fmt(lastValue(studies.vwap)) : 'no vol'] : null,
+            enabled.rsi ? ['RSI', fmt(lastValue(studies.rsi))] : null,
+            enabled.macd ? ['MACD', fmt(lastValue(studies.macd?.line))] : null,
+            enabled.stoch ? ['Stoch', fmt(lastValue(studies.stoch?.k))] : null,
+            enabled.atr ? ['ATR', fmt(lastValue(studies.atr))] : null,
+            enabled.obv ? ['OBV', fmt(lastValue(studies.obv))] : null,
+            enabled.hma ? ['HMA', fmt(lastValue(studies.hma))] : null,
+            enabled.tema ? ['TEMA', fmt(lastValue(studies.tema))] : null,
+            enabled.psar ? ['SAR', fmt(lastValue(studies.psar))] : null,
+            enabled.stochRsi ? ['StochRSI', fmt(lastValue(studies.stochRsi?.k))] : null,
+            enabled.ichimoku ? ['Tenkan', fmt(lastValue(studies.ichimoku?.tenkan))] : null
+        ].filter(Boolean);
+        shownStore.current.set({
+            hasData: data.length > 0,
+            held: '',
+            latest: display[display.length - 1] || null,
+            readouts,
+            autoBox: isPriceChart && data.length > 0 ? autoBoxSize(data) : null
+        });
+    };
+    drawRef.current = draw;
+
+    const markersKey = JSON.stringify(markers || []);
+    const priceLinesKey = JSON.stringify(priceLines || []);
+    useEffect(() => inputStore.subscribe(() => drawRef.current()), [inputStore]);
+    useEffect(() => {
+        if (chartReady) drawRef.current();
+    }, [chartReady, chartType, enabled, params, symbol, interval, indicatorStyles, holdDisplayMode, holdRanges, markersKey, priceLinesKey]);
+    // The message only matters to a chart that is not drawn yet: is it still loading, or are there no candles?
+    useEffect(() => {
+        const drawn = drawnRef.current;
+        if (chartReady && (drawn.symbol !== symbol || drawn.interval !== interval)) drawRef.current();
+    }, [notice]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
         if (chartTypeOverride && CHART_TYPES.some((item) => item.id === chartTypeOverride)) {
             setChartType(chartTypeOverride);
         }
     }, [chartTypeOverride]);
-
-    // Trade markers (Initial entry / Final exit arrows). Snapped onto actual bar timestamps
-    // and re-applied whenever the price series or bar range updates.
-    const markersKey = JSON.stringify(markers || []);
-    const firstBarTime = display[0]?.time || 0;
-    const lastBarTime = display[display.length - 1]?.time || 0;
-    useEffect(() => {
-        const series = bagRef.current.price;
-        if (!series || typeof series.setMarkers !== 'function') return;
-        const snapTime = (rawTime) => {
-            if (!display.length) return rawTime;
-            if (rawTime <= display[0].time) return display[0].time;
-            if (rawTime >= display[display.length - 1].time) return display[display.length - 1].time;
-            let lo = 0;
-            let hi = display.length - 1;
-            while (lo <= hi) {
-                const mid = (lo + hi) >> 1;
-                if (display[mid].time === rawTime) return display[mid].time;
-                if (display[mid].time < rawTime) lo = mid + 1;
-                else hi = mid - 1;
-            }
-            return display[Math.max(0, hi)].time;
-        };
-        const list = (markers || [])
-            .filter((m) => Number.isFinite(m?.time))
-            .map((m) => ({
-                ...m,
-                time: snapTime(Number(m.time)),
-                size: m.size ?? 1.4
-            }))
-            .sort((a, b) => a.time - b.time);
-        try {
-            series.setMarkers(list);
-        } catch (error) {
-            console.error('Chart markers update failed', error);
-        }
-    }, [markersKey, chartReady, chartType, firstBarTime, lastBarTime, display.length, symbol, interval]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    // Horizontal price lines (e.g. Initial entry, Final exit, SL, CTC, Profit Lock).
-    const priceLinesKey = JSON.stringify(priceLines || []);
-    useEffect(() => {
-        const series = bagRef.current.price;
-        if (!series || typeof series.createPriceLine !== 'function') return undefined;
-        const created = [];
-        for (const line of priceLines || []) {
-            if (!(Number(line?.price) > 0)) continue;
-            const style = line.lineStyle === 'solid'
-                ? LineStyle.Solid
-                : line.lineStyle === 'dotted'
-                    ? LineStyle.Dotted
-                    : LineStyle.Dashed;
-            try {
-                created.push(series.createPriceLine({
-                    price: Number(line.price),
-                    color: line.color || '#22d3ee',
-                    lineWidth: Number(line.lineWidth) || 1,
-                    lineStyle: style,
-                    axisLabelVisible: true,
-                    title: line.title || ''
-                }));
-            } catch {
-                // series was replaced mid-update; the next run re-creates the line
-            }
-        }
-        return () => {
-            // The chart is gone already (another view was opened), and its lines with it.
-            if (bagRef.current.price !== series) return;
-            for (const pl of created) {
-                try { series.removePriceLine(pl); } catch { /* series already removed */ }
-            }
-        };
-    }, [priceLinesKey, chartReady, chartType, firstBarTime, lastBarTime, symbol]); // eslint-disable-line react-hooks/exhaustive-deps
-
-    const feedStatus = useMemo(() => {
-        const state = feedState?.state || 'DISCONNECTED';
-        switch (state) {
-            case 'LIVE':
-                return { text: 'LIVE FEED', bg: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' };
-            case 'RECORDING':
-                return { text: 'RECORDING', bg: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' };
-            case 'RECORDING_PAUSED':
-                return { text: 'RECORDING PAUSED', bg: 'bg-slate-500/20 text-slate-300 border-slate-500/30' };
-            case 'STALE':
-                return { text: 'FEED STALE (>10s)', bg: 'bg-amber-500/20 text-amber-300 border-amber-500/30' };
-            case 'RECONNECTING':
-                return { text: 'RECONNECTING...', bg: 'bg-yellow-500/20 text-yellow-300 border-yellow-500/30' };
-            case 'DEGRADED':
-                return { text: 'DEGRADED', bg: 'bg-orange-500/20 text-orange-300 border-orange-500/30' };
-            case 'CONNECTING':
-                return { text: 'CONNECTING...', bg: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' };
-            default:
-                return { text: 'FEED OFFLINE', bg: 'bg-rose-500/20 text-rose-300 border-rose-500/30' };
-        }
-    }, [feedState?.state]);
-
-    const lastUpdatedText = useMemo(() => {
-        if (!feedState?.lastTickTime) return null;
-        return new Date(feedState.lastTickTime).toLocaleTimeString('en-IN', { hour12: false });
-    }, [feedState?.lastTickTime]);
-
-    const readouts = [
-        enabled.sma ? `SMA ${fmt(lastValue(studies.sma))}` : null,
-        enabled.ema ? `EMA ${fmt(lastValue(studies.ema))}` : null,
-        studies.sma2.length ? `SMA slow ${fmt(lastValue(studies.sma2))}` : null,
-        studies.ema2.length ? `EMA slow ${fmt(lastValue(studies.ema2))}` : null,
-        enabled.bb ? `BB ${fmt(lastValue(studies.bb?.middle))}` : null,
-        enabled.vwap ? `VWAP ${volumeAvailable ? fmt(lastValue(studies.vwap)) : 'no vol'}` : null,
-        enabled.rsi ? `RSI ${fmt(lastValue(studies.rsi))}` : null,
-        enabled.macd ? `MACD ${fmt(lastValue(studies.macd?.line))}` : null,
-        enabled.stoch ? `Stoch ${fmt(lastValue(studies.stoch?.k))}` : null,
-        enabled.atr ? `ATR ${fmt(lastValue(studies.atr))}` : null,
-        enabled.obv ? `OBV ${fmt(lastValue(studies.obv))}` : null,
-        enabled.hma ? `HMA ${fmt(lastValue(studies.hma))}` : null,
-        enabled.tema ? `TEMA ${fmt(lastValue(studies.tema))}` : null,
-        enabled.psar ? `SAR ${fmt(lastValue(studies.psar))}` : null,
-        enabled.stochRsi ? `StochRSI ${fmt(lastValue(studies.stochRsi?.k))}` : null,
-        enabled.ichimoku ? `Tenkan ${fmt(lastValue(studies.ichimoku?.tenkan))}` : null
-    ].filter(Boolean);
-
-    const chartNotice = notice || '';
-    // Loading / timeframe switch / broker retry: something is still on its way.
-    const isLoadingNotice = /^(loading|updating)|retrying|fetching|refreshing/i.test(chartNotice);
-    const latestBar = display[display.length - 1] || null;
-    const activeReadoutText = hover
-        ? formatHover(hover, chartType, holdDisplayMode, holdRanges)
-        : (latestBar ? formatHover({ time: latestBar.time, bar: latestBar }, chartType, holdDisplayMode, holdRanges) : '');
 
     const openIndicatorSettings = (id) => {
         setSettingsIndicator(id);
@@ -845,7 +791,8 @@ function CandleChartView({
 
     const handleFitChart = () => {
         const chart = chartRef.current;
-        if (chart && display.length > 0) showLatestBars(chart, display.length, interval);
+        const { bars, interval: drawnInterval } = drawnRef.current;
+        if (chart && bars.length > 0) showLatestBars(chart, bars.length, drawnInterval);
     };
 
     return (
@@ -853,10 +800,7 @@ function CandleChartView({
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
                 <div className="flex min-w-0 items-center gap-2">
                     <span className="truncate text-sm font-bold tracking-tight text-slate-100">{symbol || 'Chart'}</span>
-                    <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${feedStatus.bg}`}>
-                        {feedStatus.text}
-                    </span>
-                    {lastUpdatedText && <span className="hidden text-[10px] text-slate-500 sm:inline">Last tick {lastUpdatedText}</span>}
+                    <FeedLabel state={feedConnection} lastTickStore={lastTickStore} />
                 </div>
                 {onIntervalChange && (
                     <div className="segmented scroll-x max-w-full" role="group" aria-label="Timeframe">
@@ -922,9 +866,7 @@ function CandleChartView({
                                         }}
                                         className="w-20 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-right text-slate-100 disabled:opacity-60"
                                     />
-                                    {field.auto && Number(params[field.key]) === 0 && data.length > 0 && (
-                                        <span className="text-slate-500">auto ≈ {autoBoxSize(data)}</span>
-                                    )}
+                                    {field.auto && Number(params[field.key]) === 0 && <AutoBox shownStore={shownStore.current} />}
                                 </label>
                             );
                         })}
@@ -988,40 +930,18 @@ function CandleChartView({
                 ))}
             </div>
 
-            {chartNotice && data.length > 0 && (
-                <p className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
-                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-amber-400" aria-hidden="true" />
-                    {chartNotice}
-                </p>
-            )}
-
-            {(activeReadoutText || readouts.length > 0) && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
-                    <span className="text-slate-200">{activeReadoutText}</span>
-                    {readouts.length > 0 && (
-                        <span className="flex flex-wrap gap-2 text-cyan-300">
-                            {readouts.map((r) => <span key={r}>{r}</span>)}
-                        </span>
-                    )}
-                </div>
-            )}
+            <ChartReadout
+                shownStore={shownStore.current}
+                hoverStore={hoverStore.current}
+                symbol={symbol}
+                chartType={chartType}
+                holdDisplayMode={holdDisplayMode}
+                holdRanges={holdRanges}
+            />
 
             <div className="relative w-full overflow-hidden rounded-xl border border-slate-800/80">
                 <div ref={hostRef} className="w-full" />
-                {data.length === 0 && (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/85 text-xs text-slate-400">
-                        {isLoadingNotice ? (
-                            <span className="h-5 w-5 animate-spin rounded-full border-2 border-cyan-400/30 border-t-cyan-400" aria-hidden="true" />
-                        ) : (
-                            <span className="text-2xl opacity-40" aria-hidden="true">📈</span>
-                        )}
-                        <span className="max-w-xs text-center">
-                            {!symbol
-                                ? 'Select a symbol to view its chart'
-                                : chartNotice || 'No candle data for this range — market may be closed'}
-                        </span>
-                    </div>
-                )}
+                <ChartMessage shownStore={shownStore.current} symbol={symbol} notice={notice || ''} />
             </div>
 
             {indicatorSettingsOpen && (
@@ -1151,11 +1071,195 @@ function CandleChartView({
             )}
         </div>
     );
+});
+
+/** The same object as long as it says the same: parents make these lists again on every tick. */
+function useSame(value) {
+    const ref = useRef(value);
+    if (ref.current !== value && JSON.stringify(ref.current) !== JSON.stringify(value)) ref.current = value;
+    return ref.current;
 }
 
-// Parents re-render on every broadcast tick of any symbol; skip the chart's
-// render unless one of its own props actually changed.
-export const CandleChart = memo(CandleChartView);
+/**
+ * Parents render on every broadcast tick of any symbol. This only passes the candles on to the drawing; the chart and
+ * its controls render again when something else of them changed.
+ */
+export function CandleChart({
+    candles = NO_CANDLES,
+    liveCandle = null,
+    // Optional per-bar visual color overrides: { [timeSec]: 'green' | 'red' | 'grey' }
+    barColorOverrides = null,
+    feedState = null,
+    onIntervalChange,
+    markers = null,
+    priceLines = null,
+    indicatorOverride = null,
+    holdRanges = null,
+    ...rest
+}) {
+    const input = useMemo(() => ({ candles, liveCandle, barColorOverrides }), [candles, liveCandle, barColorOverrides]);
+    const [inputStore] = useState(() => createStore(input));
+    const [lastTickStore] = useState(() => createStore(feedState?.lastTickTime));
+    const changeInterval = useRef(onIntervalChange);
+    useLayoutEffect(() => {
+        changeInterval.current = onIntervalChange;
+        inputStore.set(input);
+        lastTickStore.set(feedState?.lastTickTime);
+    });
+    const handleInterval = useCallback((value) => changeInterval.current?.(value), []);
+    return (
+        <CandleChartView
+            {...rest}
+            inputStore={inputStore}
+            lastTickStore={lastTickStore}
+            feedConnection={feedState?.state}
+            onIntervalChange={onIntervalChange ? handleInterval : undefined}
+            markers={useSame(markers)}
+            priceLines={useSame(priceLines)}
+            indicatorOverride={useSame(indicatorOverride)}
+            holdRanges={useSame(holdRanges)}
+        />
+    );
+}
+
+const FEED_LABELS = {
+    LIVE: { text: 'LIVE FEED', bg: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' },
+    RECORDING: { text: 'RECORDING', bg: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' },
+    RECORDING_PAUSED: { text: 'RECORDING PAUSED', bg: 'bg-slate-500/20 text-slate-300 border-slate-500/30' },
+    STALE: { text: 'FEED STALE (>10s)', bg: 'bg-amber-500/20 text-amber-300 border-amber-500/30' },
+    RECONNECTING: { text: 'RECONNECTING...', bg: 'bg-yellow-500/20 text-yellow-300 border-yellow-500/30' },
+    DEGRADED: { text: 'DEGRADED', bg: 'bg-orange-500/20 text-orange-300 border-orange-500/30' },
+    CONNECTING: { text: 'CONNECTING...', bg: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' }
+};
+const FEED_OFFLINE = { text: 'FEED OFFLINE', bg: 'bg-rose-500/20 text-rose-300 border-rose-500/30' };
+// The server calls a feed without prices STALE after 10 seconds. Nothing at all for this long: the server itself is not heard.
+const SILENT_MS = 20_000;
+
+function FeedLabel({ state, lastTickStore }) {
+    const lastTick = useStore(lastTickStore);
+    const [silent, setSilent] = useState(false);
+    useEffect(() => {
+        setSilent(false);
+        if (state !== 'LIVE' && state !== 'DEGRADED') return undefined;
+        const timer = setTimeout(() => setSilent(true), SILENT_MS);
+        return () => clearTimeout(timer);
+    }, [state, lastTick]);
+    const label = silent ? FEED_LABELS.RECONNECTING : FEED_LABELS[state] || FEED_OFFLINE;
+    return (
+        <>
+            <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${label.bg}`}>
+                {label.text}
+            </span>
+            {lastTick && (
+                <span className="hidden text-[10px] text-slate-500 sm:inline">
+                    Last tick {new Date(lastTick).toLocaleTimeString('en-IN', { hour12: false })}
+                </span>
+            )}
+        </>
+    );
+}
+
+function AutoBox({ shownStore }) {
+    const { autoBox } = useStore(shownStore);
+    return autoBox == null ? null : <span className="text-slate-500">auto ≈ {autoBox}</span>;
+}
+
+function ChartReadout({ shownStore, hoverStore, symbol, chartType, holdDisplayMode, holdRanges }) {
+    const { held, latest, readouts } = useStore(shownStore);
+    const hover = useStore(hoverStore) || (latest && { time: latest.time, bar: latest });
+    // The chart still drawn is not the one of the title: its prices are not shown under that title.
+    const text = hover && !held ? formatHover(hover, chartType, holdDisplayMode, holdRanges) : '';
+    if (!symbol && !text && !readouts.length) return null;
+    return (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
+            <span className="text-slate-200">{text || '\u00a0'}</span>
+            {readouts.length > 0 && (
+                <span className="flex flex-wrap gap-2 text-cyan-300">
+                    {readouts.map(([name, value]) => <span key={name}>{name} {held ? '--' : value}</span>)}
+                </span>
+            )}
+        </div>
+    );
+}
+
+/** Loading / timeframe switch / broker retry: something is still on its way. */
+function isLoadingText(text) {
+    return /^(loading|updating)|retrying|fetching|refreshing/i.test(text || '');
+}
+
+function ChartMessage({ shownStore, symbol, notice }) {
+    const { hasData, held } = useStore(shownStore);
+    return (
+        <>
+            {/* Only a wait that can be noticed dims the last chart. */}
+            <div
+                className={`pointer-events-none absolute inset-0 z-[5] bg-slate-950/50 ${held ? 'opacity-100 transition-opacity delay-300 duration-200' : 'opacity-0'}`}
+                aria-hidden="true"
+            />
+            {/* Over the chart, not above it: the chart stays where it is when a message comes and goes. */}
+            {notice && (hasData || held) && (
+                <p className="pointer-events-none absolute left-2 top-2 z-10 flex max-w-[75%] items-center gap-2 rounded-lg border border-amber-500/25 bg-slate-950/85 px-2.5 py-1.5 text-[11px] text-amber-200">
+                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-amber-400" aria-hidden="true" />
+                    {held ? `${notice} Still showing ${held}.` : notice}
+                </p>
+            )}
+            {!hasData && !held && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/85 text-xs text-slate-400">
+                    {isLoadingText(notice) ? (
+                        <span className="h-5 w-5 animate-spin rounded-full border-2 border-cyan-400/30 border-t-cyan-400" aria-hidden="true" />
+                    ) : (
+                        <span className="text-2xl opacity-40" aria-hidden="true">📈</span>
+                    )}
+                    <span className="max-w-xs text-center">
+                        {!symbol
+                            ? 'Select a symbol to view its chart'
+                            : notice || 'No candle data for this range — market may be closed'}
+                    </span>
+                </div>
+            )}
+        </>
+    );
+}
+
+/** Trade markers (Initial entry / Final exit arrows), moved onto the bars that are drawn. */
+function applyMarkers(series, bars, markers) {
+    const snapTime = (rawTime) => {
+        if (!bars.length) return rawTime;
+        if (rawTime <= bars[0].time) return bars[0].time;
+        if (rawTime >= bars[bars.length - 1].time) return bars[bars.length - 1].time;
+        let lo = 0;
+        let hi = bars.length - 1;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            if (bars[mid].time === rawTime) return bars[mid].time;
+            if (bars[mid].time < rawTime) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return bars[Math.max(0, hi)].time;
+    };
+    const list = (markers || [])
+        .filter((m) => Number.isFinite(m?.time))
+        .map((m) => ({ ...m, time: snapTime(Number(m.time)), size: m.size ?? 1.4 }))
+        .sort((a, b) => a.time - b.time);
+    try {
+        series.setMarkers(list);
+    } catch (error) {
+        console.error('Chart markers update failed', error);
+    }
+}
+
+/** Horizontal price lines (e.g. Initial entry, Final exit, SL, CTC, Profit Lock) in place of the ones drawn before. */
+function applyPriceLines(series, drawn, priceLines) {
+    for (const line of drawn || []) series.removePriceLine(line);
+    return (priceLines || []).filter((line) => Number(line?.price) > 0).map((line) => series.createPriceLine({
+        price: Number(line.price),
+        color: line.color || '#22d3ee',
+        lineWidth: Number(line.lineWidth) || 1,
+        lineStyle: { solid: LineStyle.Solid, dotted: LineStyle.Dotted }[line.lineStyle] ?? LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: line.title || ''
+    }));
+}
 
 function tickFormatterFor(interval) {
     return (time) => {
@@ -1167,11 +1271,27 @@ function tickFormatterFor(interval) {
     };
 }
 
+/** Only the first bar is another one: the same symbol and timeframe, a view that was full already, the same last bars. */
+function sameChartWithMorePast(oldKey, newKey, drawn, display) {
+    const chartOf = (key) => key.slice(0, key.lastIndexOf('|'));
+    if (chartOf(oldKey) !== chartOf(newKey) || drawn.length <= 160) return false;
+    const recent = drawn.slice(-10, -1);
+    const at = display.findIndex((bar) => bar.time === recent[0].time);
+    return at >= 0 && recent.every((bar, i) => display[at + i]?.time === bar.time);
+}
+
 /** Scroll so the latest bars fill the view with a little room on the right. */
 function showLatestBars(chart, length, interval) {
     const last = length - 1;
     const visibleBars = interval === 'ONE_DAY' ? 160 : interval === 'ONE_HOUR' ? 90 : 120;
     chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, last - visibleBars), to: last + 5 });
+}
+
+/** The view from before the page was refreshed: at the newest bars again, or at the same older ones. */
+function showZoom(chart, bars, zoom) {
+    const view = viewOf(bars, zoom);
+    if (view) chart.timeScale().setVisibleLogicalRange(view);
+    return Boolean(view);
 }
 
 function lineSpec(color, points, lineStyle = LineStyle.Solid, lineWidth = 2) {
@@ -1246,14 +1366,6 @@ function createPriceSeries(chart, kind, basePrice) {
     return chart.addLineSeries({ color: '#22d3ee', lineWidth: 2 });
 }
 
-function safeSetData(series, points) {
-    try {
-        series.setData(points || []);
-    } catch (error) {
-        console.error('Chart series update failed', error);
-    }
-}
-
 function fmt(value) {
     return Number.isFinite(value) ? value.toFixed(2) : '--';
 }
@@ -1281,22 +1393,4 @@ function formatHover(hover, chartType, holdDisplayMode = null, holdRanges = null
         return `${when}  ${tag} ${fmt(bar.open)} / ${fmt(bar.high)} / ${fmt(bar.low)} / ${fmt(bar.close)}${holdNote}`;
     }
     return `${when}  ${fmt(bar.value ?? bar.close)}`;
-}
-
-function studyKey(enabled, params) {
-    return `${INDICATORS.map((item) => (enabled[item.id] ? '1' : '0')).join('')}|${Object.values(params).join(',')}`;
-}
-
-function safeApplySeries(series, points, patch) {
-    const rows = points || [];
-    if (!series) return;
-    if (!patch || rows.length === 0) {
-        safeSetData(series, rows);
-        return;
-    }
-    try {
-        series.update(rows[rows.length - 1]);
-    } catch {
-        safeSetData(series, rows);
-    }
 }

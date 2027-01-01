@@ -97,7 +97,7 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
         exchange: instrument?.exchange,
         token: instrument?.token,
         tick: symbolTick,
-        fallbackLtp: ltpOf(symbolTick),
+        waitForPast: true,
         subscribeChart,
         unsubscribeChart,
         addCandleListener
@@ -204,6 +204,7 @@ const SingleStrikeChartPane = memo(function SingleStrikeChartPane({
             </div>
 
             <CandleChart
+                keepBarsOnResize
                 candles={candles}
                 liveCandle={liveCandle}
                 interval={candleInterval}
@@ -413,9 +414,9 @@ export function AutomationChart({
             </div>
 
             <div className={visibleInstruments.length > 1 ? 'grid gap-3 xl:grid-cols-2' : ''}>
-                {visibleInstruments.map((inst) => (
+                {visibleInstruments.map((inst, index) => (
                     <SingleStrikeChartPane
-                        key={`${inst.key}:${inst.symbol}`}
+                        key={index} // the next contract or graph is drawn in the same chart, so nothing is taken down and built again
                         instrument={inst}
                         candleInterval={candleInterval}
                         onIntervalChange={setCandleInterval}

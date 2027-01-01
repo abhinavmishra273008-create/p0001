@@ -38,7 +38,7 @@ export class RuleContracts {
         this.lookUps = new Map(); // selection -> { until, answer }: rules with the same selection share it
         this.byRule = new Map(); // rule id -> what forRule() found last
         this.pins = new Map(); // `${rule id}:${CE | PE}` -> the contract this side stays on
-        this.askedSpot = new Map(); // underlying -> { at, price }
+        this.askedSpot = new Map(); // underlying -> { at, price: promise }
     }
 
     spotInstrument(underlying = 'NIFTY') {
@@ -54,16 +54,19 @@ export class RuleContracts {
         return Number(this.getLatestTicks()[symbol]?.tick?.ltp) || 0;
     }
 
-    /** The same from Angel's quotes, for the time before the first tick. */
-    async askSpotPrice(underlying, expiry) {
+    /** The same from Angel's quotes, for the time before the first tick. CE and PE ask together: both wait for one answer. */
+    askSpotPrice(underlying, expiry) {
         const last = this.askedSpot.get(underlying);
         if (last && Date.now() - last.at < SPOT_ASK_MS) return last.price;
-        const asked = { at: Date.now(), price: 0 };
-        this.askedSpot.set(underlying, asked);
+        const price = this.quoteSpotPrice(underlying, expiry);
+        this.askedSpot.set(underlying, { at: Date.now(), price });
+        return price;
+    }
+
+    async quoteSpotPrice(underlying, expiry) {
         const chain = await this.optionChainService?.getOptionChain(underlying, expiry, 12).catch(() => null);
         // An estimated price is never traded on.
-        if (chain?.ok && chain.spotSource !== 'estimated') asked.price = Number(chain.spotPrice) || 0;
-        return asked.price;
+        return chain?.ok && chain.spotSource !== 'estimated' ? Number(chain.spotPrice) || 0 : 0;
     }
 
     /** Resolves to { ok: true, contract } or { ok: false, code, error }. */

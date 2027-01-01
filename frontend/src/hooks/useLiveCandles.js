@@ -1,24 +1,40 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { applyClosedCandle, applyTickToBar, bucketTime, sameBar, sanitizeCandles } from '../lib/indicators';
+import { useEffect, useRef, useState } from 'react';
+import { RECORDING_API, useApi } from '../lib/apiContext';
+import { readCandles, saveCandles } from '../lib/chartCache';
+import { ChartSession } from '../lib/chartSession';
+import { INTERVAL_SECONDS } from '../lib/indicators';
 import { sameSymbol } from '../lib/symbols';
 
-const TICK_MAX_AGE_MS = 12_000;
+// With waitForPast a chart of fewer bars than this is not drawn before the broker's answer, for at most this long.
+const FEW_BARS = 10;
+const WAIT_FOR_PAST_MS = 15_000;
+const NO_CANDLES = [];
+const NO_VIEW = { key: '', candles: NO_CANDLES, liveCandle: null, notice: '', pastPending: false };
+
+// The candles of the last charts that were open: going back to one shows it at once, while the server sends its
+// newest candles. Kept per subscribe function, so the charts of a recording never mix with the live ones.
+const MAX_KEPT_CHARTS = 24;
+const keptCharts = new WeakMap(); // subscribeChart -> Map(`SYMBOL:INTERVAL` -> candles)
+
+const chartKey = (symbol, interval) => `${String(symbol).toUpperCase()}:${interval}`;
+
+function keepChart(owner, key, candles) {
+    if (!keptCharts.has(owner)) keptCharts.set(owner, new Map());
+    const kept = keptCharts.get(owner);
+    kept.delete(key);
+    kept.set(key, candles);
+    if (kept.size > MAX_KEPT_CHARTS) kept.delete(kept.keys().next().value);
+}
 
 /**
- * History + live candle for one chart (terminal, option chain, automation strike).
+ * History + live candle for one chart (terminal, option chain, automation strike). What happens to the candles is in
+ * ChartSession: one for each symbol and timeframe, so nothing of the last chart can get into the next one.
  *
- * - Subscribes the backend chart room for symbol/interval and loads history
- *   from `chart:init` / `chart:reconciled`.
- * - Server candle events are coalesced to one paint per animation frame.
- * - A candle the server closed (candle:final) replaces the chart's bar exactly, so the
- *   chart shows the candle the automation judged; a difference is logged as an error.
- * - Live ticks only move the close / high / low of the server's forming bar between
- *   server updates. They never open a new bar (the server's candle:update does, with
- *   the true first tick as its open) and never change a closed bar.
- * - Switching timeframe on the same symbol keeps the old bars on screen until
- *   the new history arrives, and ignores ticks meanwhile (wrong bucket size).
+ * - Subscribes the backend chart room for symbol/interval, which answers with the history.
+ * - A chart that was open before is drawn from its kept candles at once, after a refresh from those saved in the
+ *   browser. Otherwise there are no candles until the history arrives; CandleChart keeps the last drawing meanwhile.
  *
- * `fallbackLtp` seeds a one-bar chart when the server has no history yet.
+ * `waitForPast`: "Loading" instead of a chart of only the last few live bars, until the past candles come.
  */
 export function useLiveCandles({
     enabled = true,
@@ -27,126 +43,66 @@ export function useLiveCandles({
     exchange,
     token,
     tick,
-    fallbackLtp = 0,
+    waitForPast = false,
     subscribeChart,
     unsubscribeChart,
     addCandleListener
 }) {
-    const [candles, setCandles] = useState([]);
-    const [liveCandle, setLiveCandleState] = useState(null);
-    const [notice, setNotice] = useState('');
-
-    // Mirror of liveCandle so event handlers never need a state updater with
-    // side effects (StrictMode runs updaters twice).
-    const liveRef = useRef(null);
-    const prevSymbolRef = useRef(null);
-    const switchingRef = useRef(false);
-    const fallbackRef = useRef(fallbackLtp);
-    fallbackRef.current = fallbackLtp;
-
-    const setLive = useCallback((next) => {
-        if (next === liveRef.current) return;
-        liveRef.current = next;
-        setLiveCandleState(next);
-    }, []);
-
+    const [shown, setShown] = useState(NO_VIEW);
+    const sessionRef = useRef(null);
+    const isRecording = useApi() === RECORDING_API;
     const active = Boolean(enabled && symbol && subscribeChart && addCandleListener);
+    const key = active ? chartKey(symbol, interval) : '';
 
     useEffect(() => {
         if (!active) {
-            prevSymbolRef.current = null;
-            switchingRef.current = false;
-            setCandles([]);
-            setLive(null);
-            setNotice('');
+            setShown(NO_VIEW);
             return undefined;
         }
-
-        const isSameSymbol = sameSymbol(prevSymbolRef.current, symbol);
-        prevSymbolRef.current = symbol;
-        switchingRef.current = isSameSymbol;
-
+        const kept = keptCharts.get(subscribeChart)?.get(key);
+        let saved = null;
+        const session = new ChartSession({
+            symbol,
+            interval,
+            kept,
+            onView: (view) => {
+                setShown({ key, ...view });
+                if (isRecording || session.loading || view.candles === saved) return;
+                saved = view.candles;
+                saveCandles(key, saved, INTERVAL_SECONDS[interval] || 60);
+            }
+        });
+        sessionRef.current = session;
+        const removeListener = addCandleListener((event) => {
+            if (sameSymbol(event.symbol, symbol) && event.interval === interval) session.onEvent(event);
+        });
         subscribeChart(symbol, interval, {
             exchange: exchange || undefined,
             symboltoken: token || undefined
         });
-        if (isSameSymbol) {
-            setNotice('Updating timeframe…');
-        } else {
-            setCandles([]);
-            setLive(null);
-            setNotice(`Loading ${symbol} candles…`);
-        }
-
-        let alive = true;
-        let pending = null;
-        let paintFrame = 0;
-
-        const removeListener = addCandleListener((event) => {
-            if (!alive || !sameSymbol(event.symbol, symbol) || event.interval !== interval) return;
-
-            if (event.type === 'candle:update' || event.type === 'candle:final' || event.type === 'chart:update') {
-                switchingRef.current = false;
-                setNotice('');
-                if (event.type === 'candle:final') {
-                    const shown = liveRef.current?.time === event.candle?.time ? liveRef.current : null;
-                    setCandles((prev) => {
-                        const { rows, mismatch } = applyClosedCandle(shown ? [...prev, shown] : prev, event.candle);
-                        if (mismatch) {
-                            console.error(`[chart] closed ${interval} candle of ${symbol} differs from the bar the chart had built`, mismatch);
-                        }
-                        return rows;
-                    });
-                }
-                pending = event.candle;
-                if (paintFrame) return;
-                paintFrame = requestAnimationFrame(() => {
-                    paintFrame = 0;
-                    const next = pending;
-                    pending = null;
-                    // Also when only its status is new: a price that comes late must not change a closed bar.
-                    if (next && !(sameBar(liveRef.current, next) && liveRef.current.status === next.status)) setLive(next);
-                });
-            } else if (event.type === 'chart:init' || event.type === 'chart:reconciled') {
-                switchingRef.current = false;
-                if (Array.isArray(event.candles) && event.candles.length > 0) {
-                    setCandles(sanitizeCandles(event.candles));
-                    setLive(null);
-                    setNotice(event.stale ? (event.message || '') : '');
-                } else {
-                    const ltp = Number(fallbackRef.current);
-                    if (!liveRef.current && Number.isFinite(ltp) && ltp > 0) {
-                        setLive(applyTickToBar(null, ltp, bucketTime(Date.now(), interval)));
-                    }
-                    setNotice(event.message || '');
-                }
-            }
-        });
+        session.paint();
+        if (!kept && !isRecording) void readCandles(key).then((candles) => session.showSaved(candles));
+        const pastTimer = setTimeout(() => session.stopWaiting(), WAIT_FOR_PAST_MS);
 
         return () => {
-            alive = false;
-            if (paintFrame) cancelAnimationFrame(paintFrame);
+            clearTimeout(pastTimer);
+            session.stop();
+            sessionRef.current = null;
+            if (session.candles.length > 0) keepChart(subscribeChart, key, session.candles);
             unsubscribeChart?.(symbol, interval);
             removeListener();
         };
-    }, [active, symbol, exchange, token, interval, subscribeChart, unsubscribeChart, addCandleListener, setLive]);
+    }, [active, key, symbol, interval, exchange, token, isRecording, subscribeChart, unsubscribeChart, addCandleListener]);
 
-    // Live WebSocket tick -> forming candle.
     useEffect(() => {
-        if (!active || switchingRef.current || !tick || tick.stale) return;
-        const raw = tick.tick || tick;
-        const ltp = Number(raw?.ltp);
-        if (!Number.isFinite(ltp) || ltp <= 0) return;
-        if (tick.updatedAt && Date.now() - tick.updatedAt > TICK_MAX_AGE_MS) return;
+        sessionRef.current?.onTick(tick);
+    }, [tick]);
 
-        const bucket = bucketTime(raw.exchangeTimestamp || tick.updatedAt || Date.now(), interval);
-        const prev = liveRef.current;
-        // Only the server opens and closes bars: a tick for another minute, or for a bar the
-        // server already closed, waits for the server's own update.
-        if (!prev || bucket !== prev.time || prev.status === 'finalized') return;
-        const next = applyTickToBar(prev, ltp, bucket);
-        if (!sameBar(prev, next)) setLive(next);
-    }, [active, tick, interval, setLive]);
-
-    return { candles, liveCandle, notice };
+    if (!active) return NO_VIEW;
+    // Not the chart asked for yet: its candles must not be read as those of the new one.
+    const view = shown.key === key ? shown : null;
+    if (!view || (waitForPast && view.pastPending && view.candles.length < FEW_BARS)) {
+        return { candles: NO_CANDLES, liveCandle: null, notice: `Loading ${symbol} candles…` };
+    }
+    return view;
 }

@@ -20,6 +20,12 @@ const BUCKET_MAX_PAUSE_MS = { getCandleData: 30_000 };
 // A 403 counts toward escalation only if the previous one was recent; after a
 // quiet minute the endpoint starts again from the base delay.
 const STRIKE_DECAY_MS = 60_000;
+// Angel refuses candle requests well below its published limits. After a refusal they go out further apart
+// for a while, and those that can wait (see hasRoom) are not sent at all.
+const CAREFUL_MS = 5 * 60_000;
+const CAREFUL_GAP_MS = { getCandleData: 2_000 };
+// Requests that can wait keep this distance to the last one.
+const SPARE_GAP_MS = 6_000;
 // Account reads (positions, funds, orders) give up after this long. When Angel's hourly or daily
 // limit is used up a request could wait for hours, and with it everything that waits for the answer.
 const READ_MAX_WAIT_MS = 10_000;
@@ -152,10 +158,26 @@ export class AngelRateGate {
         if (limits.perSecond <= 1 && last !== undefined && now - last < 1_100) {
             return 1_100 - (now - last);
         }
+        const carefulGap = this.refusedLately(bucket, now) ? CAREFUL_GAP_MS[bucket] || 0 : 0;
+        if (last !== undefined && now - last < carefulGap) return carefulGap - (now - last);
         if (!TIME_CRITICAL_BUCKETS.has(bucket) && this.lastGlobalReadAt > 0 && now - this.lastGlobalReadAt < 500) {
             return 500 - (now - this.lastGlobalReadAt);
         }
         return 0;
+    }
+
+    refusedLately(bucket, now = this.now()) {
+        return this.strikeAt.has(bucket) && now - this.strikeAt.get(bucket) < CAREFUL_MS;
+    }
+
+    /** Room for a request that can wait: a third of the limits stays free for what is needed at once. */
+    hasRoom(bucket, now = this.now()) {
+        const limits = BROKER_LIMITS[bucket] || BROKER_LIMITS.unspecifiedRead;
+        const stamps = this.history.get(bucket) || [];
+        if (this.refusedLately(bucket, now) || now - (stamps[stamps.length - 1] ?? -Infinity) < SPARE_GAP_MS) return false;
+        return this.delayFor(bucket, now) === 0 && !this.queue.some((item) => item.bucket === bucket)
+            && [[limits.perMinute, MINUTE], [limits.perHour, HOUR], [limits.perDay, DAY]]
+                .every(([max, windowMs]) => countSince(stamps, now, windowMs) < max * 2 / 3);
     }
 
     mark(bucket, now = this.now()) {
@@ -200,6 +222,7 @@ export class AngelRateGate {
     /**
      * Requests with the same dedupeKey share one answer: the last one when it is younger than
      * cacheTtlMs, else the one under way. fresh: the answer must be newer than this call.
+     * priority: a number, or a function when it can change while the request waits in the queue.
      * maxWaitMs: give up when the request cannot be sent within this time.
      */
     schedule({ bucket, run, dedupeKey = null, cacheTtlMs = 0, fresh = false, retryable = false, priority = 0, maxWaitMs = Infinity }) {
@@ -225,9 +248,10 @@ export class AngelRateGate {
             dedupeKey,
             cacheTtlMs,
             retryable,
-            priority: bucket === 'orderMutations'
-                ? Math.max(BROKER_PRIORITY.order, Number(priority) || 0)
-                : (Number(priority) || 0),
+            get priority() {
+                const value = Number(typeof priority === 'function' ? priority() : priority) || 0;
+                return bucket === 'orderMutations' ? Math.max(BROKER_PRIORITY.order, value) : value;
+            },
             seq: this.seq += 1,
             attempt: 0,
             notBefore: 0,

@@ -309,6 +309,7 @@ export default function App() {
         exchange: selected?.exchange,
         token: selected?.token,
         tick: selectedTick,
+        waitForPast: true,
         subscribeChart,
         unsubscribeChart,
         addCandleListener

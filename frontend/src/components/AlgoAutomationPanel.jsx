@@ -694,6 +694,7 @@ export function AlgoAutomationPanel({
 
     // Always display the exact strike contract(s) (Call CE, Put PE, or Both CE+PE) currently chosen,
     // plus any open held contract (if different from preview) and the underlying Spot.
+    const lastLegsRef = useRef({}); // the contracts the server named last: { key of the saved selection: { CE, PE } }
     const chartInstruments = useMemo(() => {
         const list = [];
         const entries = status.activeEntries || {};
@@ -749,7 +750,12 @@ export function AlgoAutomationPanel({
         };
 
         if (rule.strikeSelection?.enabled) {
-            const legs = status.legContracts?.[rule.id] || {};
+            // A look-up that fails for a moment leaves a contract out: the chart stays on it instead of jumping away and back.
+            const selection = JSON.stringify([rule.id, savedRule?.strikeSelection]);
+            const named = status.legContracts?.[rule.id] || {};
+            const last = lastLegsRef.current[selection] || {};
+            const legs = { CE: named.CE || last.CE || null, PE: named.PE || last.PE || null };
+            lastLegsRef.current = { [selection]: legs };
             if (rule.strikeSelection.optionType === 'BOTH') {
                 addOptionLeg('CE', resolvedContracts?.CE, legs.CE, entries[`${rule.id}:CE`]);
                 addOptionLeg('PE', resolvedContracts?.PE, legs.PE, entries[`${rule.id}:PE`]);
@@ -782,7 +788,7 @@ export function AlgoAutomationPanel({
                     position: null
                 });
             }
-        } else if (rule.tradingsymbol) {
+        } else if (rule.tradingsymbol && (statusLoaded || ruleDirty)) { // before that, the saved rule is not known: no chart of another symbol in between
             const entry = entries[rule.id];
             const chosenSym = rule.tradingsymbol.trim().toUpperCase();
             const entryMatches = Boolean(entry?.symbol && sameSymbol(entry.symbol, chosenSym));
@@ -823,6 +829,7 @@ export function AlgoAutomationPanel({
     }, [
         recorded,
         rule.id,
+        statusLoaded,
         rule.tradingsymbol,
         rule.symboltoken,
         rule.exchange,
@@ -1212,7 +1219,7 @@ export function AlgoAutomationPanel({
                 chartType={rule.chartType || 'candle'}
                 indicatorOverride={chartIndicatorOverride}
                 trades={ruleTrades}
-                resolving={resolvingStrike}
+                resolving={resolvingStrike || (!statusLoaded && chartInstruments.length === 0)}
                 feedState={feedState}
                 ticks={ticks}
                 subscribeChart={subscribeChart}

@@ -105,6 +105,8 @@ const COOLDOWN_DECAY_MS = 60_000;
 // Candles that miss ticks are completed with the broker's: this long after the minute is over, and so often.
 const REPAIR_DELAY_MS = 4_000;
 const REPAIR_ATTEMPTS = 5;
+// Nobody has traded a contract for this long: asking the broker again cannot complete its candles.
+const QUIET_MS = 15 * 60_000;
 const INTERVAL_SECONDS = {
     ONE_MINUTE: 60,
     TWO_MINUTE: 120,
@@ -177,8 +179,10 @@ export function pendingHistoryChunks(interval, cache, now = new Date()) {
 }
 
 export function shouldFetchBroker(cache, today, interval = 'ONE_MINUTE', now = new Date()) {
-    if (!cache || !Array.isArray(cache.candles) || cache.candles.length === 0) return true;
+    if (!cache || !Array.isArray(cache.candles)) return true;
     if (cache.brokerDay !== today) return true;
+    // Empty is an answer too, when the broker gave it: nobody has traded the contract.
+    if (cache.candles.length === 0 && cache.complete !== true) return true;
     if (cache.complete === false) return pendingHistoryChunks(interval, cache, now).length > 0;
     return false;
 }
@@ -188,6 +192,8 @@ export class HistoricalCandleService {
     candleAggregator;
     memory = new Map();
     inflight = new Map();
+    // Who waits for a request under way: cache key -> functions that tell if they still need it.
+    waiting = new Map();
     writes = new Map();
     symbolIndex = new Map();
     rateLimitedUntil = 0;
@@ -198,6 +204,8 @@ export class HistoricalCandleService {
     wanted = new Map();
     // Contracts whose incomplete candles wait for the broker's: symbol -> timer
     repairs = new Map();
+    // Contracts nobody trades: symbol -> when the broker said so
+    quiet = new Map();
 
     constructor(sessionManager, candleAggregator = null) {
         this.sessionManager = sessionManager;
@@ -216,14 +224,13 @@ export class HistoricalCandleService {
         const timer = setTimeout(async () => {
             await this.repairCandles(symbol).catch((error) => logWarn('Incomplete candles could not be completed yet', { symbol, attempt, error: error?.message }));
             this.repairs.delete(symbol);
-            if (this.candleAggregator.partialIntervals(symbol).length > 0) this.planRepair(symbol, attempt + 1);
+            if (this.candleAggregator.partialIntervals(symbol).length > 0 && !this.isQuiet(symbol)) this.planRepair(symbol, attempt + 1);
         }, Math.max(due, this.rateLimitedUntil) - now);
         timer.unref?.();
         this.repairs.set(symbol, timer);
     }
 
-    async repairCandles(symbol) {
-        const { exchange, symboltoken } = this.wanted.get(symbol);
+    async repairCandles(symbol, { exchange, symboltoken } = this.wanted.get(symbol), priority = BROKER_PRIORITY.chart) {
         const chunk = historyChunks('ONE_MINUTE')[0];
         const intervals = this.candleAggregator.partialIntervals(symbol);
         if (!chunk || intervals.length === 0) return;
@@ -232,15 +239,46 @@ export class HistoricalCandleService {
         const today = formatIstDate(new Date(istMidnightMs() + (9 * 60 + 15) * 60_000));
         const response = await brokerCall('getCandleData', () => fetchAngelCandles(this.sessionManager.getSdk(), {
             exchange, symboltoken, interval: 'ONE_MINUTE', fromdate: today, todate: chunk.todate
-        }), { retryable: true, priority: BROKER_PRIORITY.chart, dedupeKey: `repair:${exchange}:${symboltoken}:${fetchedAt}` });
+        }), { retryable: true, priority, dedupeKey: `repair:${exchange}:${symboltoken}:${fetchedAt}` });
         const minutes = this.normalizeBrokerCandles(response?.data);
+        this.noteTrading(symbol, minutes, fetchedAt);
+        this.completeCandles(symbol, intervals, minutes, fetchedAt);
+        logInfo('Candles that missed ticks were completed with the candles of the broker', { symbol, intervals });
+    }
+
+    noteTrading(symbol, minutes, fetchedAt) {
+        const opened = istMidnightMs() + (9 * 60 + 15) * 60_000;
+        const last = Math.max(opened, (minutes[minutes.length - 1]?.time || 0) * 1000);
+        if (fetchedAt - last > QUIET_MS) this.quiet.set(symbol, fetchedAt);
+        else this.quiet.delete(symbol);
+    }
+
+    isQuiet(symbol) {
+        return Date.now() - (this.quiet.get(symbol) || 0) < QUIET_MS;
+    }
+
+    /** Complete the candles of these timeframes with the broker's 1-minute ones. */
+    completeCandles(symbol, intervals, minutes, fetchedAt) {
         for (const interval of intervals) {
             const candles = aggregateCandles(minutes, interval);
             const running = getBucketTimestamp(fetchedAt, interval);
             this.candleAggregator.seedFromHistory(symbol, interval, candles.filter((bar) => bar.time < running));
             this.candleAggregator.completeFromBroker(symbol, interval, candles, fetchedAt);
         }
-        logInfo('Candles that missed ticks were completed with the candles of the broker', { symbol, intervals });
+    }
+
+    /** A contract that no chart or rule has read yet has candles that miss ticks. Those of the others are repaired above. */
+    missesTicks(symbol) {
+        return !this.wanted.has(symbol) && !this.isQuiet(symbol) && (this.candleAggregator?.partialIntervals(symbol).length || 0) > 0;
+    }
+
+    /** The 1-minute candles of a contract that may be opened next. Everything that is needed now goes first. */
+    async loadAhead({ exchange, token, symbol }) {
+        const contract = { exchange, symboltoken: String(token) };
+        const result = await this.getCandles({ ...contract, interval: 'ONE_MINUTE', symbol, needed: () => false, ahead: true });
+        // The saved ones were up to date, so the broker was not asked.
+        if (result.source !== 'broker-once' && this.missesTicks(symbol)) await this.repairCandles(symbol, contract, BROKER_PRIORITY.interactive);
+        return !result.stale;
     }
 
     remember(symbol, interval, symbolRef) {
@@ -258,19 +296,25 @@ export class HistoricalCandleService {
         return safeCacheKey(exchange, symboltoken, interval);
     }
 
-    async getCandles({ exchange, symboltoken, interval, symbol = null, allowBroker = true }) {
+    /** Requests nobody needs now (the watchlist's, those of a closed chart) let the others go first. */
+    requestPriority(key) {
+        return this.waiting.get(key)?.some((needed) => needed()) === false ? BROKER_PRIORITY.interactive : BROKER_PRIORITY.chart;
+    }
+
+    /** needed: tells, while the request waits in the queue, if its answer is needed now. ahead: nobody reads the contract yet. */
+    async getCandles({ exchange, symboltoken, interval, symbol = null, allowBroker = true, needed = () => true, ahead = false }) {
         const normalizedInterval = interval || 'ONE_MINUTE';
         if (symbol && exchange && symboltoken) {
             this.remember(symbol, normalizedInterval, { exchange, token: symboltoken });
-            if (allowBroker) {
+            if (allowBroker && !ahead) {
                 this.wanted.set(symbol, { exchange: String(exchange).toUpperCase(), symboltoken: String(symboltoken) });
-                if (this.candleAggregator?.partialIntervals?.(symbol).length > 0) this.planRepair(symbol);
+                if (this.candleAggregator?.partialIntervals?.(symbol).length > 0 && !this.isQuiet(symbol)) this.planRepair(symbol);
             }
         }
 
         // 2m bars are built from the 1m history: one broker call serves both timeframes.
         if (normalizedInterval === 'TWO_MINUTE' && exchange && symboltoken) {
-            const oneMin = await this.getCandles({ exchange, symboltoken, interval: 'ONE_MINUTE', symbol, allowBroker });
+            const oneMin = await this.getCandles({ exchange, symboltoken, interval: 'ONE_MINUTE', symbol, allowBroker, needed });
             const candles = mergeCandles(
                 aggregateCandles(oneMin.candles || [], 'TWO_MINUTE'),
                 this.withLive(symbol, 'TWO_MINUTE', [])
@@ -300,16 +344,32 @@ export class HistoricalCandleService {
         }
 
         const pending = this.inflight.get(key);
-        if (pending) return pending;
+        if (pending) {
+            this.waiting.get(key)?.push(needed);
+            return pending;
+        }
 
         if (refreshToday) this.todayRefreshAt.set(key, Date.now());
+        this.waiting.set(key, [needed]);
         const request = this.fetchOnce(key, exchange, symboltoken, normalizedInterval, symbol, merged, { refreshToday });
         this.inflight.set(key, request);
         try {
             return await request;
         } finally {
             this.inflight.delete(key);
+            this.waiting.delete(key);
         }
+    }
+
+    /**
+     * What a chart can show at once, without asking the broker: the saved and live candles of its timeframe and,
+     * for the minutes before them, candles built from the saved 1-minute ones.
+     */
+    async savedCandles(request) {
+        const saved = await this.getCandles({ ...request, allowBroker: false });
+        if (!saved.stale || ['ONE_MINUTE', 'TWO_MINUTE', 'ONE_DAY'].includes(request.interval)) return saved;
+        const minutes = await this.getCandles({ ...request, interval: 'ONE_MINUTE', allowBroker: false });
+        return this.cachedResult(mergeCandles(aggregateCandles(minutes.candles, request.interval), saved.candles), false);
     }
 
     /**
@@ -326,7 +386,7 @@ export class HistoricalCandleService {
         const fetchedAt = Number(cached.brokerFetchedAt || cached.savedAt || 0);
         if (fetchedAt < PROCESS_STARTED_AT) return true;
         const span = INTERVAL_SECONDS[interval] || 60;
-        const newest = merged.length ? merged[merged.length - 1].time * 1000 : 0;
+        const newest = merged.length ? merged[merged.length - 1].time * 1000 : fetchedAt;
         return now - newest > (span * 3 + 120) * 1000;
     }
 
@@ -410,7 +470,7 @@ export class HistoricalCandleService {
                         todate: chunk.todate
                     }), {
                         retryable: true,
-                        priority: BROKER_PRIORITY.chart,
+                        priority: () => this.requestPriority(key),
                         dedupeKey: `candle:${key}:${chunk.id}`
                     });
                     const rows = this.normalizeBrokerCandles(response?.data, interval);
@@ -479,12 +539,16 @@ export class HistoricalCandleService {
                 savedAt: Date.now(),
                 candles
             };
+            if (symbol && record.complete && interval === 'ONE_MINUTE') this.noteTrading(symbol, mergeCandles(brokerCandles), fetchedAt);
             if (candles.length > 0) {
                 await this.writeCache(key, record);
                 if (this.candleAggregator && symbol) {
                     this.candleAggregator.completeFromBroker(symbol, interval, brokerCandles, fetchedAt);
                     this.candleAggregator.reconcileWithBroker(symbol, interval, candles);
                     this.candleAggregator.seedFromHistory(symbol, interval, candles);
+                    if (interval === 'ONE_MINUTE' && this.missesTicks(symbol)) {
+                        this.completeCandles(symbol, this.candleAggregator.partialIntervals(symbol), brokerCandles, fetchedAt);
+                    }
                 }
                 if (brokerSucceeded) {
                     return {
@@ -501,6 +565,11 @@ export class HistoricalCandleService {
                         candles: this.withLive(symbol, interval, candles)
                     };
                 }
+            }
+
+            if (candles.length === 0 && record.complete) {
+                await this.writeCache(key, record);
+                return { ...this.cachedResult(this.withLive(symbol, interval, []), true), fromCache: false, source: 'broker-once' };
             }
 
             if (!rateLimited) {
@@ -561,7 +630,7 @@ export class HistoricalCandleService {
             rateLimited: cooldownMs > 0,
             retryAfterMs: cooldownMs,
             message: candles.length === 0
-                ? 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.'
+                ? (fresh ? 'No trades in this contract yet.' : 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.')
                 : (fresh ? null : 'Showing saved candles — refreshing from the broker…'),
             candles
         };

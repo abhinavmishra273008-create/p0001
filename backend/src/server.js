@@ -18,6 +18,8 @@ import { logError, logInfo } from './logger.js';
 import { CandleAggregator } from './stream/candleAggregator.js';
 import { StateFile } from './services/atomicFile.js';
 import { HistoricalCandleService, chartCandleLimit, isMarketOpen } from './services/historicalCandleService.js';
+import { ChartPreload } from './services/chartPreload.js';
+import { angelRateGate } from './broker/angelRateGate.js';
 import { FeedHealthManager } from './stream/feedHealthManager.js';
 import { IndicatorSettingsStore } from './services/indicatorSettingsStore.js';
 import { BrokerRouter, BROKER_MODES } from './broker/brokerAdapter.js';
@@ -429,13 +431,22 @@ const orderStreamClient = new OrderStreamClient(sessionManager, {
 const wsClients = new Set();
 // Map of WebSocket client -> Set of "SYMBOL:INTERVAL" subscription keys
 const clientChartSubscriptions = new Map();
-// The charts of a page that was closed a moment ago. A refresh closes the page and opens it again: its prices go on.
+// Charts that were closed a moment ago. A refresh closes the page and opens it again, and a change of the graph or of
+// its timeframe closes one chart before it opens the next: the prices go on, so no candle misses its ticks.
 const PAGE_REFRESH_MS = 15_000;
 const chartsOfClosedPages = new Set();
 const chartRetryTimers = new Map();
 const CHART_MAX_RETRIES = 30;
 const CHART_RETRY_MAX_MS = 60_000;
 const dashboardAuth = { record: null };
+
+function keepPricesForAMoment(charts) {
+    chartsOfClosedPages.add(charts);
+    setTimeout(() => {
+        chartsOfClosedPages.delete(charts);
+        void syncBrokerSubscriptions();
+    }, PAGE_REFRESH_MS).unref();
+}
 
 function clearChartRetry(socket, key = null) {
     const map = chartRetryTimers.get(socket);
@@ -458,56 +469,46 @@ function localChartCandles(symbol, interval) {
     return merged.slice(-chartCandleLimit(interval));
 }
 
-function publishChart(socket, symbolRef, interval, canonical, { allowBroker = true, retryCount = 0 } = {}) {
+/** The chart:init message of a chart from a result of the candle service. */
+function chartInit(symbol, interval, result, message = result?.message || null) {
+    const candles = Array.isArray(result?.candles) ? result.candles.slice(-chartCandleLimit(interval)) : [];
+    return {
+        type: 'chart:init',
+        symbol,
+        interval,
+        candles,
+        stale: candles.length === 0 || Boolean(result?.stale),
+        source: result?.source || 'disk',
+        message: candles.length === 0
+            ? message || 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.'
+            : message
+    };
+}
+
+/** First everything that is saved, at once; then the same with the candles of the broker. */
+async function publishChart(socket, symbolRef, interval, canonical, { allowBroker = true, retryCount = 0 } = {}) {
     const key = `${canonical}:${interval}`;
-    clearChartRetry(socket, key);
+    // A look at the saved candles only must not stop the retries of a chart that waits for the broker.
+    if (allowBroker) clearChartRetry(socket, key);
     const send = (payload) => {
         if (socket.readyState === 1) socket.send(JSON.stringify(payload));
     };
-    const local = localChartCandles(canonical, interval);
-    automationPipeline.compareChartCandles(canonical, interval, local, 'chart (live history)');
-    if (local.length > 0 && retryCount === 0) {
-        send({
-            type: 'chart:init',
-            symbol: canonical,
-            interval,
-            candles: local,
-            stale: false,
-            source: 'websocket',
-            message: null
-        });
+    const request = { exchange: symbolRef?.exchange, symboltoken: symbolRef?.token, interval, symbol: canonical, needed: () => Boolean(clientChartSubscriptions.get(socket)?.has(key)) };
+    automationPipeline.compareChartCandles(canonical, interval, localChartCandles(canonical, interval), 'chart (live history)');
+    let complete = false;
+    if (retryCount === 0) {
+        const saved = await historicalCandleService.savedCandles(request);
+        complete = saved.candles.length > 0 && !saved.stale;
+        // Nothing follows when the broker is not asked: no "refreshing" then.
+        if (saved.candles.length > 0) send({ ...chartInit(canonical, interval, saved, allowBroker ? saved.message : null), moreToCome: allowBroker && !complete });
+        if (!allowBroker) return undefined;
     }
-    return historicalCandleService.getCandles({
-        exchange: symbolRef?.exchange,
-        symboltoken: symbolRef?.token,
-        interval,
-        symbol: canonical,
-        allowBroker
-    }).then((result) => {
-        const candles = Array.isArray(result?.candles) ? result.candles.slice(-chartCandleLimit(interval)) : [];
+    return historicalCandleService.getCandles({ ...request, allowBroker }).then((result) => {
+        const answer = chartInit(canonical, interval, result);
         // Debug check: the chart must show the closed candles the automation judged (logged loudly if not).
-        automationPipeline.compareChartCandles(canonical, interval, candles, `chart (${result?.source || 'history'})`);
-        if (candles.length > 0 && (candles.length > local.length || result.source === 'broker-once' || result.source === 'disk')) {
-            send({
-                type: 'chart:init',
-                symbol: canonical,
-                interval,
-                candles,
-                stale: Boolean(result.stale),
-                source: result.source || 'disk',
-                message: result.message || null
-            });
-        } else if (local.length === 0) {
-            send({
-                type: 'chart:init',
-                symbol: canonical,
-                interval,
-                candles: [],
-                stale: true,
-                source: 'websocket',
-                message: result?.message || 'Waiting for broker history (retrying). Live candles build from ticks meanwhile.'
-            });
-        }
+        automationPipeline.compareChartCandles(canonical, interval, answer.candles, `chart (${result?.source || 'history'})`);
+        // The saved ones were complete and were sent already.
+        if (!complete || result?.source === 'broker-once') send(answer);
 
         // Keep healing the chart while the client still watches it: the old code
         // gave up after two tries and left CE/PE charts blank after a 403 burst.
@@ -587,13 +588,52 @@ function paperBrokers() {
 // every 15 seconds; when it stops asking, they are given up.
 const OPEN_CHAIN_MS = 45_000;
 const openChainContracts = new Map(); // symbol -> { instrument, until }
+let openChainCentre = null; // the one at the money
 
 function keepChainLive(instruments) {
     if (!isWithinIstMarketHours()) return;
     const isNew = instruments.some(({ symbol }) => !openChainContracts.has(symbol));
+    openChainCentre = instruments[0]?.symbol || null;
     for (const instrument of instruments) openChainContracts.set(instrument.symbol, { instrument, until: Date.now() + OPEN_CHAIN_MS });
     if (isNew) scheduleSubscriptionSync();
 }
+
+/** The contracts a rule is on. One that is off has the chart of its strike on the screen too. */
+async function contractsOfRule(manager, rule) {
+    const selection = rule.strikeSelection;
+    if (!selection?.enabled) return [manager.resolveInstrument(rule)];
+    if (manager.isRuleActive(rule)) return Object.values(manager.contracts.known(rule.id) || {}).filter((value) => value?.symbol);
+    if (!(manager.contracts.spotPrice(selection.underlying) > 0)) return [];
+    // By delta it would ask the broker again and again for a rule that is off.
+    const { CE, PE } = await manager.contracts.find(selection.mode === 'DELTA' ? { ...selection, mode: 'ATM_OFFSET', moneyness: 'ATM' } : selection);
+    return [CE, PE];
+}
+
+/** What the charts that may be opened next are close to, the most important first. */
+async function preloadCentres() {
+    const rules = [signalManager, haHoldManager].flatMap((manager) => manager.ruleStore.rules.map((rule) => ({ manager, rule, on: manager.isRuleActive(rule) })));
+    rules.sort((a, b) => b.on - a.on);
+    const ofRules = (on) => Promise.all(rules.filter((row) => row.on === on).map(({ manager, rule }) => contractsOfRule(manager, rule)));
+    const charts = [...clientChartSubscriptions.values()].flatMap((keys) => [...keys].map((key) => key.slice(0, key.lastIndexOf(':'))));
+    const centres = [
+        ...(await ofRules(true)).flat().map((contract) => contract?.symbol),
+        ...charts,
+        ...(openChainContracts.size > 0 ? [openChainCentre] : []),
+        ...(await ofRules(false)).flat().map((contract) => contract?.symbol)
+    ];
+    return [...new Set(centres.filter(Boolean))].map((symbol) => instrumentService.getBySymbol(symbol)).filter(Boolean);
+}
+
+const chartPreload = new ChartPreload({
+    instrumentService,
+    candles: historicalCandleService,
+    getCentres: preloadCentres,
+    // It never logs in to the broker itself.
+    canLoad: () => Boolean(sessionManager.tokens) && !sessionManager.isExpiring(sessionManager.tokens)
+        && Date.now() >= historicalCandleService.rateLimitedUntil && angelRateGate.hasRoom('getCandleData'),
+    isMarketOpen: () => isWithinIstMarketHours(),
+    onChange: () => scheduleSubscriptionSync()
+});
 
 let syncingSubs = false;
 let syncQueued = false;
@@ -621,6 +661,7 @@ async function syncBrokerSubscriptions() {
             if (Date.now() < until) add(instrument);
             else openChainContracts.delete(symbol);
         }
+        for (const inst of chartPreload.instruments()) add(inst);
         for (const pos of riskManagementService.positions.values()) {
             add({ symbol: pos.symbol, token: pos.token, exchange: pos.exchange });
         }
@@ -698,11 +739,9 @@ candleAggregator.on('candle:final', (event) => {
 candleAggregator.on('candle:repaired', ({ symbol, interval, closed }) => {
     const key = `${symbol}:${interval}`;
     for (const candle of closed) void historicalCandleService.appendLiveCandle(symbol, interval, candle);
-    const payload = JSON.stringify({
-        type: 'chart:init', symbol, interval, candles: localChartCandles(symbol, interval), stale: false, source: 'broker-once', message: null
-    });
+    const symbolRef = instrumentService.getBySymbol(symbol);
     for (const [client, subs] of clientChartSubscriptions.entries()) {
-        if (client.readyState === 1 && subs.has(key)) client.send(payload);
+        if (client.readyState === 1 && subs.has(key)) void publishChart(client, symbolRef, interval, symbol, { allowBroker: false }).catch(() => {});
     }
 });
 
@@ -772,7 +811,7 @@ feedHealthManager.on('reconnected', () => {
             const symbol = subKey.slice(0, splitAt);
             const interval = subKey.slice(splitAt + 1);
             const symbolRef = instrumentService.getBySymbol(symbol);
-            void publishChart(client, symbolRef, interval, symbol, { allowBroker: false });
+            void publishChart(client, symbolRef, interval, symbol, { allowBroker: false }).catch(() => {});
         }
     }
     void syncWithBroker({ fresh: true });
@@ -893,6 +932,7 @@ async function bootstrap() {
     await candleAggregator.init();
     // Close candles on the clock so candle-close rules fire at the exact close.
     candleAggregator.startCloseClock();
+    chartPreload.start();
     // Gate new entries until startup broker sync completes (exits keep working)
     signalManager.setStartupSynced(false);
     haHoldManager.setStartupSynced(false);
@@ -1045,7 +1085,8 @@ async function bootstrap() {
                     symboltoken: symbolRef.token,
                     interval: 'ONE_MINUTE',
                     symbol: symbolRef.symbol,
-                    allowBroker: true
+                    allowBroker: true,
+                    needed: () => false
                 }).catch(() => {});
             }
         },
@@ -1088,11 +1129,7 @@ async function bootstrap() {
             const charts = clientChartSubscriptions.get(socket);
             clientChartSubscriptions.delete(socket);
             if (!charts?.size) return;
-            chartsOfClosedPages.add(charts);
-            setTimeout(() => {
-                chartsOfClosedPages.delete(charts);
-                void syncBrokerSubscriptions();
-            }, PAGE_REFRESH_MS).unref();
+            keepPricesForAMoment(charts);
         }
     });
 
@@ -1208,6 +1245,7 @@ async function bootstrap() {
     const shutdown = async (signal) => {
         logInfo(`Shutting down (${signal})`);
         clearInterval(tickBroadcastTimer);
+        chartPreload.stop();
         accountManager.stopPolling();
         clearInterval(reconciliationTimer);
         clearInterval(clockSyncTimer);
@@ -1293,6 +1331,7 @@ async function handleClientMessage(socket, raw) {
             const { symbol, interval } = message;
             const subs = clientChartSubscriptions.get(socket);
             if (subs && symbol) {
+                const closed = new Set();
                 const upper = String(symbol).toUpperCase();
                 for (const key of Array.from(subs)) {
                     const splitAt = key.lastIndexOf(':');
@@ -1301,11 +1340,12 @@ async function handleClientMessage(socket, raw) {
                     if (name.toUpperCase() !== upper) continue;
                     if (!interval || keyInterval === interval) {
                         subs.delete(key);
+                        closed.add(key);
                         clearChartRetry(socket, key);
                     }
                 }
+                if (closed.size > 0) keepPricesForAMoment(closed);
             }
-            void syncBrokerSubscriptions();
             return;
         }
 
@@ -1322,7 +1362,8 @@ async function handleClientMessage(socket, raw) {
                     symboltoken: symbolRef.token,
                     interval: 'ONE_MINUTE',
                     symbol: symbolRef.symbol,
-                    allowBroker: true
+                    allowBroker: true,
+                    needed: () => false
                 }).catch(() => {});
             }
             return;
