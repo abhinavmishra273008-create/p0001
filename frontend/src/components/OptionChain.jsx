@@ -296,6 +296,11 @@ export function OptionChain({
     const chartContracts = selectedStrikeRow
         ? [selectedStrikeRow.call, selectedStrikeRow.put].filter(Boolean)
         : [selectedContract].filter(Boolean);
+    // While the contracts of another underlying or expiry load, the charts stay on the last ones, without their buttons.
+    const lastContractsRef = useRef([]);
+    if (chartContracts.length > 0) lastContractsRef.current = chartContracts;
+    const isChanging = chartContracts.length === 0 && !error && (loading || Boolean(selectedExpiry)) && chainData?.strikes?.length !== 0;
+    const shownContracts = isChanging ? lastContractsRef.current : chartContracts;
 
     const lastUpdatedLabel = useMemo(() => {
         if (!chainData?.lastUpdated) return '';
@@ -515,19 +520,20 @@ export function OptionChain({
                             Back to Ladder
                         </button>
                     </div>
-                    {chartContracts.length > 0 ? (
-                        <div className={chartContracts.length > 1 ? 'grid gap-3 lg:grid-cols-2' : ''}>
-                            {chartContracts.map((contract) => (
+                    {shownContracts.length > 0 ? (
+                        <div className={shownContracts.length > 1 ? 'grid gap-3 lg:grid-cols-2' : ''}>
+                            {shownContracts.map((contract) => (
                                 <OptionChartPane
-                                    key={contract.symbol}
+                                    // The side, not the symbol: the chart of another strike takes over the same drawing.
+                                    key={contract.symbol.slice(-2)}
                                     contract={contract}
                                     interval={candleInterval}
                                     onIntervalChange={setCandleInterval}
                                     selected={contract.symbol === selectedContract?.symbol}
                                     feedState={feedState}
                                     tick={ticks?.[contract.symbol] ?? null}
-                                    onBuy={onTradeOption && ((c) => onTradeOption(c.symbol, 'BUY', c.lotSize || 1, c.ltp))}
-                                    onAutomate={onAutomateOption && ((c) => onAutomateOption({
+                                    onBuy={!isChanging && onTradeOption && ((c) => onTradeOption(c.symbol, 'BUY', c.lotSize || 1, c.ltp))}
+                                    onAutomate={!isChanging && onAutomateOption && ((c) => onAutomateOption({
                                         underlying,
                                         expiry: selectedExpiry,
                                         optionType: c.symbol.endsWith('PE') ? 'PE' : 'CE',

@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { logError, logInfo, logWarn } from '../logger.js';
-import { brokerCall, BROKER_PRIORITY, isBrokerRateLimit } from '../broker/angelRateGate.js';
+import { angelRateGate, brokerCall, BROKER_PRIORITY, isBrokerRateLimit } from '../broker/angelRateGate.js';
 import { angelHeaders } from '../broker/angelHttp.js';
 import { LATEST_END, LATEST_END_MCX, minutesOf } from '../accounts/ruleSchedule.js';
 import { getBucketTimestamp, isBucketStart } from '../stream/candleAggregator.js';
@@ -98,10 +98,6 @@ const PROCESS_STARTED_AT = Date.now();
 const FETCH_TIMEOUT_MS = 15_000;
 const FAILED_CHUNK_RETRY_MS = 2 * 60_000;
 const TODAY_REFRESH_THROTTLE_MS = 2 * 60_000;
-const COOLDOWN_BASE_MS = 5_000;
-const COOLDOWN_MAX_MS = 30_000;
-// Escalation resets after a quiet minute (see AngelRateGate STRIKE_DECAY_MS).
-const COOLDOWN_DECAY_MS = 60_000;
 // Candles that miss ticks are completed with the broker's: this long after the minute is over, and so often.
 const REPAIR_DELAY_MS = 4_000;
 const REPAIR_ATTEMPTS = 5;
@@ -196,9 +192,6 @@ export class HistoricalCandleService {
     waiting = new Map();
     writes = new Map();
     symbolIndex = new Map();
-    rateLimitedUntil = 0;
-    rateLimitStrikes = 0;
-    lastRateLimitAt = 0;
     todayRefreshAt = new Map();
     // Contracts a chart or a rule reads: symbol -> { exchange, symboltoken }
     wanted = new Map();
@@ -211,6 +204,11 @@ export class HistoricalCandleService {
         this.sessionManager = sessionManager;
         this.candleAggregator = candleAggregator;
         candleAggregator?.on?.('candle:partial', ({ symbol }) => this.planRepair(symbol));
+    }
+
+    /** Until then the broker is not asked: it has refused a candle request (see AngelRateGate). */
+    get rateLimitedUntil() {
+        return angelRateGate.pausedUntil.get('getCandleData') || 0;
     }
 
     /**
@@ -386,18 +384,14 @@ export class HistoricalCandleService {
         const fetchedAt = Number(cached.brokerFetchedAt || cached.savedAt || 0);
         if (fetchedAt < PROCESS_STARTED_AT) return true;
         const span = INTERVAL_SECONDS[interval] || 60;
+        // The broker had nothing recent either: a holiday, an expired contract or one that nobody trades.
+        // Should it trade after all, its live prices make the candles.
+        const opened = istMidnightMs(new Date(now)) + (9 * 60 + 15) * 60_000;
+        const lastBar = Number(cached.candles?.[cached.candles.length - 1]?.time || 0) * 1000;
+        const hadNothing = fetchedAt - Math.max(opened, lastBar + span * 1000) > QUIET_MS;
+        if (hadNothing && now - fetchedAt < QUIET_MS) return false;
         const newest = merged.length ? merged[merged.length - 1].time * 1000 : fetchedAt;
         return now - newest > (span * 3 + 120) * 1000;
-    }
-
-    noteRateLimit() {
-        const now = Date.now();
-        if (now - this.lastRateLimitAt > COOLDOWN_DECAY_MS) this.rateLimitStrikes = 0;
-        this.lastRateLimitAt = now;
-        this.rateLimitStrikes += 1;
-        const delay = Math.min(COOLDOWN_MAX_MS, COOLDOWN_BASE_MS * (2 ** (this.rateLimitStrikes - 1)));
-        this.rateLimitedUntil = Math.max(this.rateLimitedUntil, Date.now() + delay);
-        return delay;
     }
 
     async appendLiveCandle(symbol, interval, candle) {
@@ -480,7 +474,6 @@ export class HistoricalCandleService {
                     failedDays.delete(chunk.id);
                     delete failedAt[chunk.id];
                     brokerSucceeded = true;
-                    this.rateLimitStrikes = 0;
                 } catch (error) {
                     lastError = error instanceof Error ? error.message : 'Historical request failed';
                     if (isNoDataError(lastError)) {
@@ -493,13 +486,12 @@ export class HistoricalCandleService {
                         continue;
                     }
                     if (isBrokerRateLimit(error)) {
-                        const delay = this.noteRateLimit();
                         rateLimited = true;
                         logWarn('Angel One historical candle rate-limit; serving cached/WebSocket candles and auto-retrying', {
                             symbol,
                             interval,
                             day: chunk.id,
-                            cooldownMs: delay,
+                            cooldownMs: angelRateGate.pausedFor('getCandleData'),
                             status: error?.status || 403,
                             detail: lastError
                         });
@@ -594,11 +586,10 @@ export class HistoricalCandleService {
             const message = error instanceof Error ? error.message : 'Historical request failed';
             const isLimited = isBrokerRateLimit(error);
             if (isLimited) {
-                const delay = this.noteRateLimit();
                 logWarn('Angel One historical candle cooldown active; falling back to cached/WebSocket candles', {
                     symbol,
                     interval,
-                    cooldownMs: delay,
+                    cooldownMs: angelRateGate.pausedFor('getCandleData'),
                     status: error?.status || 403
                 });
             } else {

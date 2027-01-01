@@ -14,9 +14,9 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const GLOBAL_PAUSE_CAP_MS = 1_000;
 const MAX_BUCKET_PAUSE_MS = 120_000;
-// Chart history is what the user is looking at: one refused request must not
-// blank every chart for minutes, so its escalation stops at 30s.
-const BUCKET_MAX_PAUSE_MS = { getCandleData: 30_000 };
+// After a refused candle request no other one is sent for this long; each further refusal in a row takes the next
+// wait. Saved and live candles fill the charts meanwhile. Orders and account reads have their own, short waits.
+const REFUSED_WAITS_MS = { getCandleData: [30_000, 60_000, 120_000, 240_000, 300_000] };
 // A 403 counts toward escalation only if the previous one was recent; after a
 // quiet minute the endpoint starts again from the base delay.
 const STRIKE_DECAY_MS = 60_000;
@@ -167,7 +167,7 @@ export class AngelRateGate {
     }
 
     refusedLately(bucket, now = this.now()) {
-        return this.strikeAt.has(bucket) && now - this.strikeAt.get(bucket) < CAREFUL_MS;
+        return this.strikeAt.has(bucket) && now - Math.max(this.strikeAt.get(bucket), this.pausedUntil.get(bucket) || 0) < CAREFUL_MS;
     }
 
     /** Room for a request that can wait: a third of the limits stays free for what is needed at once. */
@@ -204,15 +204,35 @@ export class AngelRateGate {
     /** Escalating per-bucket backoff: repeated 403s on one endpoint back it off harder. */
     penalize(bucket, error, attempt) {
         const now = this.now();
+        const waits = REFUSED_WAITS_MS[bucket];
+        if (waits) return this.pauseLonger(bucket, waits, error, now);
         const recent = now - (this.strikeAt.get(bucket) || 0) < STRIKE_DECAY_MS;
         const strikes = (recent ? (this.strikes.get(bucket) || 0) : 0) + 1;
         this.strikes.set(bucket, strikes);
         this.strikeAt.set(bucket, now);
         const base = retryDelayMs(error, attempt);
-        const cap = BUCKET_MAX_PAUSE_MS[bucket] || MAX_BUCKET_PAUSE_MS;
-        const escalated = Math.min(cap, base * (2 ** Math.max(0, strikes - 1)));
+        const escalated = Math.min(MAX_BUCKET_PAUSE_MS, base * (2 ** Math.max(0, strikes - 1)));
         this.pause(bucket, this.now() + escalated);
         return Math.min(base, escalated);
+    }
+
+    /** The next wait of the list. The refusals count until a request succeeds or there was none for CAREFUL_MS. */
+    pauseLonger(bucket, waits, error, now) {
+        const paused = this.pausedFor(bucket, now);
+        // Refused together with the one that started this wait: it is the same refusal.
+        if (paused > 0) return paused;
+        const strikes = (this.refusedLately(bucket, now) ? (this.strikes.get(bucket) || 0) : 0) + 1;
+        this.strikes.set(bucket, strikes);
+        this.strikeAt.set(bucket, now);
+        // Angel may ask for a longer wait itself.
+        const wait = Math.max(waits[Math.min(strikes, waits.length) - 1], retryDelayMs(error, 0));
+        this.pause(bucket, now + wait);
+        return wait;
+    }
+
+    /** How long this endpoint still waits after a refusal. */
+    pausedFor(bucket, now = this.now()) {
+        return Math.max(0, (this.pausedUntil.get(bucket) || 0) - now);
     }
 
     bucketStrikes(bucket) {
